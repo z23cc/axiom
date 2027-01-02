@@ -1286,3 +1286,308 @@ fn stage2_x86_64_asm_self_hosting_backend_converges_and_assembles() {
         );
     }
 }
+
+#[test]
+fn v34_self_hosted_f64_multi_generics_lsp_and_agent_cli() {
+    use std::process::Stdio;
+
+    let self_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/axiomc_self.ax");
+    let loaded = load_workspace(&self_path).expect("load 23-module axiomc_self.ax");
+    let tmp_dir = temp_path("v34_self_f64_lsp");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create v34 tmpdir");
+    let stage1_bin = tmp_dir.join("axiomc_v34");
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&loaded.merged, &stage1_bin)
+            .expect("Stage-0 fast-link arm64");
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        axiom::backend::codegen_x86_64::compile_to_x86_64_fast_linked(&loaded.merged, &stage1_bin)
+            .expect("Stage-0 fast-link x86_64");
+    } else {
+        compile_to_native(&loaded.merged, &BTreeSet::new(), &stage1_bin, false)
+            .expect("build Stage-1 axiomc_self");
+    }
+
+    // 1. Native IEEE-754 f64 + 4-type-parameter generics on LLVM + direct .o (ARM64 & x86_64)
+    let prog_src = r#"module v34_f64_generics
+table Acc { val: f64 }
+struct Vec2 { x: f64, y: f64 }
+
+fn compare(a: f64, b: f64) -> u64 {
+    let mut bits: u64 = 0;
+    if a == b { bits |= 1; }
+    if a != b { bits |= 2; }
+    if a < b  { bits |= 4; }
+    if a <= b { bits |= 8; }
+    if a > b  { bits |= 16; }
+    if a >= b { bits |= 32; }
+    bits
+}
+
+fn cases(z: f64, tiny: f64) -> u64 {
+    let inf = 1.0 / z;
+    let nan = z / z;
+    compare(z, tiny)
+        | (compare(tiny, z) << 8)
+        | (compare(z, -z) << 16)
+        | (compare(inf, inf) << 24)
+        | (compare(-inf, -inf) << 32)
+        | (compare(nan, z) << 40)
+        | (compare(z, nan) << 48)
+        | (compare(nan, nan) << 56)
+}
+
+fn pick3<A, B, C, D>(a: A, b: B, c: C, d: D) -> C {
+    let out: C = c;
+    out
+}
+
+fn second<A, B>(a: A, b: B) -> B { b }
+fn swap_second<X, Y>(x: X, y: Y) -> X { second(y, x) }
+
+fn main() -> u64 uses { Acc, Console } {
+    let mask = cases(0.0, 0.0000000000005);
+    let big: f64 = 9223372036854775809 * 1.0;
+    let neg: f64 = -3 * 1.0;
+    let p = new Vec2 { x: 1.5e1, y: -2.5 };
+    let k = Acc.insert(p.x + p.y);
+    Acc[k].val += 0.5;
+    Acc[k].val *= 2.0;
+    Acc[k].val /= 4.0;
+    let s = pick3(1, true, "quad", 2.5);
+    let f = pick3("a", -7, 3.25, false);
+    let sw = swap_second(mask, f);
+    let ok = big == 9223372036854775808.0 && neg == -3.0 && Acc[k].val == 6.5
+        && s == "quad" && f == 3.25 && f"{Acc[k].val}" == "6.5";
+    Console.print(s, neg, Acc[k].val, ok);
+    if ok { sw } else { 0 }
+}
+"#;
+    let prog_ax = tmp_dir.join("v34_f64_generics.ax");
+    std::fs::write(&prog_ax, prog_src).expect("write v34 prog");
+    let expected_mask = u64::from_le_bytes([
+        2 | 4 | 8,
+        2 | 16 | 32,
+        1 | 8 | 32,
+        1 | 8 | 32,
+        1 | 8 | 32,
+        2,
+        2,
+        2,
+    ]);
+
+    // Emit and verify Linux x86_64 ELF64 `.o` directly (works on every host OS).
+    let x64_o = tmp_dir.join("v34_x64.o");
+    let x64_gen = Command::new(&stage1_bin)
+        .args([
+            "--obj-x86_64",
+            prog_ax.to_str().unwrap(),
+            x64_o.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run --obj-x86_64 on f64+generics");
+    assert!(
+        x64_gen.status.success(),
+        "--obj-x86_64 failed:\n{}{}",
+        String::from_utf8_lossy(&x64_gen.stdout),
+        String::from_utf8_lossy(&x64_gen.stderr)
+    );
+    let x64_bytes = std::fs::read(&x64_o).expect("read v34 x64 .o");
+    assert!(x64_bytes.len() > 2000 && &x64_bytes[0..4] == b"\x7fELF" && x64_bytes[18] == 62);
+
+    // Emit and verify native host direct `.o` AND execute live!
+    let rt_archive = axiom_rt::archive::cached_runtime_archive_path().expect("runtime archive");
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let a64_o = tmp_dir.join("v34_a64.o");
+        let a64_bin = tmp_dir.join("v34_a64");
+        let g = Command::new(&stage1_bin)
+            .args([
+                "--obj-arm64",
+                prog_ax.to_str().unwrap(),
+                a64_o.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run --obj-arm64");
+        assert!(
+            g.status.success(),
+            "--obj-arm64 failed:\n{}{}",
+            String::from_utf8_lossy(&g.stdout),
+            String::from_utf8_lossy(&g.stderr)
+        );
+        let lk = Command::new("cc")
+            .args([
+                a64_o.to_str().unwrap(),
+                rt_archive.to_str().unwrap(),
+                "-Wl,-dead_strip",
+                "-lm",
+                "-o",
+                a64_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("link a64 v34");
+        assert!(
+            lk.status.success(),
+            "link a64 failed: {}",
+            String::from_utf8_lossy(&lk.stderr)
+        );
+        let ex = Command::new(&a64_bin).output().expect("exec a64 v34");
+        assert!(ex.status.success());
+        let out = String::from_utf8_lossy(&ex.stdout);
+        assert!(
+            out.contains("quad -3 6.5 true")
+                && out.contains(&format!("[Axiom Stage-1 Native] {expected_mask}")),
+            "unexpected ARM64 f64+generics output:\n{out}"
+        );
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let x64_bin = tmp_dir.join("v34_x64");
+        let lk = Command::new("cc")
+            .args([
+                x64_o.to_str().unwrap(),
+                rt_archive.to_str().unwrap(),
+                "-Wl,--gc-sections",
+                "-pthread",
+                "-lm",
+                "-o",
+                x64_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("link x64 v34");
+        assert!(
+            lk.status.success(),
+            "link x64 failed: {}",
+            String::from_utf8_lossy(&lk.stderr)
+        );
+        let ex = Command::new(&x64_bin).output().expect("exec x64 v34");
+        assert!(ex.status.success());
+        let out = String::from_utf8_lossy(&ex.stdout);
+        assert!(
+            out.contains("quad -3 6.5 true")
+                && out.contains(&format!("[Axiom Stage-1 Native] {expected_mask}")),
+            "unexpected x86_64 f64+generics output:\n{out}"
+        );
+    }
+
+    // 2. Pure-Axiom CLI tools: check --json, impact --json, doc --json, init + pkg check --json, 9-tool MCP
+    let chk = Command::new(&stage1_bin)
+        .args(["check", prog_ax.to_str().unwrap(), "--json"])
+        .output()
+        .expect("check --json");
+    assert!(chk.status.success());
+    let chk_json: serde_json::Value =
+        serde_json::from_slice(&chk.stdout).expect("valid check --json");
+    assert_eq!(chk_json["status"], "ok");
+
+    let imp = Command::new(&stage1_bin)
+        .args(["impact", prog_ax.to_str().unwrap(), "compare", "--json"])
+        .output()
+        .expect("impact --json");
+    assert!(imp.status.success());
+    let imp_json: serde_json::Value =
+        serde_json::from_slice(&imp.stdout).expect("valid impact --json");
+    assert!(
+        imp_json["impacted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["sig"].as_str().unwrap_or("").contains("fn cases"))
+    );
+
+    let doc = Command::new(&stage1_bin)
+        .args(["doc", prog_ax.to_str().unwrap(), "--json"])
+        .output()
+        .expect("doc --json");
+    assert!(doc.status.success());
+    let doc_json: serde_json::Value =
+        serde_json::from_slice(&doc.stdout).expect("valid doc --json");
+    assert!(!doc_json["docs"].as_array().unwrap().is_empty());
+
+    let pkg_dir = tmp_dir.join("sample_pkg");
+    let init = Command::new(&stage1_bin)
+        .args(["init", pkg_dir.to_str().unwrap(), "--name", "sample_pkg"])
+        .output()
+        .expect("axiomc init");
+    assert!(init.status.success());
+    let pkg = Command::new(&stage1_bin)
+        .args(["pkg", "check", pkg_dir.to_str().unwrap(), "--json"])
+        .output()
+        .expect("axiomc pkg check");
+    assert!(pkg.status.success());
+    let pkg_json: serde_json::Value =
+        serde_json::from_slice(&pkg.stdout).expect("valid pkg check --json");
+    assert_eq!(pkg_json["has_manifest"], true);
+    assert_eq!(pkg_json["ax_files"], 1);
+
+    // 3. Pure-Axiom 9-tool MCP JSON-RPC 2.0 server
+    let mut mcp = Command::new(&stage1_bin)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn axiomc mcp");
+    {
+        use std::io::Write;
+        let stdin = mcp.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#
+        )
+        .unwrap();
+    }
+    let mcp_out = mcp.wait_with_output().expect("mcp output");
+    assert!(mcp_out.status.success());
+    let mcp_lines: Vec<serde_json::Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid mcp json"))
+        .collect();
+    assert_eq!(mcp_lines.len(), 2);
+    assert_eq!(mcp_lines[1]["result"]["tools"].as_array().unwrap().len(), 9);
+
+    // 4. Pure-Axiom LSP 3.17 stdio server (Content-Length framing)
+    let mut lsp = Command::new(&stage1_bin)
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn axiomc lsp");
+    {
+        use std::io::Write;
+        let stdin = lsp.stdin.as_mut().unwrap();
+        let uri = format!("file://{}", prog_ax.display());
+        let doc_text = serde_json::to_string(prog_src).unwrap();
+        let frames = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#
+                .to_string(),
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"axiom","version":1,"text":{doc_text}}}}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{{"textDocument":{{"uri":"{uri}"}}}}}}"#
+            ),
+            r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#.to_string(),
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#.to_string(),
+        ];
+        for body in frames {
+            write!(stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        }
+    }
+    let lsp_out = lsp.wait_with_output().expect("lsp output");
+    assert!(lsp_out.status.success());
+    let lsp_text = String::from_utf8_lossy(&lsp_out.stdout);
+    assert!(
+        lsp_text.contains("Content-Length:")
+            && lsp_text.contains("axiomc-lsp")
+            && lsp_text.contains("publishDiagnostics")
+            && lsp_text.contains("compare"),
+        "unexpected LSP stdout:\n{lsp_text}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

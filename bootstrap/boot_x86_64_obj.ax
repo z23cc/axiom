@@ -108,13 +108,13 @@ fn x64o_fits_i32(v: u64) -> bool {
 }
 
 // Encodes x86_64 register as `width * 32 + reg_id`:
-//   width: 1 = 8-bit (al/cl/dl/bl), 2 = 32-bit (eax..r15d), 3 = 64-bit (rax..r15)
+//   width: 1 = 8-bit (al/cl/dl/bl), 2 = 32-bit (eax..r15d), 3 = 64-bit (rax..r15), 4 = xmm0..xmm15
 //   returns 0 if not a register.
 fn x64o_parse_reg(s: str, p0: u64, e0: u64) -> u64 {
     let p = x64o_skip_ws(s, p0, e0);
     let e = x64o_trim_end(s, p, e0);
     let n = e - p;
-    if n < 2 || n > 4 {
+    if n < 2 || n > 5 {
         return 0;
     }
     let c0 = s.byte_at_or(p, 0);
@@ -165,10 +165,21 @@ fn x64o_parse_reg(s: str, p0: u64, e0: u64) -> u64 {
         }
         return 0;
     }
-    // n == 4: r10d..r15d
+    // n == 4: r10d..r15d, xmm0..xmm9; n == 5: xmm10..xmm15
     let c3 = s.byte_at_or(p + 3, 0);
-    if c0 == 114 && c1 == 49 && c2 >= 48 && c2 <= 53 && c3 == 100 {
+    if n == 4 && c0 == 114 && c1 == 49 && c2 >= 48 && c2 <= 53 && c3 == 100 {
         return 64 + 10 + (c2 - 48);
+    }
+    if c0 == 120 && c1 == 109 && c2 == 109 {
+        if n == 4 && c3 >= 48 && c3 <= 57 {
+            return 128 + (c3 - 48);
+        }
+        if n == 5 && c3 == 49 {
+            let c4 = s.byte_at_or(p + 4, 0);
+            if c4 >= 48 && c4 <= 53 {
+                return 128 + 10 + (c4 - 48);
+            }
+        }
     }
     0
 }
@@ -183,6 +194,7 @@ fn x64o_parse_cc(s: str, p: u64, end: u64) -> u64 {
         if c0 == 101 || c0 == 122 { return 4; } // e / z
         if c0 == 97 { return 7; } // a
         if c0 == 115 { return 8; } // s
+        if c0 == 112 { return 10; } // p
         if c0 == 108 { return 12; } // l
         if c0 == 103 { return 15; } // g
         return 99;
@@ -197,6 +209,7 @@ fn x64o_parse_cc(s: str, p: u64, end: u64) -> u64 {
         if c0 == 98 && c1 == 101 { return 6; } // be
         if c0 == 110 && c1 == 97 { return 6; } // na
         if c0 == 110 && c1 == 115 { return 9; } // ns
+        if c0 == 110 && c1 == 112 { return 11; } // np
         if c0 == 103 && c1 == 101 { return 13; } // ge
         if c0 == 110 && c1 == 108 { return 13; } // nl
         if c0 == 108 && c1 == 101 { return 14; } // le
@@ -655,6 +668,10 @@ fn x64o_emit_insn(s: str, ms: u64, me: u64, ops_s: u64, ops_e: u64)
             let w1 = r1 / 32;
             let d = r1 & 31;
             let src = r2 & 31;
+            // Peephole: drop redundant 64-bit `mov r, r`
+            if w1 == 3 && d == src {
+                return;
+            }
             let mut rex_w: u64 = 0;
             if w1 == 3 { rex_w = 1; }
             x64o_emit_rex(rex_w, src / 8, 0, d / 8);
@@ -713,6 +730,57 @@ fn x64o_emit_insn(s: str, ms: u64, me: u64, ops_s: u64, ops_e: u64)
             x64o_emit_modrm_mem(0, 4); // 4-byte trailing imm -> RIP addend -8!
             x64o_emit_u32(imm);
         }
+        return;
+    }
+
+    // `movq xmm, r64` | `movq r64, xmm`
+    if c0 == 109 && c1 == 111 && mlen == 4 {
+        let r1 = x64o_parse_reg(s, a1s, a1e);
+        let r2 = x64o_parse_reg(s, a2s, a2e);
+        let d = r1 & 31;
+        let src = r2 & 31;
+        put(102); // 0x66
+        if r1 / 32 == 4 {
+            x64o_emit_rex(1, d / 8, 0, src / 8);
+            put3(15, 110, 192 | ((d & 7) << 3) | (src & 7)); // 66 48 0F 6E /r
+        } else {
+            x64o_emit_rex(1, src / 8, 0, d / 8);
+            put3(15, 126, 192 | ((src & 7) << 3) | (d & 7)); // 66 48 0F 7E /r
+        }
+        return;
+    }
+
+    // SSE2 scalar f64 ALU: `addsd`, `subsd`, `mulsd`, `divsd`
+    if mlen == 5 && s.byte_at_or(ms + 3, 0) == 115 && s.byte_at_or(ms + 4, 0) == 100 {
+        let d = x64o_parse_reg(s, a1s, a1e) & 31;
+        let src = x64o_parse_reg(s, a2s, a2e) & 31;
+        put(242); // 0xF2
+        x64o_emit_rex(0, d / 8, 0, src / 8);
+        let mut opb: u64 = 88; // 0x58 addsd
+        if c0 == 115 { opb = 92; } // 0x5C subsd
+        else if c0 == 109 { opb = 89; } // 0x59 mulsd
+        else if c0 == 100 { opb = 94; } // 0x5E divsd
+        put3(15, opb, 192 | ((d & 7) << 3) | (src & 7));
+        return;
+    }
+
+    // `ucomisd xmm, xmm`
+    if c0 == 117 && mlen == 7 {
+        let d = x64o_parse_reg(s, a1s, a1e) & 31;
+        let src = x64o_parse_reg(s, a2s, a2e) & 31;
+        put(102); // 0x66
+        x64o_emit_rex(0, d / 8, 0, src / 8);
+        put3(15, 46, 192 | ((d & 7) << 3) | (src & 7)); // 66 0F 2E /r
+        return;
+    }
+
+    // `cvtsi2sd xmm, r64`
+    if c0 == 99 && c1 == 118 && mlen == 8 {
+        let d = x64o_parse_reg(s, a1s, a1e) & 31;
+        let src = x64o_parse_reg(s, a2s, a2e) & 31;
+        put(242); // 0xF2
+        x64o_emit_rex(1, d / 8, 0, src / 8);
+        put3(15, 42, 192 | ((d & 7) << 3) | (src & 7)); // F2 48 0F 2A /r
         return;
     }
 

@@ -38,7 +38,7 @@ program ordinary '@server table Ledger { amount: u64 }'
 program repeated '@server @server fn release() -> u64 { 0 }'
 program mixed '@server @gpu fn release() -> u64 { 0 }'
 program empty '@server durable table Ledger {}'
-program unsupported '@server durable table Ledger { amount: f64 }'
+program unsupported '@server durable table Ledger { amount: f32 }'
 program column '@server durable table Ledger { amount: u64, amount: u64 }'
 program duplicate "$ledger
 $ledger"

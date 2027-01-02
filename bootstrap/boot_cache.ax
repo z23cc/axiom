@@ -43,7 +43,7 @@ pub fn cache_enabled() -> bool
 // Deterministic 64-bit schema hash capturing table/struct/function counts & signatures
 // so any layout or call-target change invalidates per-function entries cleanly.
 pub fn cache_compute_schema_hash()
-    uses { CacheState, Tables, Fns, Params, Tokens }
+    uses { CacheState, Tables, Fns, Params, Tokens, AstNodes }
 {
     if !cache_enabled() {
         return;
@@ -63,6 +63,18 @@ pub fn cache_compute_schema_hash()
         h = (h ^ Fns[fi].ret) *% 1099511628211;
         h = (h ^ Fns[fi].self_ty) *% 1099511628211;
         h = (h ^ Fns[fi].receiver) *% 1099511628211;
+        h = (h ^ Fns[fi].type_arg) *% 1099511628211;
+        // Include body fingerprint of tiny leaf functions so inlined edits invalidate callers.
+        if Fns[fi].param_count <= 4 && Fns[fi].slots == Fns[fi].param_count
+            && Fns[fi].last_node - Fns[fi].first_node <= 24
+        {
+            let mut nid = Fns[fi].first_node;
+            while nid < Fns[fi].last_node {
+                h = (h ^ AstNodes[nid].kind) *% 1099511628211;
+                h = (h ^ AstNodes[nid].a) *% 1099511628211;
+                nid += 1;
+            }
+        }
         fi += 1;
     }
     CacheState[0].schema_hash = h;

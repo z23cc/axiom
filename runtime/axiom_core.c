@@ -5843,6 +5843,19 @@ const char* axiom_self_read_stdin_line(void) {
     return ax_str_made(out, len);
 }
 
+const char* axiom_self_read_stdin_bytes(uint64_t count) {
+    if (count == 0 || count > 16777216) return "";
+    char* out = ax_alloc_str_buf((size_t)count);
+    if (!out) return "";
+    size_t got = 0;
+    while (got < (size_t)count) {
+        size_t n = fread(out + got, 1, (size_t)count - got, stdin);
+        if (n == 0) break;
+        got += n;
+    }
+    return ax_str_made(out, got);
+}
+
 uint64_t axiom_self_write_stdout_raw(const char* s) {
     if (!s) return 0;
     size_t n = ax_strlen_fast(s);
@@ -5931,4 +5944,42 @@ const char* axiom_self_list_ax_files(const char* path) {
     }
     free(list.items);
     return out ? ax_str_made(out, total) : "";
+}
+
+uint64_t axiom_self_parse_f64_bits(const char* src, uint64_t start, uint64_t end) {
+    if (!src || end <= start) return 0;
+    size_t len = (size_t)(end - start);
+    if (len > 255) len = 255;
+    char buf[256];
+    size_t n = 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = src[start + i];
+        if (c != '_') buf[n++] = c;
+    }
+    buf[n] = '\0';
+    double v = strtod(buf, NULL);
+    uint64_t bits = 0;
+    memcpy(&bits, &v, sizeof(double));
+    return bits;
+}
+
+const char* axiom_f64_bits_to_str(uint64_t bits) {
+    double v = 0.0;
+    memcpy(&v, &bits, sizeof(double));
+    return axiom_f64_to_str(v);
+}
+
+void axiom_f64_bits_print(uint64_t bits) {
+    double v = 0.0;
+    memcpy(&v, &bits, sizeof(double));
+    char tmp[64];
+    size_t len = axiom_format_f64(v, tmp, sizeof(tmp));
+    if (len > 0) (void)fwrite(tmp, 1, len, stdout);
+}
+
+uint64_t axiom_u64_to_f64_bits(uint64_t v) {
+    double d = (double)v;
+    uint64_t bits = 0;
+    memcpy(&bits, &d, sizeof(double));
+    return bits;
 }

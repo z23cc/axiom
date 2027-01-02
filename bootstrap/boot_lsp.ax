@@ -1,0 +1,306 @@
+module boot_lsp
+
+import boot_state;
+import boot_subset;
+import boot_loader;
+import boot_lexer;
+import boot_parser;
+import boot_checker;
+import boot_prover;
+import boot_sys;
+import boot_tools;
+
+// ============================================================================
+// Pure-Axiom Language Server Protocol (LSP 3.17) over Stdio (`axiomc lsp`)
+//
+// Zero Rust, zero external runtime dependencies. Speaks standard LSP
+// `Content-Length` framing and serves:
+//   - initialize / initialized / shutdown / exit
+//   - textDocument/didOpen, didChange, didSave -> live textDocument/publishDiagnostics
+//   - textDocument/hover (exact signature + file:line)
+//   - textDocument/definition (jump to declaration)
+//   - textDocument/documentSymbol (all module declarations)
+//   - textDocument/formatting (canonical `tool_fmt_str`)
+// ============================================================================
+
+fn lsp_send(body: str)
+    uses { Ffi }
+{
+    let mut sb = StrBuf.with_capacity(body.len() + 64);
+    sb.push_str("Content-Length: ");
+    sb.push_u64(body.len());
+    sb.push_str("\r\n\r\n");
+    sb.push_str(body);
+    sys_stdout(sb.as_str());
+}
+
+fn lsp_read_message() -> str
+    uses { Ffi }
+{
+    let mut content_len: u64 = 0;
+    let mut got_header = false;
+    while true {
+        let line = sys_read_line();
+        if line.len() == 0 {
+            return "";
+        }
+        // Blank line (`\r\n` or `\n`) terminates headers
+        if line.len() <= 2 && (line.byte_at_or(0, 0) == 10 || line.byte_at_or(0, 0) == 13) {
+            if got_header {
+                break;
+            }
+            continue;
+        }
+        got_header = true;
+        if line.len() >= 16 && (line.slice_eq(0, 15, "Content-Length:") || line.slice_eq(0, 15, "content-length:")) {
+            let mut p: u64 = 15;
+            while p < line.len() && (line.byte_at_or(p, 0) == 32 || line.byte_at_or(p, 0) == 9) {
+                p += 1;
+            }
+            let mut e = p;
+            while e < line.len() && line.byte_at_or(e, 0) >= 48 && line.byte_at_or(e, 0) <= 57 {
+                e += 1;
+            }
+            if e > p {
+                content_len = line.slice(p, e).parse_u64().unwrap_or(0);
+            }
+        }
+    }
+    if content_len == 0 {
+        return "";
+    }
+    sys_read_bytes(content_len)
+}
+
+fn lsp_uri_to_path(uri: str) -> str {
+    if uri.len() > 7 && uri.slice_eq(0, 7, "file://") {
+        return uri.slice(7, uri.len());
+    }
+    uri
+}
+
+fn lsp_path_to_uri(path: str) -> str {
+    if path.len() > 7 && path.slice_eq(0, 7, "file://") {
+        return path;
+    }
+    let mut sb = StrBuf.with_capacity(path.len() + 16);
+    sb.push_str("file://");
+    sb.push_str(path);
+    sb.as_str()
+}
+
+fn lsp_json_u64(req: str, key: str) -> u64 {
+    let n = req.len();
+    let start = tool_json_find_key(req, key);
+    if start >= n {
+        return 0;
+    }
+    let mut e = start;
+    while e < n && req.byte_at_or(e, 0) >= 48 && req.byte_at_or(e, 0) <= 57 {
+        e += 1;
+    }
+    if e > start {
+        return req.slice(start, e).parse_u64().unwrap_or(0);
+    }
+    0
+}
+
+fn lsp_is_ident_ch(b: u64) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+// Extracts the identifier under 0-based `(line, ch)` in `src`.
+fn lsp_word_at(src: str, target_line: u64, target_ch: u64) -> str {
+    let total = src.len();
+    let mut pos: u64 = 0;
+    let mut line: u64 = 0;
+    while pos < total && line < target_line {
+        let nl = src.find_byte(10, pos).unwrap_or(total);
+        pos = nl + 1;
+        line += 1;
+    }
+    let line_end = src.find_byte(10, pos).unwrap_or(total);
+    let mut cursor = pos + target_ch;
+    if cursor > line_end {
+        cursor = line_end;
+    }
+    if cursor > pos && (cursor == line_end || !lsp_is_ident_ch(src.byte_at_or(cursor, 0))) {
+        if lsp_is_ident_ch(src.byte_at_or(cursor - 1, 0)) {
+            cursor -= 1;
+        }
+    }
+    if cursor >= line_end || !lsp_is_ident_ch(src.byte_at_or(cursor, 0)) {
+        return "";
+    }
+    let mut s = cursor;
+    while s > pos && lsp_is_ident_ch(src.byte_at_or(s - 1, 0)) {
+        s -= 1;
+    }
+    let mut e = cursor;
+    while e < line_end && lsp_is_ident_ch(src.byte_at_or(e, 0)) {
+        e += 1;
+    }
+    src.slice(s, e)
+}
+
+fn lsp_publish_diagnostics(uri: str, path: str)
+    uses { Io, Ffi }
+{
+    let diag_json = tool_check_json(path);
+    let status = tool_json_get_str(diag_json, "status");
+    let mut sb = StrBuf.with_capacity(512);
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"");
+    sb.push_str(tool_json_escape(uri));
+    sb.push_str("\",\"diagnostics\":[");
+    if status != "ok" {
+        let msg = tool_json_get_str(diag_json, "message");
+        let mut ln = lsp_json_u64(diag_json, "line");
+        let mut col = lsp_json_u64(diag_json, "col");
+        if ln > 0 { ln -= 1; }
+        if col > 0 { col -= 1; }
+        sb.push_str("{\"range\":{\"start\":{\"line\":");
+        sb.push_u64(ln);
+        sb.push_str(",\"character\":");
+        sb.push_u64(col);
+        sb.push_str("},\"end\":{\"line\":");
+        sb.push_u64(ln);
+        sb.push_str(",\"character\":");
+        sb.push_u64(col + 1);
+        sb.push_str("}},\"severity\":1,\"source\":\"axiomc\",\"message\":\"");
+        sb.push_str(tool_json_escape(msg));
+        sb.push_str("\"}");
+    }
+    sb.push_str("]}}");
+    lsp_send(sb.as_str());
+}
+
+fn lsp_line_count(src: str) -> u64 {
+    let total = src.len();
+    let mut pos: u64 = 0;
+    let mut lines: u64 = 1;
+    while pos < total {
+        let nl = src.find_byte(10, pos).unwrap_or(total);
+        if nl < total {
+            lines += 1;
+        }
+        pos = nl + 1;
+    }
+    lines
+}
+
+pub fn tool_lsp_serve()
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    let mut running = true;
+    while running {
+        let msg = lsp_read_message();
+        if msg.len() == 0 {
+            running = false;
+            continue;
+        }
+        let method = tool_json_get_str(msg, "method");
+        let id_raw = tool_json_get_raw_id(msg);
+
+        if method == "initialize" {
+            let mut sb = StrBuf.with_capacity(512);
+            sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            sb.push_str(id_raw);
+            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"axiomc-lsp\",\"version\":\"0.1.0\"}}}");
+            lsp_send(sb.as_str());
+        } else if method == "initialized" {
+            // No response required for notification.
+        } else if method == "shutdown" {
+            let mut sb = StrBuf.with_capacity(128);
+            sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            sb.push_str(id_raw);
+            sb.push_str(",\"result\":null}");
+            lsp_send(sb.as_str());
+        } else if method == "exit" {
+            running = false;
+        } else if method == "textDocument/didOpen" || method == "textDocument/didSave" || method == "textDocument/didChange" {
+            let uri = tool_json_get_str(msg, "uri");
+            let path = lsp_uri_to_path(uri);
+            if path.len() > 0 && sys_exists(path) {
+                lsp_publish_diagnostics(uri, path);
+            }
+        } else if method == "textDocument/hover" {
+            let uri = tool_json_get_str(msg, "uri");
+            let path = lsp_uri_to_path(uri);
+            let line = lsp_json_u64(msg, "line");
+            let ch = lsp_json_u64(msg, "character");
+            let src = Io.read_file(path).unwrap_or("");
+            let word = lsp_word_at(src, line, ch);
+            let info = tool_symbol_lookup(path, word);
+            let mut sb = StrBuf.with_capacity(512);
+            sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            sb.push_str(id_raw);
+            if info.len() > 0 {
+                sb.push_str(",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```axiom\\n");
+                sb.push_str(tool_json_escape(info));
+                sb.push_str("\\n```\"}}}");
+            } else {
+                sb.push_str(",\"result\":null}");
+            }
+            lsp_send(sb.as_str());
+        } else if method == "textDocument/definition" {
+            let uri = tool_json_get_str(msg, "uri");
+            let path = lsp_uri_to_path(uri);
+            let line = lsp_json_u64(msg, "line");
+            let ch = lsp_json_u64(msg, "character");
+            let src = Io.read_file(path).unwrap_or("");
+            let word = lsp_word_at(src, line, ch);
+            let loc = tool_symbol_location(path, word);
+            let mut sb = StrBuf.with_capacity(512);
+            sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            sb.push_str(id_raw);
+            if loc.len() > 0 {
+                let sep = loc.find_byte(124, 0).unwrap_or(loc.len());
+                let def_path = loc.slice(0, sep);
+                let mut def_line = loc.slice(sep + 1, loc.len()).parse_u64().unwrap_or(1);
+                if def_line > 0 { def_line -= 1; }
+                sb.push_str(",\"result\":{\"uri\":\"");
+                sb.push_str(tool_json_escape(lsp_path_to_uri(def_path)));
+                sb.push_str("\",\"range\":{\"start\":{\"line\":");
+                sb.push_u64(def_line);
+                sb.push_str(",\"character\":0},\"end\":{\"line\":");
+                sb.push_u64(def_line);
+                sb.push_str(",\"character\":0}}}}");
+            } else {
+                sb.push_str(",\"result\":null}");
+            }
+            lsp_send(sb.as_str());
+        } else if method == "textDocument/documentSymbol" {
+            let uri = tool_json_get_str(msg, "uri");
+            let path = lsp_uri_to_path(uri);
+            let syms = tool_doc_symbols_lsp(path);
+            let mut sb = StrBuf.with_capacity(syms.len() + 128);
+            sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            sb.push_str(id_raw);
+            sb.push_str(",\"result\":");
+            sb.push_str(syms);
+            sb.push_str("}");
+            lsp_send(sb.as_str());
+        } else if method == "textDocument/formatting" {
+            let uri = tool_json_get_str(msg, "uri");
+            let path = lsp_uri_to_path(uri);
+            let src = Io.read_file(path).unwrap_or("");
+            let formatted = tool_fmt_str(src);
+            let lc = lsp_line_count(src);
+            let mut sb = StrBuf.with_capacity(formatted.len() + 256);
+            sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            sb.push_str(id_raw);
+            sb.push_str(",\"result\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":");
+            sb.push_u64(lc + 1);
+            sb.push_str(",\"character\":0}},\"newText\":\"");
+            sb.push_str(tool_json_escape(formatted));
+            sb.push_str("\"}]}");
+            lsp_send(sb.as_str());
+        } else if id_raw != "null" {
+            let mut sb = StrBuf.with_capacity(128);
+            sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            sb.push_str(id_raw);
+            sb.push_str(",\"result\":null}");
+            lsp_send(sb.as_str());
+        }
+    }
+}

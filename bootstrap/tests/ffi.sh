@@ -360,8 +360,8 @@ reject arg_count 'fn bad() uses { Ffi } { let p = res_open(); }' 3 'another numb
 reject arg_type 'fn bad() uses { Ffi } { let p = res_open("x"); }' 3 'expected u64, found str' FFI_ARG_TYPE
 reject ptr_from_int 'fn bad() uses { Ffi } { res_close(5, 1); }' 3 'expected Ptr, found u64' FFI_ARG_TYPE
 reject ptr_to_int 'fn bad(p: Ptr) -> u64 { p }' 3 'expected u64, found Ptr' RETURN_TYPE_MISMATCH
-reject ptr_add 'fn bad(p: Ptr) -> Ptr { p + 1 }' 3 'expected u64 or i64' TYPE_MISMATCH
-reject ptr_order 'fn bad(p: Ptr) -> bool { p == p }' 3 'expected u64 or i64' -
+reject ptr_add 'fn bad(p: Ptr) -> Ptr { p + 1 }' 3 'expected u64, i64 or f64' TYPE_MISMATCH
+reject ptr_order 'fn bad(p: Ptr) -> bool { p == p }' 3 'expected u64, i64 or f64' -
 reject ptr_column 'table T { p: Ptr }' 2 'may not be the type' -
 reject vec_param 'extern fn take_vec(v: Vec<u64>) -> u64;' 2 'an external function takes only' -
 reject struct_result 'extern fn get_count() -> Count;' 2 'an external function returns only' -

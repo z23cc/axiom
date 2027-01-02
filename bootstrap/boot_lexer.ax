@@ -3,6 +3,7 @@ module boot_lexer
 import boot_state;
 import boot_diagnostics;
 import boot_loader;
+import boot_sys;
 
 // ============================================================================
 // SECTION 4: Z3-PROVEN LEXER
@@ -86,7 +87,7 @@ fn integer_digit(b: u64) -> u64 {
 }
 
 fn lex_number(text: str, start: u64) -> u64
-    uses { State, LoadedMods, Tokens, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Io, Ffi, Out, Console }
 {
     let mut i = start;
     let mut radix: u64 = 10;
@@ -102,6 +103,7 @@ fn lex_number(text: str, start: u64) -> u64
         }
     }
     let mut value: u64 = 0;
+    let mut overflow = false;
     let mut b = text.byte_at_or(i, 0);
     if integer_digit(b) >= radix {
         refuse_at(start, "expected a digit after the integer prefix");
@@ -109,9 +111,10 @@ fn lex_number(text: str, start: u64) -> u64
     while integer_digit(b) < radix {
         let d = integer_digit(b);
         if value > (18446744073709551615 - d) / radix {
-            refuse_at(start, "the integer does not fit in u64");
+            overflow = true;
+        } else {
+            value = value * radix + d;
         }
-        value = value * radix + d;
         i += 1;
         b = text.byte_at_or(i, 0);
         if b == 95 {
@@ -122,7 +125,57 @@ fn lex_number(text: str, start: u64) -> u64
             }
         }
     }
-    if is_ident_cont_byte(b) || (b == 46 && is_digit_byte(text.byte_at_or(i + 1, 0))) {
+    let is_dot_float = radix == 10 && b == 46 && is_digit_byte(text.byte_at_or(i + 1, 0));
+    let is_exp_float = radix == 10 && (b == 101 || b == 69);
+    if is_dot_float || is_exp_float {
+        if is_dot_float {
+            i += 1;
+            b = text.byte_at_or(i, 0);
+            while is_digit_byte(b) {
+                i += 1;
+                b = text.byte_at_or(i, 0);
+                if b == 95 {
+                    i += 1;
+                    b = text.byte_at_or(i, 0);
+                    if !is_digit_byte(b) {
+                        refuse_at(start, "place an underscore between two digits");
+                    }
+                }
+            }
+        }
+        if b == 101 || b == 69 {
+            i += 1;
+            b = text.byte_at_or(i, 0);
+            if b == 43 || b == 45 {
+                i += 1;
+                b = text.byte_at_or(i, 0);
+            }
+            if !is_digit_byte(b) {
+                refuse_at(start, "expected a digit in float exponent");
+            }
+            while is_digit_byte(b) {
+                i += 1;
+                b = text.byte_at_or(i, 0);
+                if b == 95 {
+                    i += 1;
+                    b = text.byte_at_or(i, 0);
+                    if !is_digit_byte(b) {
+                        refuse_at(start, "place an underscore between two digits");
+                    }
+                }
+            }
+        }
+        if is_ident_cont_byte(b) || (b == 46 && is_digit_byte(text.byte_at_or(i + 1, 0))) {
+            refuse_at(start, "invalid float literal");
+        }
+        let bits = sys_parse_f64_bits(text, start, i);
+        add_token(23, start, i, bits);
+        return i;
+    }
+    if overflow {
+        refuse_at(start, "the integer does not fit in u64");
+    }
+    if is_ident_cont_byte(b) {
         refuse_at(start, "invalid integer literal");
     }
     add_token(21, start, i, value);
@@ -188,7 +241,7 @@ fn lex_format(text: str, start: u64) -> u64
 }
 
 pub fn lex_source() -> u64
-    uses { State, LoadedMods, Tokens, Words, Symbols, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Words, Symbols, Io, Ffi, Out, Console }
 {
     Tokens.clear();
     let text = State[0].text;

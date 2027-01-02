@@ -462,7 +462,7 @@ fn main() -> u64 { let mut v = [1, 2]; add(mut v, v.pop()); v.len() }' \
 for name in Net Gpu Fs Rand Task Mem Arena Channel Tensor I64; do
     refused "local_$name" "fn main() -> u64 { let $name = 3; $name }" 3 'is a builtin name' "$name"
 done
-for name in u8 i32 f64 unit BytesError; do
+for name in u8 i32 f32 unit BytesError; do
     refused "struct_$name" "struct $name { v: u64 }
 fn main() -> u64 { let x = new $name { v: 3 }; x.v }" 3 'is also a builtin or trait name' ''
 done

@@ -615,7 +615,7 @@ fn parse_primary() -> u64
         }
         return new_node(25, tok, cond, yes, no);
     }
-    if k != 9 && k != 10 && k != 19 && k != 21 && k != 22 && k != 30 && k != 39 {
+    if k != 9 && k != 10 && k != 19 && k != 21 && k != 22 && k != 23 && k != 30 && k != 39 {
         refuse_expected("an expression");
     }
     let tok = bump();
@@ -627,6 +627,9 @@ fn parse_primary() -> u64
     }
     if k == 21 {
         return new_node(1, tok, Tokens[tok].int_val, 0, 0);
+    }
+    if k == 23 {
+        return new_node(272, tok, Tokens[tok].int_val, 0, 0);
     }
     if k == 22 {
         return new_node(5, tok, 0, 0, 0);
@@ -1091,7 +1094,7 @@ pub fn type_name(ty: u64) -> str
     if ty == 1 {
         return "no value";
     }
-    if ty == 8 {
+    if ty == 8 || ty == 11 || ty == 12 || ty == 13 {
         return "a generic type parameter";
     }
     if ty == 9 {
@@ -1283,7 +1286,7 @@ pub fn resolve_result(name: u64) -> u64
 }
 
 pub fn option_scalar(ty: u64) -> bool {
-    (ty >= 2 && ty <= 4) || ty == 7
+    (ty >= 2 && ty <= 4) || ty == 6 || ty == 7
 }
 
 pub fn resolve_option(name: u64) -> u64
@@ -1404,7 +1407,7 @@ fn parse_signature_type(free_fn: bool) -> u64
     if free_fn && is_state_type(ty) {
         return parse_state_type(tok);
     }
-    let scalar = (ty >= 2 && ty <= 4) || ty == 7;
+    let scalar = (ty >= 2 && ty <= 4) || ty == 6 || ty == 7;
     if !scalar && !(free_fn && (is_enum_type(ty) || is_struct_type(ty) || ty == 17 || ty == handler_type())) {
         refuse_name(tok, "", " may not be the type of this parameter, result or column in the self-hosted subset");
     }
@@ -2268,7 +2271,7 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
                 ty = parse_key_type();
             } else if visibility && container_start(tok) {
                 ty = parse_container(tok);
-            } else if ty != 2 && ty != 3 && ty != 4 && ty != 17 && !is_struct_type(ty) {
+            } else if ty != 2 && ty != 3 && ty != 4 && ty != 6 && ty != 17 && !is_struct_type(ty) {
                 refuse(tok, "only u64, bool, str, Ptr, named structs and Option<Record> are supported as struct fields");
             }
             add_param(col, ty, count);
@@ -2490,8 +2493,41 @@ pub fn has_param_type(head: u64, ty: u64) -> bool
 }
 
 // Returns the number of parameters, which are the last rows of `Params`.
-fn parse_params(self_ty: u64, binder: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
+pub fn is_generic_param(ty: u64) -> bool {
+    ty == 8 || (ty >= 11 && ty <= 13)
+}
+
+pub fn generic_param_index(ty: u64) -> u64 {
+    if ty == 8 {
+        return 0;
+    }
+    ty - 10
+}
+
+pub fn generic_param_ty(idx: u64) -> u64 {
+    if idx == 0 {
+        return 8;
+    }
+    10 + idx
+}
+
+pub fn find_binder_ty(binders: u64, tok: u64) -> u64
+    uses { State, Tokens, ListItems }
+{
+    let mut cur = binders;
+    let mut idx: u64 = 0;
+    while cur != 0 {
+        if same_tok(tok, ListItems[cur].node_id) {
+            return generic_param_ty(idx);
+        }
+        idx += 1;
+        cur = ListItems[cur].next;
+    }
+    0
+}
+
+fn parse_params(self_ty: u64, binders: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     let _lp = expect(30, "`(`");
     let inherent = is_struct_type(self_ty);
@@ -2511,9 +2547,13 @@ fn parse_params(self_ty: u64, binder: u64) -> u64
                 refuse(name, "the receiver must be the first parameter");
             }
             let _cl = expect(35, "`:`");
-            if binder != 0 && peek_k() == 20 && same_tok(State[0].pos, binder) {
+            let mut bty: u64 = 0;
+            if binders != 0 && peek_k() == 20 {
+                bty = find_binder_ty(binders, State[0].pos);
+            }
+            if bty != 0 {
                 let _type = bump();
-                add_param(name, 8, count);
+                add_param(name, bty, count);
             } else {
                 add_param(name, parse_param_type(self_ty), count);
             }
@@ -2537,16 +2577,19 @@ fn parse_params(self_ty: u64, binder: u64) -> u64
     count
 }
 
-fn parse_result(self_ty: u64, binder: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
+fn parse_result(self_ty: u64, binders: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
 {
     if eat(37) {
         if peek_k() == 20 && tok_is(State[0].pos, "unit") {
             refuse_old_form(State[0].pos, "UNIT_RETURN", "leave out the result type of a function without a result");
         }
-        if binder != 0 && peek_k() == 20 && same_tok(State[0].pos, binder) {
-            let _type = bump();
-            return 8;
+        if binders != 0 && peek_k() == 20 {
+            let bty = find_binder_ty(binders, State[0].pos);
+            if bty != 0 {
+                let _type = bump();
+                return bty;
+            }
         }
         if is_struct_type(self_ty) && peek_k() == 20 && tok_is(State[0].pos, "Result") {
             return parse_signature_type(true);
@@ -2609,34 +2652,59 @@ fn parse_generic(mi: u64, name: u64)
     if tok_is(name, "main") {
         refuse(name, "a generic main is not in the self-hosted subset");
     }
-    let binder = expect(20, "one type parameter");
-    if !eat(64) {
-        refuse(State[0].pos, "generic functions support one type parameter without bounds");
+    let mut binders: u64 = 0;
+    let mut btail: u64 = 0;
+    let mut bcount: u64 = 0;
+    while true {
+        let b = expect(20, "a type parameter");
+        if find_binder_ty(binders, b) != 0 {
+            refuse_name(b, "duplicate type parameter ", "");
+        }
+        bcount += 1;
+        if bcount > 4 {
+            refuse(b, "generic functions support up to 4 type parameters without bounds");
+        }
+        btail = append_item(btail, b);
+        if binders == 0 {
+            binders = btail;
+        }
+        if eat(64) {
+            break;
+        }
+        if !eat(34) {
+            refuse(State[0].pos, "generic functions support up to 4 type parameters without bounds");
+        }
     }
-    let count = parse_params(0, binder);
+    let count = parse_params(0, binders);
     let params = first_param(count);
-    let ret = parse_result(0, binder);
+    let ret = parse_result(0, binders);
     if peek_k() >= 13 && peek_k() <= 15 {
         refuse(State[0].pos, "generic functions cannot have effects or contracts in the self-hosted subset");
     }
+    let mut seen_mask: u64 = 0;
     let mut p = params;
-    let mut inferred = false;
     while p != 0 {
         let ty = Params[p].ty;
-        if ty == 8 {
-            inferred = true;
-        } else if ty != 2 && ty != 3 {
-            refuse(Params[p].name_tok, "only direct type parameters, u64 and bool are supported in generic signatures");
+        if is_generic_param(ty) {
+            seen_mask |= 1 << generic_param_index(ty);
+        } else if ty != 2 && ty != 3 && ty != 4 && ty != 6 && ty != 7 {
+            refuse(Params[p].name_tok, "only direct type parameters and scalar types are supported in generic signatures");
         }
         p = Params[p].next;
     }
-    if !inferred {
-        refuse_name(binder, "cannot infer ", " without a direct parameter of that type");
+    let mut cur = binders;
+    let mut bi: u64 = 0;
+    while cur != 0 {
+        if ((seen_mask >> bi) & 1) == 0 {
+            refuse_name(ListItems[cur].node_id, "cannot infer ", " without a direct parameter of that type");
+        }
+        bi += 1;
+        cur = ListItems[cur].next;
     }
-    if ret != 8 && ret != 1 && ret != 2 && ret != 3 {
-        refuse(name, "only direct type parameters, u64 and bool are supported as generic results");
+    if !is_generic_param(ret) && ret != 1 && ret != 2 && ret != 3 && ret != 4 && ret != 6 && ret != 7 {
+        refuse(name, "only direct type parameters and scalar types are supported as generic results");
     }
-    let def = new_node(64, name, mi, binder, params);
+    let def = new_node(64, name, mi, binders, params);
     AstNodes[def].d = count;
     AstNodes[def].ty = ret;
     AstNodes[def].f = AstNodes[0].a;
@@ -2765,7 +2833,7 @@ fn parse_test(mi: u64)
 }
 
 fn parse_trait()
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Traits, TraitFns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Traits, TraitFns, Io, Out, Console }
 {
     let _tk = bump();
     let trait_id = Traits.len();

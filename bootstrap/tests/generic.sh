@@ -13,10 +13,16 @@ trap 'exit 1' HUP INT TERM
 
 id='fn id<T>(x: T) -> T { x }'
 choose='fn choose<T>(pick: bool, a: T, b: T) -> T { if pick { return a; } b }'
+first='fn first<A, B>(a: A, b: B) -> A { let r: A = a; r }'
+second='fn second<A, B>(a: A, b: B) -> B { b }'
+swap_second='fn swap_second<X, Y>(x: X, y: Y) -> X { second(y, x) }'
 cat > "$out/reuse.ax" <<AX
 module reuse
 $id
 $choose
+$first
+$second
+$swap_second
 fn unused<T>(x: T) -> T { x }
 
 fn main() -> u64 uses { Console } {
@@ -24,7 +30,11 @@ fn main() -> u64 uses { Console } {
     let yes = id(true);
     let small = id(7);
     let no = id(false);
-    Console.print(big, yes, small, no);
+    let msg = id("ok");
+    let flt = second(msg, 3.5);
+    let swapped = swap_second(small, flt);
+    let picked = first(big, no);
+    Console.print(big, yes, small, no, msg, flt, swapped, picked);
     Console.print(choose(yes, big, small), choose(no, no, yes));
     Console.print(choose(no, big, small), choose(yes, no, yes));
     choose(id(yes), id(big), small) - 4294967296
@@ -32,7 +42,7 @@ fn main() -> u64 uses { Console } {
 AX
 
 cat > "$out/expected" <<'TRACE'
-4294967338 true 7 false
+4294967338 true 7 false ok 3.5 7 4294967338
 4294967338 true
 7 false
 [Axiom Stage-1 Native] 42
@@ -115,10 +125,11 @@ fn main() -> u64 { constant() }'
 reject entry 2 'generic main' accepted 'fn main<T>() -> u64 { 0 }'
 reject nested_type 2 'only Vec<u64>' accepted 'fn size<T>(v: Vec<T>) -> u64 { v.len() }
 fn main() -> u64 { 0 }'
-reject two_params 2 'one type parameter' accepted 'fn first<T, U>(x: T, y: U) -> T { x }
-fn main() -> u64 { first(42, false) }'
-reject string_arg 3 'only u64 and bool' accepted "$id
-fn main() -> u64 { let x = id(\"hello\"); 0 }"
+reject five_params 2 'up to 4 type parameters' accepted 'fn f<A, B, C, D, E>(a: A, b: B, c: C, d: D, e: E) -> A { a }
+fn main() -> u64 { f(1, 2, 3, 4, 5) }'
+reject struct_arg 3 'only scalar type arguments' accepted "struct S { n: u64 }
+$id
+fn main() -> u64 { let s = new S { n: 1 }; let x = id(s); x.n }"
 reject shader 2 'generic' accepted "@gpu $id
 fn main() -> u64 { 0 }"
 reject effects 2 'generic' accepted 'fn id<T>(x: T) -> T uses { Console } { x }

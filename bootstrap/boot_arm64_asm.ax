@@ -76,8 +76,12 @@ fn asm_fn_sym(fi: u64)
         Out.str("_");
     } else if Fns[fi].generic_def != 0 {
         Out.str("_s1_generic_");
-        Out.str(type_name(Fns[fi].type_arg));
-        Out.str("_");
+        let mut packed = Fns[fi].type_arg;
+        while packed != 0 {
+            Out.str(type_name(packed % 256));
+            Out.str("_");
+            packed /= 256;
+        }
     } else {
         Out.str("_s1_fn_");
     }
@@ -712,7 +716,7 @@ fn asm_tree_is_leaf(nid: u64) -> bool
         return true;
     }
     let k = AstNodes[nid].kind;
-    if k == 1 || k == 9 || k == 5 || k == 160 || k == 161 {
+    if k == 1 || k == 9 || k == 5 || k == 160 || k == 161 || k == 272 {
         return true;
     }
     if k == 61 {
@@ -721,7 +725,7 @@ fn asm_tree_is_leaf(nid: u64) -> bool
     if k == 2 || k == 251 {
         return !asm_is_indirect(AstNodes[nid].ty) && !asm_is_option_pair(AstNodes[nid].ty);
     }
-    if k == 6 || k == 32 || k == 12 || k == 172 || k == 175 || k == 214 || k == 240 || k == 244 || k == 250 {
+    if k == 6 || k == 32 || k == 12 || k == 172 || k == 175 || k == 214 || k == 240 || k == 244 || k == 250 || k == 273 {
         return asm_tree_is_leaf(AstNodes[nid].a);
     }
     if k == 3 || k == 33 {
@@ -772,6 +776,67 @@ fn asm_tree_is_leaf(nid: u64) -> bool
         return asm_tree_is_leaf(AstNodes[nid].b);
     }
     false
+}
+
+fn asm_expr_inline_safe(nid: u64) -> bool
+    uses { AstNodes, Params }
+{
+    if nid == 0 {
+        return true;
+    }
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 9 || k == 272 {
+        return true;
+    }
+    if k == 2 {
+        return !asm_is_indirect(AstNodes[nid].ty) && !asm_is_option_pair(AstNodes[nid].ty);
+    }
+    if k == 6 || k == 32 || k == 273 {
+        return asm_expr_inline_safe(AstNodes[nid].a);
+    }
+    if k == 3 || k == 33 {
+        return asm_expr_inline_safe(AstNodes[nid].b) && asm_expr_inline_safe(AstNodes[nid].c);
+    }
+    if k == 13 {
+        return asm_expr_inline_safe(AstNodes[nid].a)
+            && asm_expr_inline_safe(AstNodes[nid].b)
+            && asm_expr_inline_safe(AstNodes[nid].c);
+    }
+    false
+}
+
+// Inlineable tiny pure-leaf function: 0..4 scalar params, no local slots, 0 statements,
+// single pure expression tail (<= 24 AST nodes). Safely expands into x2..x5 inside any
+// non-leaf caller (whose own variables live in x19..x28) with zero `bl`/`ret` overhead!
+fn asm_can_inline(callee: u64) -> bool
+    uses { State, Tokens, AstNodes, ListItems, Params, Fns, SymTab }
+{
+    if State[0].cur_lbl != 0 || callee == State[0].fn_id {
+        return false;
+    }
+    let pc = Fns[callee].param_count;
+    if Fns[callee].receiver != 0 || pc > 4 || Fns[callee].slots != pc || Fns[callee].has_contract {
+        return false;
+    }
+    if Fns[callee].last_node - Fns[callee].first_node > 24 {
+        return false;
+    }
+    if Fns[callee].ret == 1 || asm_is_indirect(Fns[callee].ret) || asm_is_option_pair(Fns[callee].ret) {
+        return false;
+    }
+    let blk = Fns[callee].body;
+    if AstNodes[blk].a != 0 || AstNodes[blk].b == 0 {
+        return false;
+    }
+    let mut s: u64 = 0;
+    while s < pc {
+        let ty = asm_slot_ty(callee, s);
+        if asm_is_indirect(ty) || asm_is_option_pair(ty) {
+            return false;
+        }
+        s += 1;
+    }
+    asm_expr_inline_safe(AstNodes[blk].b)
 }
 
 // Pure leaf functions (<= 6 scalar slots, zero calls, zero frame spills) allocate their
@@ -973,7 +1038,7 @@ fn asm_is_direct_leaf(nid: u64) -> bool
     uses { State, AstNodes, Params, Fns, SymTab }
 {
     let k = AstNodes[nid].kind;
-    if k == 1 || k == 9 || k == 5 {
+    if k == 1 || k == 9 || k == 5 || k == 272 {
         return true;
     }
     if k == 61 {
@@ -990,7 +1055,7 @@ fn asm_emit_direct_leaf(nid: u64, dst_reg: u64)
     uses { State, AstNodes, Params, Fns, SymTab, StrPool, Out }
 {
     let k = AstNodes[nid].kind;
-    if k == 1 || k == 9 || k == 61 {
+    if k == 1 || k == 9 || k == 61 || k == 272 {
         asm_imm(dst_reg, AstNodes[nid].a);
         return;
     }
@@ -1082,6 +1147,61 @@ fn asm_cond_str(op: u64, signed: bool, opposite: bool) -> str {
     "hs"
 }
 
+fn asm_f64_cond_str(op: u64, opposite: bool) -> str {
+    if op == 60 {
+        if opposite { return "ne"; }
+        return "eq";
+    }
+    if op == 61 {
+        if opposite { return "eq"; }
+        return "ne";
+    }
+    if op == 62 {
+        if opposite { return "pl"; }
+        return "mi";
+    }
+    if op == 63 {
+        if opposite { return "hi"; }
+        return "ls";
+    }
+    if op == 64 {
+        if opposite { return "le"; }
+        return "gt";
+    }
+    if opposite { return "lt"; }
+    "ge"
+}
+
+fn asm_f64_compare(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let regs = asm_operands(AstNodes[nid].b, AstNodes[nid].c);
+    Out.str("  fmov d0, ");
+    asm_reg(regs / 32);
+    Out.str("\n  fmov d1, ");
+    asm_reg(regs % 32);
+    Out.str("\n  fcmp d0, d1\n");
+}
+
+fn asm_f64_arith_regs(op: u64, l: u64, r: u64)
+    uses { Out }
+{
+    Out.str("  fmov d0, ");
+    asm_reg(l);
+    Out.str("\n  fmov d1, ");
+    asm_reg(r);
+    if op == 40 {
+        Out.str("\n  fadd d0, d0, d1\n");
+    } else if op == 41 {
+        Out.str("\n  fsub d0, d0, d1\n");
+    } else if op == 42 {
+        Out.str("\n  fmul d0, d0, d1\n");
+    } else {
+        Out.str("\n  fdiv d0, d0, d1\n");
+    }
+    Out.str("  fmov x0, d0\n");
+}
+
 fn asm_compare(nid: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
@@ -1127,6 +1247,15 @@ fn asm_branch_true(cond: u64, target_lbl: u64)
             return;
         }
         if op >= 60 && op <= 65 {
+            if AstNodes[AstNodes[cond].b].ty == 6 || AstNodes[AstNodes[cond].c].ty == 6 {
+                asm_f64_compare(cond);
+                Out.str("  b.");
+                Out.str(asm_f64_cond_str(op, false));
+                Out.str(" L");
+                Out.u64(target_lbl);
+                Out.str("\n");
+                return;
+            }
             let signed = AstNodes[AstNodes[cond].b].ty == 7 || AstNodes[AstNodes[cond].c].ty == 7;
             asm_compare(cond);
             Out.str("  b.");
@@ -1172,6 +1301,15 @@ fn asm_branch_false(cond: u64, target_lbl: u64)
             return;
         }
         if op >= 60 && op <= 65 {
+            if AstNodes[AstNodes[cond].b].ty == 6 || AstNodes[AstNodes[cond].c].ty == 6 {
+                asm_f64_compare(cond);
+                Out.str("  b.");
+                Out.str(asm_f64_cond_str(op, true));
+                Out.str(" L");
+                Out.u64(target_lbl);
+                Out.str("\n");
+                return;
+            }
             let signed = AstNodes[AstNodes[cond].b].ty == 7 || AstNodes[AstNodes[cond].c].ty == 7;
             asm_compare(cond);
             Out.str("  b.");
@@ -2216,6 +2354,8 @@ fn asm_print(nid: u64)
             Out.str("  bl _ax_print_u64\n");
         } else if ty == 7 {
             Out.str("  bl _ax_print_i64\n");
+        } else if ty == 6 {
+            Out.str("  bl _axiom_f64_bits_print\n");
         } else if ty == 3 {
             Out.str("  bl _ax_print_bool\n");
         } else {
@@ -3084,7 +3224,29 @@ fn asm_expr_into(nid: u64)
         return;
     }
     if k == 4 {
-        asm_invoke_call(0, AstNodes[nid].e, 0, 0, 0, AstNodes[nid].b, ty, true, 0);
+        let callee = AstNodes[nid].e;
+        if asm_can_inline(callee) {
+            let pop_bytes = asm_eval_call_args(false, 0, AstNodes[nid].b);
+            let pc = Fns[callee].param_count;
+            let mut pi = pc;
+            while pi > 0 {
+                pi -= 1;
+                Out.str("  mov x");
+                Out.u64(2 + pi);
+                Out.str(", x");
+                Out.u64(pi);
+                Out.str("\n");
+            }
+            let saved_fn = State[0].fn_id;
+            State[0].fn_id = callee;
+            State[0].cur_lbl = 1;
+            asm_expr(AstNodes[Fns[callee].body].b);
+            State[0].fn_id = saved_fn;
+            State[0].cur_lbl = 0;
+            asm_sp_adjust(false, pop_bytes);
+            return;
+        }
+        asm_invoke_call(0, callee, 0, 0, 0, AstNodes[nid].b, ty, true, 0);
         return;
     }
     if k == 72 {
@@ -3153,7 +3315,7 @@ fn asm_expr_to(nid: u64, dst: u64)
         asm_table_cell_read_to(AstNodes[nid].e, AstNodes[nid].f, AstNodes[nid].b, dst);
         return;
     }
-    if (k == 3 || k == 33) && (AstNodes[nid].a <= 44 || k == 33) {
+    if (k == 3 || k == 33) && (AstNodes[nid].a <= 44 || k == 33) && AstNodes[nid].ty != 6 {
         asm_arith_to(AstNodes[nid].a, AstNodes[nid].b, AstNodes[nid].c, AstNodes[nid].ty == 7, dst);
         return;
     }
@@ -3267,6 +3429,8 @@ fn asm_format(pieces: u64)
             Out.str("  bl _axiom_u64_to_str\n");
         } else if ty == 7 {
             Out.str("  bl _axiom_i64_to_str\n");
+        } else if ty == 6 {
+            Out.str("  bl _axiom_f64_bits_to_str\n");
         } else if ty == 3 {
             Out.str("  bl _axiom_bool_to_str\n");
         }
@@ -3280,8 +3444,17 @@ fn asm_expr(nid: u64)
 {
     let k = AstNodes[nid].kind;
     let ty = AstNodes[nid].ty;
-    if k == 1 || k == 9 || k == 61 {
+    if k == 1 || k == 9 || k == 61 || k == 272 {
         asm_imm(0, AstNodes[nid].a);
+        return;
+    }
+    if k == 273 {
+        asm_expr(AstNodes[nid].a);
+        if AstNodes[nid].b != 0 {
+            Out.str("  scvtf d0, x0\n  fmov x0, d0\n");
+        } else {
+            Out.str("  ucvtf d0, x0\n  fmov x0, d0\n");
+        }
         return;
     }
     if k == 2 || k == 124 || k == 251 || (k == 123 && !is_struct_type(AstNodes[nid].c)) {
@@ -3334,6 +3507,10 @@ fn asm_expr(nid: u64)
     }
     if k == 32 {
         asm_expr(AstNodes[nid].a);
+        if ty == 6 {
+            Out.str("  movz x9, #32768, lsl #48\n  eor x0, x0, x9\n");
+            return;
+        }
         Out.str("  negs x0, x0\n  b.vs _ax_fault_1\n");
         return;
     }
@@ -3351,6 +3528,18 @@ fn asm_expr(nid: u64)
             Out.str("\n");
             asm_expr(AstNodes[nid].c);
             asm_emit_label(l_end);
+            return;
+        }
+        if AstNodes[AstNodes[nid].b].ty == 6 || AstNodes[AstNodes[nid].c].ty == 6 {
+            if op <= 43 {
+                let regs = asm_operands(AstNodes[nid].b, AstNodes[nid].c);
+                asm_f64_arith_regs(op, regs / 32, regs % 32);
+                return;
+            }
+            asm_f64_compare(nid);
+            Out.str("  cset x0, ");
+            Out.str(asm_f64_cond_str(op, false));
+            Out.str("\n");
             return;
         }
         if op <= 44 || k == 33 {
@@ -3381,7 +3570,29 @@ fn asm_expr(nid: u64)
         return;
     }
     if k == 4 {
-        asm_invoke_call(0, AstNodes[nid].e, 0, 0, 0, AstNodes[nid].b, ty, true, 0);
+        let callee = AstNodes[nid].e;
+        if asm_can_inline(callee) {
+            let pop_bytes = asm_eval_call_args(false, 0, AstNodes[nid].b);
+            let pc = Fns[callee].param_count;
+            let mut pi = pc;
+            while pi > 0 {
+                pi -= 1;
+                Out.str("  mov x");
+                Out.u64(2 + pi);
+                Out.str(", x");
+                Out.u64(pi);
+                Out.str("\n");
+            }
+            let saved_fn = State[0].fn_id;
+            State[0].fn_id = callee;
+            State[0].cur_lbl = 1;
+            asm_expr(AstNodes[Fns[callee].body].b);
+            State[0].fn_id = saved_fn;
+            State[0].cur_lbl = 0;
+            asm_sp_adjust(false, pop_bytes);
+            return;
+        }
+        asm_invoke_call(0, callee, 0, 0, 0, AstNodes[nid].b, ty, true, 0);
         return;
     }
     if k == 71 {
@@ -3697,7 +3908,11 @@ fn asm_table_assign(nid: u64)
         Out.str("\n");
     }
     Out.str("  ldr x13, [x12]\n");
-    asm_arith_regs(op - 300, 13, 14, AstNodes[nid].ty == 7, AstNodes[val_node].kind == 1);
+    if AstNodes[nid].ty == 6 {
+        asm_f64_arith_regs(op - 300, 13, 14);
+    } else {
+        asm_arith_regs(op - 300, 13, 14, AstNodes[nid].ty == 7, AstNodes[val_node].kind == 1);
+    }
     Out.str("  str x0, [x12]\n");
 }
 
@@ -4480,6 +4695,8 @@ fn emit_arm64_asm_inner(is_tests: bool) -> u64
         Out.str("  adrp x0, L_banner@PAGE\n  add x0, x0, L_banner@PAGEOFF\n  bl _ax_print_str\n  mov x0, x19\n");
         if Fns[main_fi].ret == 7 {
             Out.str("  bl _ax_print_i64\n");
+        } else if Fns[main_fi].ret == 6 {
+            Out.str("  bl _axiom_f64_bits_print\n");
         } else {
             Out.str("  bl _ax_print_u64\n");
         }

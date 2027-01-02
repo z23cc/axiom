@@ -10,7 +10,7 @@ import boot_state;
 //   180 extern, 181 sanitize, 185 ?
 //   1 module, 2 fn, 3 let, 4 mut, 5 if, 6 else, 7 while, 8 return, 9 true, 10 false, 11 import,
 //   12 table, 13 uses, 14 requires, 15 ensures, 16 trait, 17 impl, 18 for, 19 comptime, 25 arena,
-//   20 name, 21 integer, 22 string, 26 match, 27 _ (reserved), 28 invariant, 29 struct,
+//   20 name, 21 integer, 22 string, 23 float, 26 match, 27 _ (reserved), 28 invariant, 29 struct,
 //   30..39 and 45 punctuation, 40..44 arithmetic, 46 !, 47 |, 48 =>,
 //   50 =, 300 + an operator: its compound assignment, 60..65 comparison, 70 &&, 71 ||, 72..74 wrapping arithmetic,
 //   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 91 @server, 92 typestate, 93 take,
@@ -128,7 +128,7 @@ pub fn build_symbols()
     symbol("?", 185);
 }
 
-// Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 7 i64, 8 the bound type in a generic signature.
+// Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 f64, 7 i64, 8 the bound type in a generic signature.
 // 9 is a read-only fn(u64) -> u64 parameter.
 // 5, 10 and 14..16 are containers with one owner: Vec<u64>, Vec<u8>, Map<str, u64>, StrBuf and
 // Map<u64, u64>. A call can move a Vec<u64>. The others stay with their `let`.
@@ -149,6 +149,7 @@ pub fn build_types()
     uses { Types }
 {
     let _u = Types.insert("u64", 2, true);
+    let _f = Types.insert("f64", 6, true);
     let _i = Types.insert("i64", 7, true);
     let _b = Types.insert("bool", 3, true);
     let _s = Types.insert("str", 4, true);
@@ -452,6 +453,8 @@ pub fn build_constructs()
     construct(64, "a generic function", true, true, true, true);
     construct(270, "`for`", true, false, false, false);
     construct(271, "a test", true, true, true, true);
+    construct(272, "a float", true, false, false, false);
+    construct(273, "a float conversion", true, false, false, false);
 }
 
 pub fn word(text: str, kind: u64)

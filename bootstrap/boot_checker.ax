@@ -495,7 +495,7 @@ fn check_expr_type(nid: u64, want: u64)
     let k = AstNodes[nid].kind;
     if (is_option_type(want) && (k == 150 || k == 151 || k == 25))
         || (is_result_type(want) && (k == 190 || k == 191 || k == 25))
-        || (k == 25 && (want == 2 || want == 3 || want == 7))
+        || (k == 25 && (want == 2 || want == 3 || want == 6 || want == 7))
         || (k == 21 && want == 10) || k == 152 || k == 193 || k == 210 {
         AstNodes[nid].ty = want;
     }
@@ -991,7 +991,10 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
     if count != param_count {
         refuse_name(tok, "", " is called with another number of arguments than it has parameters");
     }
-    let mut inferred: u64 = 0;
+    let mut inf0: u64 = 0;
+    let mut inf1: u64 = 0;
+    let mut inf2: u64 = 0;
+    let mut inf3: u64 = 0;
     let mut held: u64 = 0;
     let mut cur = args;
     let mut p = params;
@@ -1010,15 +1013,20 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
             check_callback(arg);
         } else if Params[p].ty == handler_type() {
             check_handler(arg);
-        } else if Params[p].ty == 8 {
+        } else if is_generic_param(Params[p].ty) {
             let ty = check_expr(arg);
-            if ty != 2 && ty != 3 && ty != 8 {
-                refuse(AstNodes[arg].tok, "generic functions support only u64 and bool type arguments");
+            if ty != 2 && ty != 3 && ty != 4 && ty != 6 && ty != 7 && !is_generic_param(ty) {
+                refuse(AstNodes[arg].tok, "generic functions support only scalar type arguments");
             }
-            if inferred == 0 {
-                inferred = ty;
+            let idx = generic_param_index(Params[p].ty);
+            if idx == 0 {
+                if inf0 == 0 { inf0 = ty; } else { check_type(AstNodes[arg].tok, ty, inf0); }
+            } else if idx == 1 {
+                if inf1 == 0 { inf1 = ty; } else { check_type(AstNodes[arg].tok, ty, inf1); }
+            } else if idx == 2 {
+                if inf2 == 0 { inf2 = ty; } else { check_type(AstNodes[arg].tok, ty, inf2); }
             } else {
-                check_type(AstNodes[arg].tok, ty, inferred);
+                if inf3 == 0 { inf3 = ty; } else { check_type(AstNodes[arg].tok, ty, inf3); }
             }
         } else {
             held = check_arg(arg, p, held);
@@ -1027,12 +1035,19 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
         p = Params[p].next;
     }
     give_back(held);
-    inferred
+    inf0 + inf1 * 256 + inf2 * 65536 + inf3 * 16777216
+}
+
+fn generic_arg_at(packed: u64, idx: u64) -> u64 {
+    if idx == 0 { return packed % 256; }
+    if idx == 1 { return (packed / 256) % 256; }
+    if idx == 2 { return (packed / 65536) % 256; }
+    (packed / 16777216) % 256
 }
 
 fn concrete_type(ty: u64, arg: u64) -> u64 {
-    if ty == 8 {
-        return arg;
+    if is_generic_param(ty) {
+        return generic_arg_at(arg, generic_param_index(ty));
     }
     ty
 }
@@ -1519,11 +1534,11 @@ fn check_output(nid: u64, record: bool) -> u64
         if record && is_tainted_type(ty) {
             refuse(AstNodes[arg].tok, "a Tainted value cannot go into AuditLog.record without sanitize");
         }
-        if (ty < 2 || (ty > 4 && ty != 7)) && !(record && is_key_type(ty)) {
+        if (ty < 2 || (ty > 4 && ty != 6 && ty != 7)) && !(record && is_key_type(ty)) {
             if record {
-                refuse(AstNodes[arg].tok, "`AuditLog.record` accepts u64, i64, bool and str in the self-hosted subset");
+                refuse(AstNodes[arg].tok, "`AuditLog.record` accepts u64, i64, f64, bool and str in the self-hosted subset");
             }
-            refuse(AstNodes[arg].tok, "`Console.print` prints u64, i64, bool and str in the self-hosted subset");
+            refuse(AstNodes[arg].tok, "`Console.print` prints u64, i64, f64, bool and str in the self-hosted subset");
         }
         cur = ListItems[cur].next;
     }
@@ -1697,7 +1712,7 @@ fn check_struct_layout(def: u64)
         if owns_buffer(ty) && AstNodes[def].d < 2 {
             AstNodes[def].d += 2;
         }
-        if AstNodes[def].d != 0 || ty == 3 || unsupported_proof_struct(ty) {
+        if AstNodes[def].d != 0 || ty == 3 || ty == 6 || unsupported_proof_struct(ty) {
             AstNodes[def].e = 1;
         }
         at += 1;
@@ -1927,7 +1942,7 @@ fn bind_variant(arm: u64, ty: u64)
 fn arm_type(ty: u64) -> bool
     uses { AstNodes, Params }
 {
-    !owns_buffer(ty) && ((ty >= 1 && ty <= 4) || ty == 7 || ty == 8 || is_enum_type(ty) || is_struct_type(ty)
+    !owns_buffer(ty) && ((ty >= 1 && ty <= 4) || ty == 6 || ty == 7 || is_generic_param(ty) || is_enum_type(ty) || is_struct_type(ty)
         || is_option_type(ty) || is_result_type(ty) || is_key_type(ty))
 }
 
@@ -2017,10 +2032,40 @@ fn check_operator(nid: u64) -> u64
         }
         return 3;
     }
-    if l != 2 && l != 7 && !is_key_type(l) {
-        refuse(AstNodes[lhs].tok, "expected u64 or i64");
+    if l != 2 && l != 6 && l != 7 && !is_key_type(l) {
+        refuse(AstNodes[lhs].tok, "expected u64, i64 or f64");
     }
     let r = check_expr(rhs);
+    if l == 6 || r == 6 {
+        let valid_op = (op >= 40 && op <= 43) || (op >= 60 && op <= 65);
+        if !valid_op || AstNodes[nid].kind == 33 {
+            refuse(tok, "this operator is not supported on f64");
+        }
+        if l != 6 && l != 2 && l != 7 {
+            check_type(AstNodes[lhs].tok, l, 6);
+        }
+        if r != 6 && r != 2 && r != 7 {
+            check_type(AstNodes[rhs].tok, r, 6);
+        }
+        if l == 2 || l == 7 {
+            let mut sflag: u64 = 0;
+            if l == 7 { sflag = 1; }
+            let conv = new_node(273, AstNodes[lhs].tok, lhs, sflag, 0);
+            AstNodes[conv].ty = 6;
+            AstNodes[nid].b = conv;
+        }
+        if r == 2 || r == 7 {
+            let mut sflag: u64 = 0;
+            if r == 7 { sflag = 1; }
+            let conv = new_node(273, AstNodes[rhs].tok, rhs, sflag, 0);
+            AstNodes[conv].ty = 6;
+            AstNodes[nid].c = conv;
+        }
+        if op >= 60 && op <= 65 {
+            return 3;
+        }
+        return 6;
+    }
     if is_key_type(l) || is_key_type(r) {
         // Stage-0 compares a key with a number, and two keys only for equality.
         let equality = (op == 60 || op == 61) && l == r;
@@ -2635,8 +2680,8 @@ fn expr_type(nid: u64) -> u64
             }
             let ty = check_expr(piece);
             check_text(AstNodes[piece].tok, ty);
-            if ty < 2 || (ty > 4 && ty != 7) {
-                refuse(AstNodes[piece].tok, "an f-string takes u64, i64, bool and str in the self-hosted subset");
+            if ty < 2 || (ty > 4 && ty != 6 && ty != 7) {
+                refuse(AstNodes[piece].tok, "an f-string takes u64, i64, f64, bool and str in the self-hosted subset");
             }
             cur = ListItems[cur].next;
         }
@@ -2653,8 +2698,8 @@ fn expr_type(nid: u64) -> u64
         }
         let ty = check_expr(AstNodes[nid].a);
         // Cleanup finds the owner of a vector by the node that makes it, which would be hidden here.
-        if ty == 0 || (ty > 4 && ty != 7 && !is_key_type(ty)) {
-            refuse(tok, "a `@server` block gives u64, i64, bool, str or a key in the self-hosted subset");
+        if ty == 0 || (ty > 4 && ty != 6 && ty != 7 && !is_key_type(ty)) {
+            refuse(tok, "a `@server` block gives u64, i64, f64, bool, str or a key in the self-hosted subset");
         }
         return ty;
     }
@@ -2681,6 +2726,9 @@ fn expr_type(nid: u64) -> u64
     if k == 1 {
         return 2;
     }
+    if k == 272 || k == 273 {
+        return 6;
+    }
     if k == 9 {
         return 3;
     }
@@ -2690,8 +2738,11 @@ fn expr_type(nid: u64) -> u64
     if k == 32 {
         let inner = AstNodes[nid].a;
         let ty = check_expr(inner);
+        if ty == 6 {
+            return 6;
+        }
         if ty != 2 && ty != 7 {
-            refuse(tok, "unary `-` expects u64 or i64");
+            refuse(tok, "unary `-` expects u64, i64 or f64");
         }
         if ty == 2 && AstNodes[inner].kind == 1 {
             let magnitude = AstNodes[inner].a;
@@ -3037,7 +3088,7 @@ fn expr_type(nid: u64) -> u64
 fn check_text(tok: u64, ty: u64)
     uses { State, LoadedMods, Tokens, Types, AstNodes, Tables, Io, Out, Console }
 {
-    if (ty >= 1 && ty <= 4) || ty == 7 || ty == 18 || ty == 19 || is_key_type(ty) || is_tainted_type(ty) || is_secret_type(ty) {
+    if (ty >= 1 && ty <= 4) || ty == 6 || ty == 7 || ty == 18 || ty == 19 || is_key_type(ty) || is_tainted_type(ty) || is_secret_type(ty) {
         return;
     }
     Out.reset();
@@ -3164,8 +3215,13 @@ fn check_let(nid: u64)
             ty = annotation;
         } else if tok_is(annotation, "Tainted") {
             ty = 19;
-        } else if def != 0 && same_tok(annotation, AstNodes[def].b) {
-            ty = Fns[fi].type_arg;
+        } else if def != 0 && AstNodes[def].kind == 64 && find_binder_ty(AstNodes[def].b, annotation) != 0 {
+            let bty = find_binder_ty(AstNodes[def].b, annotation);
+            if Fns[fi].type_arg == 8 {
+                ty = bty;
+            } else {
+                ty = concrete_type(bty, Fns[fi].type_arg);
+            }
         } else {
             ty = type_code(annotation);
         }
@@ -3387,7 +3443,13 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         let ty = check_column(nid, AstNodes[nid].d);
         AstNodes[nid].ty = ty;
         if AstNodes[nid].a != 50 && ty != 7 {
-            check_type(tok, ty, 2);
+            if ty == 6 {
+                if AstNodes[nid].a < 340 || AstNodes[nid].a > 343 {
+                    refuse(tok, "this compound assignment is not supported on f64");
+                }
+            } else {
+                check_type(tok, ty, 2);
+            }
         }
         let value = AstNodes[nid].c;
         if AstNodes[nid].a != 377 && AstNodes[nid].a != 378 {
@@ -3468,6 +3530,29 @@ fn check_conditions(head: u64)
         check_expr_type(ListItems[cur].node_id, 3);
         cur = ListItems[cur].next;
     }
+}
+
+pub fn has_f64(fi: u64) -> bool
+    uses { Fns, Params, AstNodes }
+{
+    if Fns[fi].ret == 6 {
+        return true;
+    }
+    let mut p = Fns[fi].param_head;
+    while p != 0 {
+        if Params[p].ty == 6 {
+            return true;
+        }
+        p = Params[p].next;
+    }
+    let mut n = Fns[fi].first_node;
+    while n < Fns[fi].last_node {
+        if AstNodes[n].ty == 6 {
+            return true;
+        }
+        n += 1;
+    }
+    false
 }
 
 // Check signatures too: an unused parameter has no variable expression.
@@ -3941,7 +4026,11 @@ pub fn check_all()
     let mut def = AstNodes[0].a;
     while def != 0 {
         check_item_name(AstNodes[def].tok);
-        check_new_name(AstNodes[def].b);
+        let mut bcur = AstNodes[def].b;
+        while bcur != 0 {
+            check_new_name(ListItems[bcur].node_id);
+            bcur = ListItems[bcur].next;
+        }
         def = AstNodes[def].f;
     }
     // Calls append new instances here, including calls inside other instances.
@@ -3990,14 +4079,14 @@ pub fn find_main() -> u64
     let mut i: u64 = 0;
     while i < Fns.len() {
         if Fns[i].module_id == 0 && Fns[i].self_ty == 0 && tok_is(Fns[i].name_tok, "main") {
-            if Fns[i].param_count != 0 || (Fns[i].ret != 2 && Fns[i].ret != 7) {
-                refuse(Fns[i].name_tok, "the self-hosted subset has only `fn main() -> u64` or `fn main() -> i64`");
+            if Fns[i].param_count != 0 || (Fns[i].ret != 2 && Fns[i].ret != 6 && Fns[i].ret != 7) {
+                refuse(Fns[i].name_tok, "the self-hosted subset has only `fn main() -> u64`, `i64` or `f64`");
             }
             return i;
         }
         i += 1;
     }
-    refuse_at(0, "the program has no `fn main() -> u64` or `fn main() -> i64`");
+    refuse_at(0, "the program has no `fn main() -> u64`, `i64` or `f64`");
     0
 }
 
@@ -4040,6 +4129,9 @@ fn check_backend_inner(backend: u64, is_tests: bool)
             }
             if backend != 0 && has_i64(fi) {
                 refuse(Fns[fi].name_tok, "i64 is not in the subset of this backend: use --llvm");
+            }
+            if backend != 0 && has_f64(fi) {
+                refuse(Fns[fi].name_tok, "f64 is not in the subset of this backend: use --llvm");
             }
             if (backend == 2 && Fns[fi].param_count > 8) || (backend == 3 && Fns[fi].param_count > 6) {
                 refuse_name(Fns[fi].name_tok, "", " has more parameters than this backend can pass: use --llvm");

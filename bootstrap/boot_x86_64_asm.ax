@@ -102,8 +102,12 @@ fn x64a_fn_sym(fi: u64)
         Out.str("_");
     } else if Fns[fi].generic_def != 0 {
         Out.str("s1_generic_");
-        Out.str(type_name(Fns[fi].type_arg));
-        Out.str("_");
+        let mut packed = Fns[fi].type_arg;
+        while packed != 0 {
+            Out.str(type_name(packed % 256));
+            Out.str("_");
+            packed /= 256;
+        }
     } else {
         Out.str("s1_fn_");
     }
@@ -686,6 +690,44 @@ fn x64a_cc(op: u64, signed: bool, opposite: bool) -> str {
     "ae"
 }
 
+fn x64a_f64_arith_regs(op: u64)
+    uses { Out }
+{
+    Out.str("  movq xmm0, rax\n  movq xmm1, rcx\n");
+    if op == 40 {
+        Out.str("  addsd xmm0, xmm1\n");
+    } else if op == 41 {
+        Out.str("  subsd xmm0, xmm1\n");
+    } else if op == 42 {
+        Out.str("  mulsd xmm0, xmm1\n");
+    } else {
+        Out.str("  divsd xmm0, xmm1\n");
+    }
+    Out.str("  movq rax, xmm0\n");
+}
+
+fn x64a_f64_compare(op: u64, lhs: u64, rhs: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    x64a_expr(lhs);
+    Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+    x64a_expr(rhs);
+    Out.str("  mov rcx, rax\n  mov rax, [rsp]\n  add rsp, 16\n  movq xmm0, rax\n  movq xmm1, rcx\n");
+    if op == 60 {
+        Out.str("  ucomisd xmm0, xmm1\n  sete al\n  setnp dl\n  and al, dl\n  movzx rax, al\n");
+    } else if op == 61 {
+        Out.str("  ucomisd xmm0, xmm1\n  setne al\n  setp dl\n  or al, dl\n  movzx rax, al\n");
+    } else if op == 62 {
+        Out.str("  ucomisd xmm1, xmm0\n  seta al\n  movzx rax, al\n");
+    } else if op == 63 {
+        Out.str("  ucomisd xmm1, xmm0\n  setae al\n  movzx rax, al\n");
+    } else if op == 64 {
+        Out.str("  ucomisd xmm0, xmm1\n  seta al\n  movzx rax, al\n");
+    } else {
+        Out.str("  ucomisd xmm0, xmm1\n  setae al\n  movzx rax, al\n");
+    }
+}
+
 fn x64a_compare(nid: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
@@ -722,7 +764,7 @@ fn x64a_branch_true(cond: u64, lbl: u64)
             x64a_emit_lbl(l_skip);
             return;
         }
-        if op >= 60 && op <= 65 {
+        if op >= 60 && op <= 65 && AstNodes[AstNodes[cond].b].ty != 6 && AstNodes[AstNodes[cond].c].ty != 6 {
             let signed = AstNodes[AstNodes[cond].b].ty == 7 || AstNodes[AstNodes[cond].c].ty == 7;
             x64a_compare(cond);
             Out.str("  j");
@@ -761,7 +803,7 @@ fn x64a_branch_false(cond: u64, lbl: u64)
             x64a_emit_lbl(l_yes);
             return;
         }
-        if op >= 60 && op <= 65 {
+        if op >= 60 && op <= 65 && AstNodes[AstNodes[cond].b].ty != 6 && AstNodes[AstNodes[cond].c].ty != 6 {
             let signed = AstNodes[AstNodes[cond].b].ty == 7 || AstNodes[AstNodes[cond].c].ty == 7;
             x64a_compare(cond);
             Out.str("  j");
@@ -994,6 +1036,30 @@ fn x64a_emit_call_insn(call_kind: u64, target: u64)
     }
 }
 
+fn x64a_is_direct_leaf(nid: u64) -> bool
+    uses { AstNodes, Params }
+{
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 9 || k == 272 {
+        return true;
+    }
+    if k == 2 {
+        return !asm_is_indirect(AstNodes[nid].ty) && !asm_is_option_pair(AstNodes[nid].ty);
+    }
+    false
+}
+
+fn x64a_emit_direct_leaf(nid: u64, dst: str)
+    uses { State, AstNodes, Params, Fns, SymTab, Out }
+{
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 9 || k == 272 {
+        x64a_imm(dst, AstNodes[nid].a);
+        return;
+    }
+    x64a_load_slot(AstNodes[nid].e, dst);
+}
+
 fn x64a_invoke_call(
     call_kind: u64,
     target: u64,
@@ -1017,6 +1083,8 @@ fn x64a_invoke_call(
     let mut total_words: u64 = 0;
     let mut ind_bytes: u64 = 0;
     let mut drop_count: u64 = 0;
+    let mut has_opt = self_opt;
+    let mut arg_count: u64 = 0;
     if recv_mode != 0 {
         if self_opt { total_words = 2; } else { total_words = 1; }
         if self_ind { ind_bytes += x64a_align16(asm_type_words(self_ty) * 8); }
@@ -1025,11 +1093,13 @@ fn x64a_invoke_call(
     while cur != 0 {
         let arg_node = ListItems[cur].node_id;
         let aty = AstNodes[arg_node].ty;
+        arg_count += 1;
         if asm_is_indirect(aty) {
             total_words += 1;
             ind_bytes += x64a_align16(asm_type_words(aty) * 8);
         } else if asm_is_option_pair(aty) {
             total_words += 2;
+            has_opt = true;
         } else {
             total_words += 1;
         }
@@ -1037,6 +1107,53 @@ fn x64a_invoke_call(
             drop_count += 1;
         }
         cur = ListItems[cur].next;
+    }
+
+    // Fast direct-register call paths for 0..6 scalar args (ZERO stack pushes/pops!)
+    if !ret_ind && ind_bytes == 0 && drop_count == 0 && !has_opt && recv_mode <= 1 && total_words <= 6 {
+        let has_self = recv_mode == 1;
+        if arg_count == 0 {
+            if has_self {
+                x64a_load_slot(self_slot, "rdi");
+            }
+            x64a_emit_call_insn(call_kind, target);
+            return;
+        }
+        if !has_self && arg_count == 1 {
+            x64a_expr(ListItems[args].node_id);
+            Out.str("  mov rdi, rax\n");
+            if check_u8_row != 0 { x64a_check_u8_byte(check_u8_row - 1, args, 1); }
+            x64a_emit_call_insn(call_kind, target);
+            return;
+        }
+        let mut tail_direct = true;
+        let mut c2 = ListItems[args].next;
+        while c2 != 0 {
+            if !x64a_is_direct_leaf(ListItems[c2].node_id) {
+                tail_direct = false;
+            }
+            c2 = ListItems[c2].next;
+        }
+        if tail_direct {
+            x64a_expr(ListItems[args].node_id);
+            let mut reg_i: u64 = 1;
+            if has_self {
+                Out.str("  mov rsi, rax\n");
+                x64a_load_slot(self_slot, "rdi");
+                reg_i = 2;
+            } else {
+                Out.str("  mov rdi, rax\n");
+            }
+            c2 = ListItems[args].next;
+            while c2 != 0 {
+                x64a_emit_direct_leaf(ListItems[c2].node_id, x64a_arg_reg(reg_i));
+                reg_i += 1;
+                c2 = ListItems[c2].next;
+            }
+            if check_u8_row != 0 { x64a_check_u8_byte(check_u8_row - 1, args, arg_count); }
+            x64a_emit_call_insn(call_kind, target);
+            return;
+        }
     }
 
     if ret_ind {
@@ -1243,6 +1360,7 @@ fn x64a_print(nid: u64)
         x64a_pfx();
         if ty == 2 { Out.str("ax_print_u64\n"); }
         else if ty == 7 { Out.str("ax_print_i64\n"); }
+        else if ty == 6 { Out.str("axiom_f64_bits_print\n"); }
         else if ty == 3 { Out.str("ax_print_bool\n"); }
         else { Out.str("ax_print_str\n"); }
         i += 1;
@@ -2056,6 +2174,7 @@ fn x64a_format(pieces: u64)
         x64a_expr(piece);
         if ty == 2 { Out.str("  mov rdi, rax\n  call "); x64a_pfx(); Out.str("axiom_u64_to_str\n"); }
         else if ty == 7 { Out.str("  mov rdi, rax\n  call "); x64a_pfx(); Out.str("axiom_i64_to_str\n"); }
+        else if ty == 6 { Out.str("  mov rdi, rax\n  call "); x64a_pfx(); Out.str("axiom_f64_bits_to_str\n"); }
         else if ty == 3 { Out.str("  mov rdi, rax\n  call "); x64a_pfx(); Out.str("axiom_bool_to_str\n"); }
         Out.str("  mov rsi, rax\n  mov rdi, [rsp]\n  add rsp, 16\n  call ");
         x64a_pfx();
@@ -2117,7 +2236,18 @@ fn x64a_expr(nid: u64)
 {
     let k = AstNodes[nid].kind;
     let ty = AstNodes[nid].ty;
-    if k == 1 || k == 9 || k == 61 { x64a_imm("rax", AstNodes[nid].a); return; }
+    if k == 1 || k == 9 || k == 61 || k == 272 { x64a_imm("rax", AstNodes[nid].a); return; }
+    if k == 273 {
+        x64a_expr(AstNodes[nid].a);
+        if AstNodes[nid].b != 0 {
+            Out.str("  cvtsi2sd xmm0, rax\n  movq rax, xmm0\n");
+        } else {
+            Out.str("  mov rdi, rax\n  call ");
+            x64a_pfx();
+            Out.str("axiom_u64_to_f64_bits\n");
+        }
+        return;
+    }
     if k == 2 || k == 124 || k == 251 || (k == 123 && !is_struct_type(AstNodes[nid].c)) {
         let slot = AstNodes[nid].e;
         x64a_load_slot(slot, "rax");
@@ -2152,6 +2282,10 @@ fn x64a_expr(nid: u64)
     }
     if k == 32 {
         x64a_expr(AstNodes[nid].a);
+        if ty == 6 {
+            Out.str("  movabs rcx, 9223372036854775808\n  xor rax, rcx\n");
+            return;
+        }
         Out.str("  neg rax\n  jo ");
         x64a_pfx();
         Out.str("ax_fault_1\n");
@@ -2168,6 +2302,18 @@ fn x64a_expr(nid: u64)
             Out.str("\n");
             x64a_expr(AstNodes[nid].c);
             x64a_emit_lbl(l_end);
+            return;
+        }
+        if AstNodes[AstNodes[nid].b].ty == 6 || AstNodes[AstNodes[nid].c].ty == 6 {
+            if op <= 43 {
+                x64a_expr(AstNodes[nid].b);
+                Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+                x64a_expr(AstNodes[nid].c);
+                Out.str("  mov rcx, rax\n  mov rax, [rsp]\n  add rsp, 16\n");
+                x64a_f64_arith_regs(op);
+                return;
+            }
+            x64a_f64_compare(op, AstNodes[nid].b, AstNodes[nid].c);
             return;
         }
         if op <= 44 || k == 33 {
@@ -2414,7 +2560,11 @@ fn x64a_table_assign(nid: u64)
         return;
     }
     Out.str("  mov rax, [r11]\n");
-    x64a_arith_regs(op - 300, AstNodes[nid].ty == 7, AstNodes[AstNodes[nid].c].kind == 1);
+    if AstNodes[nid].ty == 6 {
+        x64a_f64_arith_regs(op - 300);
+    } else {
+        x64a_arith_regs(op - 300, AstNodes[nid].ty == 7, AstNodes[AstNodes[nid].c].kind == 1);
+    }
     Out.str("  mov [r11], rax\n");
 }
 
@@ -3100,7 +3250,9 @@ fn emit_x86_64_asm_inner(darwin: bool, is_tests: bool) -> u64
         x64a_pfx();
         Out.str("ax_print_str\n  mov rdi, rbx\n  call ");
         x64a_pfx();
-        if Fns[main_fi].ret == 7 { Out.str("ax_print_i64\n"); } else { Out.str("ax_print_u64\n"); }
+        if Fns[main_fi].ret == 7 { Out.str("ax_print_i64\n"); }
+        else if Fns[main_fi].ret == 6 { Out.str("axiom_f64_bits_print\n"); }
+        else { Out.str("ax_print_u64\n"); }
         Out.str("  call ");
         x64a_pfx();
         Out.str("ax_print_nl\n  xor eax, eax\n  add rsp, 8\n  pop rbx\n  pop rbp\n  ret\n\n");

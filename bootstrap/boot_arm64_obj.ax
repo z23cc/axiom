@@ -191,6 +191,9 @@ fn obj_parse_reg(s: str, start: u64, end: u64) -> u64 {
     if b0 == 119 {
         return num + 128;
     }
+    if b0 == 100 {
+        return num + 256;
+    }
     num
 }
 
@@ -628,6 +631,51 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
             if is_load { base = 4167071744; }
             obj_emit_word(base | (rm << 16) | (rn << 5) | rt);
         }
+        return;
+    }
+
+    // `fmov`, `fcmp`, `fadd`, `fsub`, `fmul`, `fdiv` ('f' = 102)
+    if b0 == 102 {
+        let t0 = obj_tok_end(s, p, end);
+        let r0_raw = obj_parse_reg(s, p, t0);
+        let r0 = r0_raw & 31;
+        p = obj_skip_sep(s, t0, end);
+        let t1 = obj_tok_end(s, p, end);
+        let r1_raw = obj_parse_reg(s, p, t1);
+        let r1 = r1_raw & 31;
+        if b1 == 109 && b2 == 111 {
+            if (r0_raw & 256) != 0 {
+                obj_emit_word(2657550336 | (r1 << 5) | r0); // 0x9e670000 fmov dD, xN
+            } else {
+                obj_emit_word(2657484800 | (r1 << 5) | r0); // 0x9e660000 fmov xD, dN
+            }
+            return;
+        }
+        if b1 == 99 {
+            obj_emit_word(509616128 | (r1 << 16) | (r0 << 5)); // 0x1e602000 fcmp dN, dM
+            return;
+        }
+        p = obj_skip_sep(s, t1, end);
+        let t2 = obj_tok_end(s, p, end);
+        let r2 = obj_parse_reg(s, p, t2) & 31;
+        let mut base: u64 = 509618176; // 0x1e602800 fadd
+        if b1 == 115 { base = 509622272; } // 0x1e603800 fsub
+        else if b1 == 109 { base = 509609984; } // 0x1e600800 fmul
+        else if b1 == 100 { base = 509614080; } // 0x1e601800 fdiv
+        obj_emit_word(base | (r2 << 16) | (r1 << 5) | r0);
+        return;
+    }
+
+    // `ucvtf`, `scvtf` (2-operand GPR -> double FPR)
+    if (b0 == 117 || b0 == 115) && b1 == 99 {
+        let t0 = obj_tok_end(s, p, end);
+        let rd = obj_parse_reg(s, p, t0) & 31;
+        p = obj_skip_sep(s, t0, end);
+        let t1 = obj_tok_end(s, p, end);
+        let rn = obj_parse_reg(s, p, t1) & 31;
+        let mut base: u64 = 2657288192; // 0x9e630000 ucvtf dD, xN
+        if b0 == 115 { base = 2657222656; } // 0x9e620000 scvtf dD, xN
+        obj_emit_word(base | (rn << 5) | rd);
         return;
     }
 

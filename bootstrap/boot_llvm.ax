@@ -341,8 +341,12 @@ fn emit_fn_name(fi: u64)
         Out.str("_");
     } else if Fns[fi].generic_def != 0 {
         Out.str("@s1_generic_");
-        Out.str(type_name(Fns[fi].type_arg));
-        Out.str("_");
+        let mut packed = Fns[fi].type_arg;
+        while packed != 0 {
+            Out.str(type_name(packed % 256));
+            Out.str("_");
+            packed /= 256;
+        }
     } else {
         Out.str("@s1_fn_");
     }
@@ -442,6 +446,10 @@ fn emit_print(nid: u64)
             } else {
                 Out.str("  call i32 (ptr, ...) @printf(ptr @.s1_u64, i64 ");
             }
+            emit_tmp(value);
+            Out.str(")\n");
+        } else if ty == 6 {
+            Out.str("  call void @axiom_f64_bits_print(i64 ");
             emit_tmp(value);
             Out.str(")\n");
         } else {
@@ -987,6 +995,54 @@ fn emit_phi(ty: u64, l: u64, from: u64, r: u64, rhs_from: u64) -> u64
     t
 }
 
+fn emit_f64_arith(op: u64, l: u64, r: u64) -> u64
+    uses { State, Out }
+{
+    let dl = emit_cast("bitcast i64 ", l, " to double\n");
+    let dr = emit_cast("bitcast i64 ", r, " to double\n");
+    let res = new_tmp();
+    if op == 40 {
+        Out.str("fadd double ");
+    } else if op == 41 {
+        Out.str("fsub double ");
+    } else if op == 42 {
+        Out.str("fmul double ");
+    } else {
+        Out.str("fdiv double ");
+    }
+    emit_tmp(dl);
+    Out.str(", ");
+    emit_tmp(dr);
+    Out.str("\n");
+    emit_cast("bitcast double ", res, " to i64\n")
+}
+
+fn emit_f64_compare(op: u64, l: u64, r: u64) -> u64
+    uses { State, Out }
+{
+    let dl = emit_cast("bitcast i64 ", l, " to double\n");
+    let dr = emit_cast("bitcast i64 ", r, " to double\n");
+    let b = new_tmp();
+    if op == 60 {
+        Out.str("fcmp oeq double ");
+    } else if op == 61 {
+        Out.str("fcmp une double ");
+    } else if op == 62 {
+        Out.str("fcmp olt double ");
+    } else if op == 63 {
+        Out.str("fcmp ole double ");
+    } else if op == 64 {
+        Out.str("fcmp ogt double ");
+    } else {
+        Out.str("fcmp oge double ");
+    }
+    emit_tmp(dl);
+    Out.str(", ");
+    emit_tmp(dr);
+    Out.str("\n");
+    emit_cast("zext i1 ", b, " to i64\n")
+}
+
 fn emit_operator(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
@@ -1009,6 +1065,12 @@ fn emit_operator(nid: u64) -> u64
         return emit_phi(3, l, from, r, rhs_from);
     }
     let r = emit_expr(AstNodes[nid].c);
+    if AstNodes[AstNodes[nid].b].ty == 6 || AstNodes[AstNodes[nid].c].ty == 6 {
+        if op <= 43 {
+            return emit_f64_arith(op, l, r);
+        }
+        return emit_f64_compare(op, l, r);
+    }
     if op <= 44 || AstNodes[nid].kind == 33 {
         return emit_arith(op, l, r, AstNodes[nid].ty == 7, AstNodes[nid].c);
     }
@@ -1333,6 +1395,8 @@ fn emit_format(pieces: u64) -> u64
             text = emit_cast("call ptr @axiom_u64_to_str(i64 ", value, ")\n");
         } else if ty == 7 {
             text = emit_cast("call ptr @axiom_i64_to_str(i64 ", value, ")\n");
+        } else if ty == 6 {
+            text = emit_cast("call ptr @axiom_f64_bits_to_str(i64 ", value, ")\n");
         } else if ty == 3 {
             text = emit_cast("call ptr @axiom_bool_to_str(i64 ", value, ")\n");
         } else {
@@ -1505,12 +1569,22 @@ fn emit_expr(nid: u64) -> u64
     if k == 215 {
         return emit_variant_literal(nid);
     }
-    if k == 1 || k == 9 || k == 61 {
+    if k == 1 || k == 9 || k == 61 || k == 272 {
         let t = new_tmp();
         Out.str("add i64 0, ");
         Out.u64(AstNodes[nid].a);
         Out.str("\n");
         return t;
+    }
+    if k == 273 {
+        let v = emit_expr(AstNodes[nid].a);
+        let mut d: u64 = 0;
+        if AstNodes[nid].b != 0 {
+            d = emit_cast("sitofp i64 ", v, " to double\n");
+        } else {
+            d = emit_cast("uitofp i64 ", v, " to double\n");
+        }
+        return emit_cast("bitcast double ", d, " to i64\n");
     }
     if (k == 122 || k == 125) && is_union_type(AstNodes[nid].ty) {
         return emit_union(nid);
@@ -1555,6 +1629,9 @@ fn emit_expr(nid: u64) -> u64
         return t;
     }
     if k == 32 {
+        if AstNodes[nid].ty == 6 {
+            return emit_cast("xor i64 ", emit_expr(AstNodes[nid].a), ", -9223372036854775808\n");
+        }
         return emit_cast("call i64 @ax.ssub(i64 0, i64 ", emit_expr(AstNodes[nid].a), ")\n");
     }
     if k == 3 || k == 33 {
@@ -2026,7 +2103,11 @@ fn emit_block(blk: u64, outer: u64) -> bool
             let cell = emit_cell(AstNodes[nid].e, AstNodes[nid].f, key);
             if AstNodes[nid].a != 50 {
                 let before = emit_cast("load i64, ptr ", cell, "\n");
-                value = emit_arith(AstNodes[nid].a - 300, before, value, AstNodes[nid].ty == 7, AstNodes[nid].c);
+                if AstNodes[nid].ty == 6 {
+                    value = emit_f64_arith(AstNodes[nid].a - 300, before, value);
+                } else {
+                    value = emit_arith(AstNodes[nid].a - 300, before, value, AstNodes[nid].ty == 7, AstNodes[nid].c);
+                }
             }
             Out.str("  store i64 ");
             emit_tmp(value);
@@ -2390,7 +2471,7 @@ fn emit_llvm_prelude()
         row += 1;
     }
     Out.str("declare i32 @printf(ptr, ...)\n");
-    Out.str("declare ptr @axiom_u64_to_str(i64)\ndeclare ptr @axiom_i64_to_str(i64)\ndeclare ptr @axiom_bool_to_str(i64)\n");
+    Out.str("declare ptr @axiom_u64_to_str(i64)\ndeclare ptr @axiom_i64_to_str(i64)\ndeclare ptr @axiom_f64_bits_to_str(i64)\ndeclare void @axiom_f64_bits_print(i64)\ndeclare ptr @axiom_bool_to_str(i64)\n");
     Out.str("@.s1_empty = private unnamed_addr constant [1 x i8] zeroinitializer\n");
     Out.str("declare ptr @axiom_realloc_aligned(ptr, i64, i64)\n");
     Out.str("declare void @axiom_io_set_args(i32, ptr)\n");
@@ -2417,6 +2498,7 @@ fn emit_llvm_prelude()
     emit_element_reads();
     Out.str("@.s1_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %llu\\0A\\00\"\n");
     Out.str("@.s1_signed_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %lld\\0A\\00\"\n");
+    Out.str("@.s1_prefix = private unnamed_addr constant [24 x i8] c\"[Axiom Stage-1 Native] \\00\"\n");
     Out.str("@.s1_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n");
     Out.str("@.s1_u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n");
     Out.str("@.s1_true = private unnamed_addr constant [5 x i8] c\"true\\00\"\n");
@@ -2509,13 +2591,18 @@ pub fn emit_llvm_module() -> u64
     }
     Out.str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n  call void @axiom_io_set_args(i32 %argc, ptr %argv)\n  %res = call i64 ");
     emit_fn_name(main_fi);
-    Out.str("()\n  call void @axiom_program_end()\n  call i32 (ptr, ...) @printf(ptr ");
-    if Fns[main_fi].ret == 7 {
-        Out.str("@.s1_signed_fmt");
+    Out.str("()\n  call void @axiom_program_end()\n");
+    if Fns[main_fi].ret == 6 {
+        Out.str("  call i32 (ptr, ...) @printf(ptr @.s1_prefix)\n  call void @axiom_f64_bits_print(i64 %res)\n  call i32 (ptr, ...) @printf(ptr @.s1_nl)\n  ret i32 0\n}\n\n");
     } else {
-        Out.str("@.s1_fmt");
+        Out.str("  call i32 (ptr, ...) @printf(ptr ");
+        if Fns[main_fi].ret == 7 {
+            Out.str("@.s1_signed_fmt");
+        } else {
+            Out.str("@.s1_fmt");
+        }
+        Out.str(", i64 %res)\n  ret i32 0\n}\n\n");
     }
-    Out.str(", i64 %res)\n  ret i32 0\n}\n\n");
     i = 0;
     while i < StrPool.len() {
         emit_str_const(i, StrPool[i].tok_idx);

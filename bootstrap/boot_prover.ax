@@ -540,7 +540,7 @@ fn meaning(nid: u64) -> u64
         || (k == 43 && unsupported_proof_struct(AstNodes[nid].c)) {
         return 0;
     }
-    if k == 4 && (Fns[AstNodes[nid].e].uses_head != 0 || Fns[AstNodes[nid].e].ret == 4) {
+    if k == 4 && (Fns[AstNodes[nid].e].uses_head != 0 || Fns[AstNodes[nid].e].ret == 4 || Fns[AstNodes[nid].e].ret == 6) {
         return 0;
     }
     if k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 6 || k == 8 || k == 9 || k == 10 || k == 11
@@ -561,6 +561,9 @@ fn changes_container(k: u64) -> bool {
 fn sort_problem(ty: u64) -> str
     uses { AstNodes, Params }
 {
+    if ty == 6 {
+        return ": the self-hosted prover cannot use f64";
+    }
     if ty == 9 {
         return ": the self-hosted prover cannot use callback parameters";
     }

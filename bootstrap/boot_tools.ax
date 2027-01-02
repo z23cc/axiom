@@ -20,6 +20,10 @@ import boot_sys;
 //   - mcp          (JSON-RPC 2.0 stdio server exposing native Axiom tools)
 // ============================================================================
 
+pub fn tool_json_escape(s: str) -> str {
+    json_escape(s)
+}
+
 fn json_escape(s: str) -> str {
     let n = s.len();
     let mut out = StrBuf.with_capacity(n + 16);
@@ -808,6 +812,636 @@ fn mcp_send_text_result(id_raw: str, text: str)
     sys_stdout(sb.as_str());
 }
 
+pub fn tool_json_find_key(req: str, key: str) -> u64 {
+    json_find_key(req, key)
+}
+
+pub fn tool_json_get_str(req: str, key: str) -> str {
+    json_get_str(req, key)
+}
+
+pub fn tool_json_get_raw_id(req: str) -> str {
+    json_get_raw_id(req)
+}
+
+// ============================================================================
+// 7. STRUCTURED CHECK --JSON, IMPACT, PATCH, DIFF-VERIFY, INIT, PKG, DOC, LSP HELPERS
+// ============================================================================
+
+fn parse_first_u64_after(text: str, marker: str) -> u64 {
+    let n = text.len();
+    let ml = marker.len();
+    let mut i: u64 = 0;
+    while i + ml <= n {
+        if text.slice_eq(i, i + ml, marker) {
+            let mut p = i + ml;
+            while p < n && text.byte_at_or(p, 0) == 32 {
+                p += 1;
+            }
+            let mut e = p;
+            while e < n && text.byte_at_or(e, 0) >= 48 && text.byte_at_or(e, 0) <= 57 {
+                e += 1;
+            }
+            if e > p {
+                return text.slice(p, e).parse_u64().unwrap_or(0);
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+pub fn tool_check_json(path: str) -> str
+    uses { Io, Ffi }
+{
+    let mut logp = StrBuf.with_capacity(64);
+    logp.push_str("/tmp/ax_chk_");
+    logp.push_u64(sys_pid());
+    logp.push_str(".log");
+    let lp = logp.as_str();
+    let mut cmd = StrBuf.with_capacity(256);
+    cmd.push_str(sys_exe());
+    cmd.push_str(" --cache --verify-only ");
+    cmd.push_str(path);
+    cmd.push_str(" > ");
+    cmd.push_str(lp);
+    cmd.push_str(" 2>&1");
+    let rc = sys_run(cmd.as_str());
+    let log_txt = Io.read_file(lp).unwrap_or("");
+    sys_remove(lp);
+
+    let proven = parse_first_u64_after(log_txt, "PROVEN functions:");
+    let mods = parse_first_u64_after(log_txt, "modules:");
+    let toks = parse_first_u64_after(log_txt, "tokens:");
+    let fns_n = parse_first_u64_after(log_txt, "fns:");
+
+    let mut sb = StrBuf.with_capacity(log_txt.len() + 256);
+    if rc == 0 {
+        sb.push_str("{\"status\":\"ok\",\"exit_code\":0,\"modules\":");
+        sb.push_u64(mods);
+        sb.push_str(",\"tokens\":");
+        sb.push_u64(toks);
+        sb.push_str(",\"fns\":");
+        sb.push_u64(fns_n);
+        sb.push_str(",\"proven\":");
+        sb.push_u64(proven);
+        sb.push_str("}\n");
+        return sb.as_str();
+    }
+
+    // Parse first diagnostic line `[axiomc-self] error: file:line:col: msg`
+    let mut diag_line: u64 = 1;
+    let mut diag_col: u64 = 1;
+    let mut diag_msg = log_txt;
+    let nl = log_txt.find_byte(10, 0).unwrap_or(log_txt.len());
+    let first_line = log_txt.slice(0, nl);
+    if first_line.len() > 21 && first_line.slice_eq(0, 21, "[axiomc-self] error: ") {
+        let rest = first_line.slice(21, first_line.len());
+        let c1 = rest.find_byte(58, 0).unwrap_or(rest.len());
+        if c1 < rest.len() {
+            let c2 = rest.find_byte(58, c1 + 1).unwrap_or(rest.len());
+            if c2 < rest.len() {
+                let c3 = rest.find_byte(58, c2 + 1).unwrap_or(rest.len());
+                if c3 < rest.len() {
+                    diag_line = rest.slice(c1 + 1, c2).parse_u64().unwrap_or(1);
+                    diag_col = rest.slice(c2 + 1, c3).parse_u64().unwrap_or(1);
+                    let mut ms = c3 + 1;
+                    if ms < rest.len() && rest.byte_at_or(ms, 0) == 32 {
+                        ms += 1;
+                    }
+                    diag_msg = rest.slice(ms, rest.len());
+                } else {
+                    diag_msg = rest;
+                }
+            } else {
+                diag_msg = rest;
+            }
+        }
+    } else if first_line.len() > 0 {
+        diag_msg = first_line;
+    }
+
+    sb.push_str("{\"status\":\"error\",\"exit_code\":");
+    sb.push_u64(rc);
+    sb.push_str(",\"proven\":");
+    sb.push_u64(proven);
+    sb.push_str(",\"line\":");
+    sb.push_u64(diag_line);
+    sb.push_str(",\"col\":");
+    sb.push_u64(diag_col);
+    sb.push_str(",\"message\":\"");
+    sb.push_str(json_escape(diag_msg));
+    sb.push_str("\"}\n");
+    sb.as_str()
+}
+
+pub fn tool_symbol_lookup(path: str, word: str) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    if word.len() == 0 {
+        return "";
+    }
+    load_and_parse(path);
+    let cc = concrete_count();
+    let fi = find_fn_by_name(word);
+    if fi < cc {
+        let mut sb = StrBuf.with_capacity(128);
+        sb.push_str(fn_sig_str(fi));
+        sb.push_str("  // ");
+        sb.push_str(LoadedMods[Fns[fi].module_id].path);
+        sb.push_str(":");
+        sb.push_u64(fn_line_of(fi));
+        return sb.as_str();
+    }
+    let mut ti: u64 = 0;
+    while ti < Tables.len() {
+        let nt = Tables[ti].name_tok;
+        if State[0].text.slice_eq(Tokens[nt].start, Tokens[nt].start + Tokens[nt].len, word) {
+            let mut sb = StrBuf.with_capacity(64);
+            sb.push_str("table ");
+            sb.push_str(word);
+            sb.push_str(" (");
+            sb.push_u64(Tables[ti].col_count);
+            sb.push_str(" columns)");
+            return sb.as_str();
+        }
+        ti += 1;
+    }
+    ""
+}
+
+pub fn tool_symbol_location(path: str, word: str) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    if word.len() == 0 {
+        return "";
+    }
+    load_and_parse(path);
+    let cc = concrete_count();
+    let fi = find_fn_by_name(word);
+    if fi < cc {
+        let mut sb = StrBuf.with_capacity(128);
+        sb.push_str(LoadedMods[Fns[fi].module_id].path);
+        sb.push_str("|");
+        sb.push_u64(fn_line_of(fi));
+        return sb.as_str();
+    }
+    ""
+}
+
+pub fn tool_doc_symbols_lsp(path: str) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    load_and_parse(path);
+    let cc = concrete_count();
+    let mut sb = StrBuf.with_capacity(1024);
+    sb.push_str("[");
+    let mut first = true;
+    let mut fi: u64 = 0;
+    while fi < cc {
+        if Fns[fi].module_id == 0 {
+            if !first {
+                sb.push_str(",");
+            }
+            first = false;
+            let mut ln = fn_line_of(fi);
+            if ln > 0 { ln -= 1; }
+            sb.push_str("{\"name\":\"");
+            sb.push_str(json_escape(tok_text(Fns[fi].name_tok)));
+            sb.push_str("\",\"kind\":12,\"range\":{\"start\":{\"line\":");
+            sb.push_u64(ln);
+            sb.push_str(",\"character\":0},\"end\":{\"line\":");
+            sb.push_u64(ln);
+            sb.push_str(",\"character\":1}},\"selectionRange\":{\"start\":{\"line\":");
+            sb.push_u64(ln);
+            sb.push_str(",\"character\":0},\"end\":{\"line\":");
+            sb.push_u64(ln);
+            sb.push_str(",\"character\":1}}}");
+        }
+        fi += 1;
+    }
+    sb.push_str("]");
+    sb.as_str()
+}
+
+// Transitive caller blast-radius analysis (`axiomc impact <file.ax> <symbol> [--json]`).
+pub fn tool_impact(path: str, symbol: str, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    load_and_parse(path);
+    let cc = concrete_count();
+    let target = find_fn_by_name(symbol);
+    if target >= cc {
+        if json_mode {
+            return "{\"error\":\"symbol not found\"}\n";
+        }
+        return "error: symbol not found\n";
+    }
+    let mut depth: Vec<u64> = [];
+    let mut i: u64 = 0;
+    while i < cc {
+        depth.push(999);
+        i += 1;
+    }
+    depth[target] = 0;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut callee: u64 = 0;
+        while callee < cc {
+            if depth[callee] < 999 {
+                let cname = tok_text(Fns[callee].name_tok);
+                let mut caller: u64 = 0;
+                while caller < cc {
+                    if depth[caller] > depth[callee] + 1 && fn_calls_target(caller, cname) {
+                        depth[caller] = depth[callee] + 1;
+                        changed = true;
+                    }
+                    caller += 1;
+                }
+            }
+            callee += 1;
+        }
+    }
+
+    let mut sb = StrBuf.with_capacity(2048);
+    if json_mode {
+        sb.push_str("{\"symbol\":\"");
+        sb.push_str(json_escape(symbol));
+        sb.push_str("\",\"impacted\":[");
+        let mut first = true;
+        i = 0;
+        while i < cc {
+            if i != target && depth[i] < 999 {
+                if !first {
+                    sb.push_str(",");
+                }
+                first = false;
+                sb.push_str("{\"hop\":");
+                sb.push_u64(depth[i]);
+                sb.push_str(",\"file\":\"");
+                sb.push_str(json_escape(LoadedMods[Fns[i].module_id].path));
+                sb.push_str("\",\"line\":");
+                sb.push_u64(fn_line_of(i));
+                sb.push_str(",\"sig\":\"");
+                sb.push_str(json_escape(fn_sig_str(i)));
+                sb.push_str("\"}");
+            }
+            i += 1;
+        }
+        sb.push_str("]}\n");
+    } else {
+        sb.push_str("=== Impact Analysis: ");
+        sb.push_str(symbol);
+        sb.push_str(" ===\n");
+        let mut count: u64 = 0;
+        i = 0;
+        while i < cc {
+            if i != target && depth[i] < 999 {
+                sb.push_str("  [hop ");
+                sb.push_u64(depth[i]);
+                sb.push_str("] ");
+                sb.push_str(LoadedMods[Fns[i].module_id].path);
+                sb.push_str(":");
+                sb.push_u64(fn_line_of(i));
+                sb.push_str("  ");
+                sb.push_str(fn_sig_str(i));
+                sb.push_str("\n");
+                count += 1;
+            }
+            i += 1;
+        }
+        sb.push_str("Total impacted callers: ");
+        sb.push_u64(count);
+        sb.push_str("\n");
+    }
+    sb.as_str()
+}
+
+// AST-anchored verified function body patching (`axiomc patch <file.ax> --fn <name> --body <body> [--write] [--json]`).
+pub fn tool_patch(path: str, fn_name: str, new_body: str, write_back: bool, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    load_and_parse(path);
+    let cc = concrete_count();
+    let fi = find_fn_by_name(fn_name);
+    if fi >= cc {
+        if json_mode {
+            return "{\"status\":\"error\",\"message\":\"function not found\"}\n";
+        }
+        return "error: function not found\n";
+    }
+    let mi = Fns[fi].module_id;
+    let mod_path = LoadedMods[mi].path;
+    let mod_start = LoadedMods[mi].start;
+    let orig = Io.read_file(mod_path).unwrap_or("");
+    let mut t = Fns[fi].name_tok;
+    let mut open_pos: u64 = 0;
+    let mut close_pos: u64 = 0;
+    let mut depth: u64 = 0;
+    let mut seen_open = false;
+    while t < Tokens.len() {
+        let k = Tokens[t].kind;
+        if k == 32 {
+            if !seen_open {
+                open_pos = Tokens[t].start - mod_start;
+                seen_open = true;
+            }
+            depth += 1;
+        } else if k == 33 && depth > 0 {
+            depth -= 1;
+            if seen_open && depth == 0 {
+                close_pos = Tokens[t].start + Tokens[t].len - mod_start;
+                break;
+            }
+        }
+        t += 1;
+    }
+    if !seen_open || close_pos <= open_pos || close_pos > orig.len() {
+        if json_mode {
+            return "{\"status\":\"error\",\"message\":\"could not locate function body\"}\n";
+        }
+        return "error: could not locate function body\n";
+    }
+    let mut patched = StrBuf.with_capacity(orig.len() + new_body.len() + 16);
+    patched.push_slice(orig, 0, open_pos);
+    let nb_s = new_body.byte_at_or(0, 0);
+    if nb_s == 123 {
+        patched.push_str(new_body);
+    } else {
+        patched.push_str("{\n    ");
+        patched.push_str(new_body);
+        patched.push_str("\n}");
+    }
+    patched.push_slice(orig, close_pos, orig.len());
+    let patched_str = patched.as_str();
+
+    // Verify patched file before writing (when patching single-file or entry module)
+    let mut tmp_p = StrBuf.with_capacity(64);
+    tmp_p.push_str("/tmp/ax_patch_");
+    tmp_p.push_u64(sys_pid());
+    tmp_p.push_str(".ax");
+    let tp = tmp_p.as_str();
+    let _w = sys_write_file(tp, patched_str);
+    let chk = tool_check_json(tp);
+    sys_remove(tp);
+    let ok_chk = tool_json_get_str(chk, "status") == "ok";
+    let mut written = false;
+    if write_back && ok_chk {
+        written = sys_write_file(mod_path, patched_str);
+    }
+
+    let mut sb = StrBuf.with_capacity(512);
+    if json_mode {
+        sb.push_str("{\"status\":\"");
+        if ok_chk { sb.push_str("ok"); } else { sb.push_str("rejected"); }
+        sb.push_str("\",\"file\":\"");
+        sb.push_str(json_escape(mod_path));
+        sb.push_str("\",\"fn\":\"");
+        sb.push_str(json_escape(fn_name));
+        sb.push_str("\",\"verified\":");
+        if ok_chk { sb.push_str("true"); } else { sb.push_str("false"); }
+        sb.push_str(",\"written\":");
+        if written { sb.push_str("true"); } else { sb.push_str("false"); }
+        sb.push_str("}\n");
+    } else {
+        sb.push_str("[axiomc patch] ");
+        sb.push_str(mod_path);
+        sb.push_str("::");
+        sb.push_str(fn_name);
+        if ok_chk { sb.push_str(" verified=OK"); } else { sb.push_str(" verified=FAILED"); }
+        if written { sb.push_str(" (written)\n"); } else { sb.push_str(" (dry-run)\n"); }
+    }
+    sb.as_str()
+}
+
+// Contract & proof diff verification (`axiomc diff-verify <old.ax> <new.ax> [--json]`).
+pub fn tool_diff_verify(old_path: str, new_path: str, json_mode: bool) -> str
+    uses { Io, Ffi }
+{
+    let old_chk = tool_check_json(old_path);
+    let new_chk = tool_check_json(new_path);
+    let old_ok = tool_json_get_str(old_chk, "status") == "ok";
+    let new_ok = tool_json_get_str(new_chk, "status") == "ok";
+    let old_p = parse_first_u64_after(old_chk, "\"proven\":");
+    let new_p = parse_first_u64_after(new_chk, "\"proven\":");
+    let old_fns = parse_first_u64_after(old_chk, "\"fns\":");
+    let new_fns = parse_first_u64_after(new_chk, "\"fns\":");
+    let regressed = (old_ok && !new_ok) || (new_p < old_p);
+
+    let mut sb = StrBuf.with_capacity(256);
+    if json_mode {
+        sb.push_str("{\"old_ok\":");
+        if old_ok { sb.push_str("true"); } else { sb.push_str("false"); }
+        sb.push_str(",\"new_ok\":");
+        if new_ok { sb.push_str("true"); } else { sb.push_str("false"); }
+        sb.push_str(",\"old_fns\":");
+        sb.push_u64(old_fns);
+        sb.push_str(",\"new_fns\":");
+        sb.push_u64(new_fns);
+        sb.push_str(",\"old_proven\":");
+        sb.push_u64(old_p);
+        sb.push_str(",\"new_proven\":");
+        sb.push_u64(new_p);
+        sb.push_str(",\"regression\":");
+        if regressed { sb.push_str("true"); } else { sb.push_str("false"); }
+        sb.push_str("}\n");
+    } else {
+        sb.push_str("=== Diff Verify ===\n");
+        sb.push_str("  old: fns="); sb.push_u64(old_fns); sb.push_str(" proven="); sb.push_u64(old_p); sb.push_str("\n");
+        sb.push_str("  new: fns="); sb.push_u64(new_fns); sb.push_str(" proven="); sb.push_u64(new_p); sb.push_str("\n");
+        if regressed {
+            sb.push_str("  status: REGRESSION DETECTED\n");
+        } else {
+            sb.push_str("  status: OK (no proof regression)\n");
+        }
+    }
+    sb.as_str()
+}
+
+// Project scaffolding (`axiomc init <dir> [--name <pkg>]`).
+pub fn tool_init(dir: str, pkg_name: str) -> str
+    uses { Ffi }
+{
+    let mut name = pkg_name;
+    if name.len() == 0 {
+        let mut s: u64 = 0;
+        let mut i: u64 = 0;
+        while i < dir.len() {
+            if dir.byte_at_or(i, 0) == 47 && i + 1 < dir.len() {
+                s = i + 1;
+            }
+            i += 1;
+        }
+        name = dir.slice(s, dir.len());
+        if name.len() == 0 || name == "." {
+            name = "axiom_app";
+        }
+    }
+    let mut src_dir = StrBuf.with_capacity(dir.len() + 8);
+    src_dir.push_str(dir);
+    src_dir.push_str("/src");
+    sys_mkdir_p(src_dir.as_str());
+
+    let mut toml_p = StrBuf.with_capacity(dir.len() + 16);
+    toml_p.push_str(dir);
+    toml_p.push_str("/axiom.toml");
+    let mut toml_c = StrBuf.with_capacity(128);
+    toml_c.push_str("[package]\nname = \"");
+    toml_c.push_str(name);
+    toml_c.push_str("\"\nversion = \"0.1.0\"\n");
+    let _w1 = sys_write_file(toml_p.as_str(), toml_c.as_str());
+
+    let mut main_p = StrBuf.with_capacity(dir.len() + 16);
+    main_p.push_str(dir);
+    main_p.push_str("/src/main.ax");
+    let mut main_c = StrBuf.with_capacity(256);
+    main_c.push_str("module ");
+    main_c.push_str(name);
+    main_c.push_str("\n\n/// Adds two bounded integers with a Z3-proven postcondition.\npub fn safe_add(a: u64, b: u64) -> u64\n    requires { a <= 1000000, b <= 1000000 }\n    ensures |r| { r == a + b }\n{\n    a + b\n}\n\ntest \"safe_add works\" {\n    assert(safe_add(20, 22) == 42);\n}\n\nfn main() -> u64 {\n    safe_add(20, 22)\n}\n");
+    let _w2 = sys_write_file(main_p.as_str(), main_c.as_str());
+
+    let mut out = StrBuf.with_capacity(128);
+    out.push_str("[axiomc init] Created Axiom project `");
+    out.push_str(name);
+    out.push_str("` in ");
+    out.push_str(dir);
+    out.push_str("\n");
+    out.as_str()
+}
+
+// Package manifest validation (`axiomc pkg check [dir] [--json]`).
+pub fn tool_pkg_check(dir: str, json_mode: bool) -> str
+    uses { Io, Ffi }
+{
+    let mut toml_p = StrBuf.with_capacity(dir.len() + 16);
+    toml_p.push_str(dir);
+    toml_p.push_str("/axiom.toml");
+    let has_manifest = sys_exists(toml_p.as_str());
+    let manifest_txt = Io.read_file(toml_p.as_str()).unwrap_or("");
+    let listing = sys_list_ax(dir);
+    let mut file_count: u64 = 0;
+    let mut pos: u64 = 0;
+    while pos < listing.len() {
+        let nl = listing.find_byte(10, pos).unwrap_or(listing.len());
+        if nl > pos {
+            file_count += 1;
+        }
+        pos = nl + 1;
+    }
+    let mut sb = StrBuf.with_capacity(256);
+    if json_mode {
+        sb.push_str("{\"dir\":\"");
+        sb.push_str(json_escape(dir));
+        sb.push_str("\",\"has_manifest\":");
+        if has_manifest { sb.push_str("true"); } else { sb.push_str("false"); }
+        sb.push_str(",\"manifest_bytes\":");
+        sb.push_u64(manifest_txt.len());
+        sb.push_str(",\"ax_files\":");
+        sb.push_u64(file_count);
+        sb.push_str("}\n");
+    } else {
+        sb.push_str("[axiomc pkg] dir=");
+        sb.push_str(dir);
+        if has_manifest { sb.push_str(" manifest=OK"); } else { sb.push_str(" manifest=MISSING"); }
+        sb.push_str(" ax_files=");
+        sb.push_u64(file_count);
+        sb.push_str("\n");
+    }
+    sb.as_str()
+}
+
+// API documentation extractor (`axiomc doc <file.ax|dir> [--json]`).
+pub fn tool_doc(path: str, json_mode: bool) -> str
+    uses { Io, Ffi }
+{
+    let listing = sys_list_ax(path);
+    let mut sb = StrBuf.with_capacity(4096);
+    if json_mode {
+        sb.push_str("{\"root\":\"");
+        sb.push_str(json_escape(path));
+        sb.push_str("\",\"docs\":[");
+    }
+    let mut pos: u64 = 0;
+    let mut first = true;
+    while pos < listing.len() {
+        let nl = listing.find_byte(10, pos).unwrap_or(listing.len());
+        if nl > pos {
+            let fp = listing.slice(pos, nl);
+            let src = Io.read_file(fp).unwrap_or("");
+            let mut cur_doc = StrBuf.with_capacity(256);
+            let mut p: u64 = 0;
+            let mut ln: u64 = 1;
+            while p < src.len() {
+                let le = src.find_byte(10, p).unwrap_or(src.len());
+                let mut s = p;
+                while s < le && (src.byte_at_or(s, 0) == 32 || src.byte_at_or(s, 0) == 9) {
+                    s += 1;
+                }
+                let mut e = le;
+                if e > s && src.byte_at_or(e - 1, 0) == 13 { e -= 1; }
+                if s + 3 <= e && src.slice_eq(s, s + 3, "///") {
+                    let mut ds = s + 3;
+                    if ds < e && src.byte_at_or(ds, 0) == 32 { ds += 1; }
+                    if cur_doc.len() > 0 { cur_doc.push_byte(10); }
+                    cur_doc.push_slice(src, ds, e);
+                } else if s == p && ((s + 7 <= e && src.slice_eq(s, s + 7, "pub fn "))
+                    || (s + 3 <= e && src.slice_eq(s, s + 3, "fn "))
+                    || (s + 10 <= e && src.slice_eq(s, s + 10, "pub table "))
+                    || (s + 11 <= e && src.slice_eq(s, s + 11, "pub struct "))
+                    || (s + 9 <= e && src.slice_eq(s, s + 9, "pub enum ")))
+                {
+                    let mut de = e;
+                    if de > s && src.byte_at_or(de - 1, 0) == 123 {
+                        de -= 1;
+                        while de > s && src.byte_at_or(de - 1, 0) == 32 { de -= 1; }
+                    }
+                    if json_mode {
+                        if !first { sb.push_str(","); }
+                        first = false;
+                        sb.push_str("{\"file\":\"");
+                        sb.push_str(json_escape(fp));
+                        sb.push_str("\",\"line\":");
+                        sb.push_u64(ln);
+                        sb.push_str(",\"sig\":\"");
+                        sb.push_str(json_escape(src.slice(s, de)));
+                        sb.push_str("\",\"doc\":\"");
+                        sb.push_str(json_escape(cur_doc.as_str()));
+                        sb.push_str("\"}");
+                    } else {
+                        sb.push_str("### `");
+                        sb.push_slice(src, s, de);
+                        sb.push_str("` (");
+                        sb.push_str(fp);
+                        sb.push_str(":");
+                        sb.push_u64(ln);
+                        sb.push_str(")\n");
+                        if cur_doc.len() > 0 {
+                            sb.push_str(cur_doc.as_str());
+                            sb.push_str("\n");
+                        }
+                        sb.push_str("\n");
+                    }
+                    cur_doc.clear();
+                } else if s < e {
+                    cur_doc.clear();
+                }
+                ln += 1;
+                p = le + 1;
+            }
+        }
+        pos = nl + 1;
+    }
+    if json_mode {
+        sb.push_str("]}\n");
+    }
+    sb.as_str()
+}
+
+// ============================================================================
+// 8. MCP STDIO SERVER (`axiomc mcp` — 9 Pure-Axiom JSON-RPC 2.0 Tools)
+// ============================================================================
+
 pub fn tool_mcp_serve()
     uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
 {
@@ -824,65 +1458,48 @@ pub fn tool_mcp_serve()
             let mut sb = StrBuf.with_capacity(256);
             sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
             sb.push_str(id_raw);
-            sb.push_str(",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"axiomc-self\",\"version\":\"0.1.0\"}}}\n");
+            sb.push_str(",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"axiomc-self\",\"version\":\"0.2.0\"}}}\n");
             sys_stdout(sb.as_str());
         } else if method == "notifications/initialized" {
             // Notification requires no response.
         } else if method == "tools/list" {
-            let mut sb = StrBuf.with_capacity(512);
+            let mut sb = StrBuf.with_capacity(1024);
             sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
             sb.push_str(id_raw);
             sb.push_str(",\"result\":{\"tools\":[");
+            sb.push_str("{\"name\":\"axiom_check\",\"description\":\"Type/MVS/effect check and Z3-verify an Axiom workspace (structured JSON)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
             sb.push_str("{\"name\":\"axiom_repo_map\",\"description\":\"Map Axiom modules, tables, structs, enums and functions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
             sb.push_str("{\"name\":\"axiom_context_pack\",\"description\":\"Extract focused function source and caller/callee neighborhood\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"focus\":{\"type\":\"string\"}},\"required\":[\"path\",\"focus\"]}},");
             sb.push_str("{\"name\":\"axiom_slice\",\"description\":\"Extract transitive dependency slice for a function\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"}},\"required\":[\"path\",\"symbol\"]}},");
+            sb.push_str("{\"name\":\"axiom_impact\",\"description\":\"Compute transitive caller blast radius for a symbol\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"}},\"required\":[\"path\",\"symbol\"]}},");
+            sb.push_str("{\"name\":\"axiom_patch\",\"description\":\"AST-anchored verified function body patch\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}},\"required\":[\"path\",\"fn\",\"body\"]}},");
+            sb.push_str("{\"name\":\"axiom_diff_verify\",\"description\":\"Compare signatures and Z3 proof counts across two revisions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}},\"required\":[\"old\",\"new\"]}},");
             sb.push_str("{\"name\":\"axiom_fmt\",\"description\":\"Format an Axiom source file canonically\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_check\",\"description\":\"Type/MVS/effect check and Z3-verify an Axiom workspace\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}");
+            sb.push_str("{\"name\":\"axiom_doc\",\"description\":\"Extract API documentation and doc comments\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}");
             sb.push_str("]}}\n");
             sys_stdout(sb.as_str());
         } else if method == "tools/call" {
             let tname = json_get_str(line, "name");
             let tpath = json_get_str(line, "path");
-            if tname == "axiom_repo_map" {
-                let res = tool_repo_map(tpath, true);
-                mcp_send_text_result(id_raw, res);
+            if tname == "axiom_check" {
+                mcp_send_text_result(id_raw, tool_check_json(tpath));
+            } else if tname == "axiom_repo_map" {
+                mcp_send_text_result(id_raw, tool_repo_map(tpath, true));
             } else if tname == "axiom_context_pack" {
-                let focus = json_get_str(line, "focus");
-                let res = tool_context_pack(tpath, focus, 1, true);
-                mcp_send_text_result(id_raw, res);
+                mcp_send_text_result(id_raw, tool_context_pack(tpath, json_get_str(line, "focus"), 1, true));
             } else if tname == "axiom_slice" {
-                let sym = json_get_str(line, "symbol");
-                let res = tool_slice(tpath, sym, true);
-                mcp_send_text_result(id_raw, res);
+                mcp_send_text_result(id_raw, tool_slice(tpath, json_get_str(line, "symbol"), true));
+            } else if tname == "axiom_impact" {
+                mcp_send_text_result(id_raw, tool_impact(tpath, json_get_str(line, "symbol"), true));
+            } else if tname == "axiom_patch" {
+                mcp_send_text_result(id_raw, tool_patch(tpath, json_get_str(line, "fn"), json_get_str(line, "body"), false, true));
+            } else if tname == "axiom_diff_verify" {
+                mcp_send_text_result(id_raw, tool_diff_verify(json_get_str(line, "old"), json_get_str(line, "new"), true));
             } else if tname == "axiom_fmt" {
                 let src = Io.read_file(tpath).unwrap_or("");
-                let res = tool_fmt_str(src);
-                mcp_send_text_result(id_raw, res);
-            } else if tname == "axiom_check" {
-                let mut logp = StrBuf.with_capacity(64);
-                logp.push_str("/tmp/ax_mcp_chk_");
-                logp.push_u64(sys_pid());
-                logp.push_str(".log");
-                let lp = logp.as_str();
-                let mut cmd = StrBuf.with_capacity(256);
-                cmd.push_str(sys_exe());
-                cmd.push_str(" check ");
-                cmd.push_str(tpath);
-                cmd.push_str(" > ");
-                cmd.push_str(lp);
-                cmd.push_str(" 2>&1");
-                let rc = sys_run(cmd.as_str());
-                let log_txt = Io.read_file(lp).unwrap_or("");
-                sys_remove(lp);
-                let mut out_sb = StrBuf.with_capacity(log_txt.len() + 64);
-                if rc == 0 {
-                    out_sb.push_str("{\"status\":\"OK\",\"output\":\"");
-                } else {
-                    out_sb.push_str("{\"status\":\"FAILED\",\"output\":\"");
-                }
-                out_sb.push_str(json_escape(log_txt));
-                out_sb.push_str("\"}");
-                mcp_send_text_result(id_raw, out_sb.as_str());
+                mcp_send_text_result(id_raw, tool_fmt_str(src));
+            } else if tname == "axiom_doc" {
+                mcp_send_text_result(id_raw, tool_doc(tpath, true));
             } else {
                 mcp_send_text_result(id_raw, "{\"error\":\"unknown tool\"}");
             }
