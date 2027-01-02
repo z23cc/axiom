@@ -8,12 +8,12 @@ import std_crypto;
 //
 // Builds & runs with ZERO C, ZERO cc, ZERO ld, ZERO libc, ZERO z3 (`PATH=/nonexistent`):
 //   ./axiom build examples/axiom_kv_http/main.ax -o /tmp/axiom_kv_http
-//   /tmp/axiom_kv_http [port] [max_requests]
+//   /tmp/axiom_kv_http [port] [max_requests] [wal_path]
 //
 // Endpoints:
-//   GET  /health         -> 200 OK JSON (uptime, wal_seq, wal_head, requests)
-//   GET  /stats          -> 200 OK JSON (requests, writes, hits, misses, wal_seq)
-//   PUT  /kv/<key>       -> stores body, chains SHA-256 + CRC-32C WAL, returns 200 JSON
+//   GET  /health         -> 200 OK JSON (uptime, wal_seq, wal_head, wal_replayed, requests)
+//   GET  /stats          -> 200 OK JSON (keys, hits, misses, writes, requests, wal_seq, wal_replayed)
+//   PUT/POST /kv/<key>   -> fsync-persisted WAL (CRC-32C + chained SHA-256) + in-memory KV store
 //   GET  /kv/<key>       -> returns stored value with X-Axiom-CRC32C & X-Axiom-WAL-Hash
 //   POST /verify/<mac>   -> RFC 2104 HMAC-SHA256 + constant-time verification
 // ============================================================================
@@ -81,7 +81,7 @@ fn parse_content_length(raw: str, hdr_end: u64) -> u64 {
     0
 }
 
-fn http_resp(status: u64, reason: str, ctype: str, crc: u64, wal_head: str, body: str) -> str
+fn http_resp(status: u64, reason: str, ctype: str, crc: u64, wal_head: str, body: str, close_conn: bool) -> str
     requires { status >= 100 && status <= 599 }
 {
     let mut sb = StrBuf.with_capacity(body.len() + 256);
@@ -97,9 +97,17 @@ fn http_resp(status: u64, reason: str, ctype: str, crc: u64, wal_head: str, body
     sb.push_u64(crc);
     sb.push_str("\r\nX-Axiom-WAL-Hash: ");
     sb.push_str(wal_head);
-    sb.push_str("\r\nConnection: keep-alive\r\n\r\n");
+    sb.push_str(if close_conn { "\r\nConnection: close\r\n\r\n" } else { "\r\nConnection: keep-alive\r\n\r\n" });
     sb.push_str(body);
     sb.as_str()
+}
+
+fn send_reply(server: Ptr, frame_len: u64, reply: str, close_conn: bool) uses { Ffi, Net } {
+    if close_conn {
+        axiom_tcp_hangup(server, reply);
+    } else {
+        axiom_tcp_reply(server, frame_len, reply);
+    }
 }
 
 fn chain_wal(prev_head: str, seq: u64, key: str, val: str) -> str {
@@ -114,7 +122,22 @@ fn chain_wal(prev_head: str, seq: u64, key: str, val: str) -> str {
     Crypto.sha256_hex(entry.as_str())
 }
 
-fn serve_http(server: Ptr, limit: u64) -> u64 uses { Ffi, Net, Clock } {
+fn format_wal_record(seq: u64, crc: u64, wal_head: str, key: str, val: str) -> str {
+    let mut rec = StrBuf.with_capacity(key.len() * 2 + val.len() * 2 + 128);
+    rec.push_u64(seq);
+    rec.push_byte(124); // '|'
+    rec.push_u64(crc);
+    rec.push_byte(124);
+    rec.push_str(wal_head);
+    rec.push_byte(124);
+    rec.push_str(Crypto.base64_encode(key));
+    rec.push_byte(124);
+    rec.push_str(Crypto.base64_encode(val));
+    rec.push_byte(10); // '\n'
+    rec.as_str()
+}
+
+fn serve_http(server: Ptr, limit: u64, wal_path: str) -> u64 uses { Ffi, Net, Clock, Io, Console } {
     let started = Clock.unix_seconds();
     let mut key_idx = Map<str, u64>.new();
     let mut vals: Vec<u64> = [];
@@ -122,12 +145,61 @@ fn serve_http(server: Ptr, limit: u64) -> u64 uses { Ffi, Net, Clock } {
     let mut val_offs: Vec<u64> = [];
     let mut val_lens: Vec<u64> = [];
     let mut wal_seq: u64 = 0;
+    let mut wal_replayed: u64 = 0;
     let mut wal_head = Crypto.sha256_hex("axiom-kv-genesis-v1");
     let mut hits: u64 = 0;
     let mut misses: u64 = 0;
     let mut writes: u64 = 0;
     let mut other: u64 = 0;
     let mut served: u64 = 0;
+
+    // Crash-safe WAL recovery: replay & cryptographically verify every record on startup!
+    if wal_path.len() > 0 {
+        let wal_txt = Io.read_file(wal_path).unwrap_or("");
+        let wlen = wal_txt.len();
+        let mut pos: u64 = 0;
+        while pos < wlen {
+            let nl = wal_txt.find_byte(10, pos).unwrap_or(wlen);
+            if nl > pos {
+                let line = wal_txt.slice(pos, nl);
+                let p1 = line.find_byte(124, 0).unwrap_or(0);
+                let p2 = if p1 > 0 { line.find_byte(124, p1 + 1).unwrap_or(0) } else { 0 };
+                let p3 = if p2 > 0 { line.find_byte(124, p2 + 1).unwrap_or(0) } else { 0 };
+                let p4 = if p3 > 0 { line.find_byte(124, p3 + 1).unwrap_or(0) } else { 0 };
+                if p1 == 0 || p2 == 0 || p3 == 0 || p4 == 0 {
+                    Console.print("error: malformed WAL record at seq", wal_seq + 1);
+                    Io.exit(2);
+                }
+                let r_seq = line.slice(0, p1).parse_u64().unwrap_or(0);
+                let r_crc = line.slice(p1 + 1, p2).parse_u64().unwrap_or(0);
+                let r_head = line.slice(p2 + 1, p3);
+                let r_key = Crypto.base64_decode(line.slice(p3 + 1, p4));
+                let r_val = Crypto.base64_decode(line.slice(p4 + 1, line.len()));
+                let exp_seq = if wal_seq < 1000000000000 { next_wal_seq(wal_seq) } else { wal_seq + 1 };
+                let exp_crc = Crypto.crc32c(r_val);
+                let exp_head = chain_wal(wal_head, r_seq, r_key, r_val);
+                if r_seq != exp_seq || r_crc != exp_crc || !Crypto.ct_eq(r_head, exp_head) {
+                    Console.print("error: WAL tamper/corruption detected at seq", exp_seq);
+                    Io.exit(2);
+                }
+                let off = val_strs.len();
+                val_strs.push_str(r_val);
+                let slot = val_offs.len();
+                val_offs.push(off);
+                val_lens.push(r_val.len());
+                vals.push(r_crc);
+                key_idx[r_key] = slot + 1;
+                wal_seq = r_seq;
+                wal_head = r_head;
+                wal_replayed += 1;
+            }
+            if nl >= wlen { break; }
+            pos = nl + 1;
+        }
+        if wal_replayed > 0 {
+            Console.print("axiom-kv-http replayed verified WAL records:", wal_replayed);
+        }
+    }
 
     while served < limit {
         let unread = sanitize(axiom_tcp_wait(server));
@@ -151,6 +223,8 @@ fn serve_http(server: Ptr, limit: u64) -> u64 uses { Ffi, Net, Clock } {
 
         let method = Http.parse_method(raw);
         let path = Http.parse_path(raw);
+        let hdrs = raw.slice(0, hdr_end);
+        let close_conn = hdrs.contains("Connection: close") || hdrs.contains("connection: close");
         let body = if clen > 0 { raw.slice(hdr_end, frame_len) } else { "" };
 
         if method == "GET" && path == "/health" {
@@ -163,14 +237,16 @@ fn serve_http(server: Ptr, limit: u64) -> u64 uses { Ffi, Net, Clock } {
             jb.push_u64(up);
             jb.push_str(",\"wal_seq\":");
             jb.push_u64(wal_seq);
+            jb.push_str(",\"wal_replayed\":");
+            jb.push_u64(wal_replayed);
             jb.push_str(",\"wal_head\":\"");
             jb.push_str(wal_head);
             jb.push_str("\",\"requests\":");
             jb.push_u64(tot);
             jb.push_str("}\n");
             let j = jb.as_str();
-            let reply = http_resp(200, "OK", "application/json", Crypto.crc32c(j), wal_head, j);
-            axiom_tcp_reply(server, frame_len, reply);
+            let reply = http_resp(200, "OK", "application/json", Crypto.crc32c(j), wal_head, j, close_conn);
+            send_reply(server, frame_len, reply, close_conn);
         } else if method == "GET" && path == "/stats" {
             if other < 1000000000 { other += 1; }
             let tot = total_requests(hits, misses, writes, other);
@@ -187,51 +263,69 @@ fn serve_http(server: Ptr, limit: u64) -> u64 uses { Ffi, Net, Clock } {
             jb.push_u64(tot);
             jb.push_str(",\"wal_seq\":");
             jb.push_u64(wal_seq);
+            jb.push_str(",\"wal_replayed\":");
+            jb.push_u64(wal_replayed);
             jb.push_str("}\n");
             let j = jb.as_str();
-            let reply = http_resp(200, "OK", "application/json", Crypto.crc32c(j), wal_head, j);
-            axiom_tcp_reply(server, frame_len, reply);
-        } else if method == "PUT" && path.starts_with("/kv/") && path.len() > 4 {
+            let reply = http_resp(200, "OK", "application/json", Crypto.crc32c(j), wal_head, j, close_conn);
+            send_reply(server, frame_len, reply, close_conn);
+        } else if (method == "PUT" || method == "POST") && path.starts_with("/kv/") && path.len() > 4 {
             let k = path.slice(4, path.len());
-            let off = val_strs.len();
-            val_strs.push_str(body);
-            let slot = val_offs.len();
-            val_offs.push(off);
-            val_lens.push(body.len());
-            vals.push(Crypto.crc32c(body));
-            key_idx[k] = slot + 1;
-            if wal_seq < 1000000000000 { wal_seq = next_wal_seq(wal_seq); }
-            if writes < 1000000000 { writes += 1; }
-            wal_head = chain_wal(wal_head, wal_seq, k, body);
-            let mut jb = StrBuf.with_capacity(256);
-            jb.push_str("{\"ok\":true,\"key\":\"");
-            jb.push_str(k);
-            jb.push_str("\",\"seq\":");
-            jb.push_u64(wal_seq);
-            jb.push_str(",\"crc32c\":");
-            jb.push_u64(Crypto.crc32c(body));
-            jb.push_str(",\"wal_head\":\"");
-            jb.push_str(wal_head);
-            jb.push_str("\"}\n");
-            let j = jb.as_str();
-            let reply = http_resp(200, "OK", "application/json", Crypto.crc32c(j), wal_head, j);
-            axiom_tcp_reply(server, frame_len, reply);
+            let next_seq = if wal_seq < 1000000000000 { next_wal_seq(wal_seq) } else { wal_seq };
+            let next_head = chain_wal(wal_head, next_seq, k, body);
+            let vcrc = Crypto.crc32c(body);
+            let mut synced = true;
+            if wal_path.len() > 0 {
+                let rec = format_wal_record(next_seq, vcrc, next_head, k, body);
+                synced = Io.append_file_sync(wal_path, rec);
+            }
+            if !synced {
+                let j = "{\"error\":\"wal_fsync_failed\"}\n";
+                let reply = http_resp(500, "Internal Server Error", "application/json", Crypto.crc32c(j), wal_head, j, close_conn);
+                send_reply(server, frame_len, reply, close_conn);
+            } else {
+                let off = val_strs.len();
+                val_strs.push_str(body);
+                let slot = val_offs.len();
+                val_offs.push(off);
+                val_lens.push(body.len());
+                vals.push(vcrc);
+                key_idx[k] = slot + 1;
+                wal_seq = next_seq;
+                if writes < 1000000000 { writes += 1; }
+                wal_head = next_head;
+                let mut jb = StrBuf.with_capacity(256);
+                jb.push_str("{\"ok\":true,\"key\":\"");
+                jb.push_str(k);
+                jb.push_str("\",\"seq\":");
+                jb.push_u64(wal_seq);
+                jb.push_str(",\"crc32c\":");
+                jb.push_u64(vcrc);
+                jb.push_str(",\"fsync\":");
+                jb.push_str(if wal_path.len() > 0 { "true" } else { "false" });
+                jb.push_str(",\"wal_head\":\"");
+                jb.push_str(wal_head);
+                jb.push_str("\"}\n");
+                let j = jb.as_str();
+                let reply = http_resp(200, "OK", "application/json", Crypto.crc32c(j), wal_head, j, close_conn);
+                send_reply(server, frame_len, reply, close_conn);
+            }
         } else if method == "GET" && path.starts_with("/kv/") && path.len() > 4 {
             let k = path.slice(4, path.len());
             let id1 = key_idx.get_or(k, 0);
             if id1 == 0 {
                 if misses < 1000000000 { misses += 1; }
                 let j = "{\"error\":\"not_found\"}\n";
-                let reply = http_resp(404, "Not Found", "application/json", Crypto.crc32c(j), wal_head, j);
-                axiom_tcp_reply(server, frame_len, reply);
+                let reply = http_resp(404, "Not Found", "application/json", Crypto.crc32c(j), wal_head, j, close_conn);
+                send_reply(server, frame_len, reply, close_conn);
             } else {
                 if hits < 1000000000 { hits += 1; }
                 let idx = id1 - 1;
                 let off = val_offs[idx];
                 let vlen = val_lens[idx];
                 let v = val_strs.as_str().slice(off, off + vlen);
-                let reply = http_resp(200, "OK", "text/plain", vals[idx], wal_head, v);
-                axiom_tcp_reply(server, frame_len, reply);
+                let reply = http_resp(200, "OK", "text/plain", vals[idx], wal_head, v, close_conn);
+                send_reply(server, frame_len, reply, close_conn);
             }
         } else if method == "POST" && path.starts_with("/verify/") && path.len() > 8 {
             if other < 1000000000 { other += 1; }
@@ -242,13 +336,13 @@ fn serve_http(server: Ptr, limit: u64) -> u64 uses { Ffi, Net, Clock } {
             let reason = if ok { "OK" } else { "Unauthorized" };
             let j = if ok { "{\"verified\":true}\n" } else { "{\"verified\":false}\n" };
             let _v = valid_http_status(status);
-            let reply = http_resp(status, reason, "application/json", Crypto.crc32c(j), wal_head, j);
-            axiom_tcp_reply(server, frame_len, reply);
+            let reply = http_resp(status, reason, "application/json", Crypto.crc32c(j), wal_head, j, close_conn);
+            send_reply(server, frame_len, reply, close_conn);
         } else {
             if other < 1000000000 { other += 1; }
             let j = "{\"error\":\"route_not_found\"}\n";
-            let reply = http_resp(404, "Not Found", "application/json", Crypto.crc32c(j), wal_head, j);
-            axiom_tcp_reply(server, frame_len, reply);
+            let reply = http_resp(404, "Not Found", "application/json", Crypto.crc32c(j), wal_head, j, close_conn);
+            send_reply(server, frame_len, reply, close_conn);
         }
         served += 1;
     }
@@ -258,6 +352,7 @@ fn serve_http(server: Ptr, limit: u64) -> u64 uses { Ffi, Net, Clock } {
 fn main() -> u64 uses { Ffi, Net, Clock, Io, Console } {
     let port = if Io.argc() > 1 { Io.arg(1).unwrap_or("0").parse_u64().unwrap_or(0) } else { 8080 };
     let limit = if Io.argc() > 2 { Io.arg(2).unwrap_or("0").parse_u64().unwrap_or(0) } else { 0 };
+    let wal_path = if Io.argc() > 3 { Io.arg(3).unwrap_or("") } else { "" };
     let server = sanitize(axiom_tcp_listen(port));
     let bound = sanitize(axiom_tcp_port(server));
     if bound == 0 {
@@ -265,7 +360,7 @@ fn main() -> u64 uses { Ffi, Net, Clock, Io, Console } {
         Io.exit(1);
     }
     Console.print("axiom-kv-http listening on 127.0.0.1 port", bound);
-    let served = serve_http(server, if limit == 0 { U64.MAX } else { limit });
+    let served = serve_http(server, if limit == 0 { U64.MAX } else { limit }, wal_path);
     axiom_tcp_close(server);
     served
 }

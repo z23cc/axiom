@@ -76,6 +76,7 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
     let is_exe_mode = is_mode(mode, "--exe-arm64")
         || is_mode(mode, "--exe-linux-arm64")
         || is_mode(mode, "--exe-x86_64")
+        || is_mode(mode, "--exe-win-x86_64")
         || is_mode(mode, "--test-exe-arm64")
         || is_mode(mode, "--test-exe-linux-arm64")
         || is_mode(mode, "--test-exe-x86_64");
@@ -138,6 +139,15 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
             output_failed(out_path);
         }
         Console.print("[axiomc-self] WASM OK | modules:", LoadedMods.len(), "| fns:", Fns.len(), "| wasm_bytes:", bytes);
+        return;
+    }
+    if is_mode(mode, "--wasi") {
+        check_backend(4);
+        let bytes = emit_wasi_binary();
+        if !Out.write_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] WASI OK | modules:", LoadedMods.len(), "| fns:", Fns.len(), "| wasm_bytes:", bytes);
         return;
     }
     if is_mode(mode, "--arm64") || is_mode(mode, "--arm64-cert") {
@@ -241,6 +251,15 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
             output_failed(out_path);
         }
         Console.print("[axiomc-self] X86_64 EXE OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| code_bytes:", CodeBytes.len(), "| exe_bytes:", bytes);
+        return;
+    }
+    if is_mode(mode, "--exe-win-x86_64") {
+        check_backend(0);
+        let bytes = emit_x86_64_pe_exe_module();
+        if !Out.write_exec_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] WIN64 PE32+ EXE OK | modules:", LoadedMods.len(), "| tables:", Tables.len(), "| fns:", Fns.len(), "| code_bytes:", CodeBytes.len(), "| pe_bytes:", bytes);
         return;
     }
     if is_mode(mode, "--test-asm-arm64") {
@@ -624,6 +643,7 @@ fn cli_self_host() -> u64
 fn is_low_level_flag(flag: str) -> bool {
     is_mode(flag, "--mir")
         || is_mode(flag, "--wasm")
+        || is_mode(flag, "--wasi")
         || is_mode(flag, "--arm64")
         || is_mode(flag, "--arm64-cert")
         || is_mode(flag, "--asm-arm64")
@@ -636,6 +656,7 @@ fn is_low_level_flag(flag: str) -> bool {
         || is_mode(flag, "--asm-x86_64-darwin")
         || is_mode(flag, "--obj-x86_64")
         || is_mode(flag, "--exe-x86_64")
+        || is_mode(flag, "--exe-win-x86_64")
         || is_mode(flag, "--test-asm-arm64")
         || is_mode(flag, "--test-obj-arm64")
         || is_mode(flag, "--test-exe-arm64")
@@ -735,6 +756,18 @@ fn main() -> u64
             Io.exit(0);
             return 0;
         }
+        if is_mode(target, "linux-arm64-exe") {
+            if out_p.len() == 0 { out_p = cli_base_out(src, ""); }
+            compile("--exe-linux-arm64", src, out_p, use_cache);
+            Io.exit(0);
+            return 0;
+        }
+        if is_mode(target, "win-x86_64-exe") {
+            if out_p.len() == 0 { out_p = cli_base_out(src, ".exe"); }
+            compile("--exe-win-x86_64", src, out_p, use_cache);
+            Io.exit(0);
+            return 0;
+        }
         if is_mode(target, "arm64-asm") {
             if out_p.len() == 0 { out_p = cli_base_out(src, ".s"); }
             compile("--asm-arm64", src, out_p, use_cache);
@@ -756,6 +789,12 @@ fn main() -> u64
         if is_mode(target, "wasm") {
             if out_p.len() == 0 { out_p = cli_base_out(src, ".wasm"); }
             compile("--wasm", src, out_p, use_cache);
+            Io.exit(0);
+            return 0;
+        }
+        if is_mode(target, "wasi") {
+            if out_p.len() == 0 { out_p = cli_base_out(src, ".wasm"); }
+            compile("--wasi", src, out_p, use_cache);
             Io.exit(0);
             return 0;
         }

@@ -1,4 +1,4 @@
-.PHONY: build bootstrap test seed package clean
+.PHONY: build bootstrap test test-fast seed package clean
 
 # Fast 3-stage pure-assembly self-hosting build (ZERO Rust, ZERO LLVM; ~3s)
 build:
@@ -11,6 +11,11 @@ bootstrap:
 # Run the full self-hosted verification and compiler test suite
 test: build
 	sh bootstrap/check.sh "$(CURDIR)/target/bootstrap/axiomc-native"
+	./axiom self-host
+
+# Run all 64 compiler test suites in parallel across CPU cores (~25-30s)
+test-fast: build
+	sh bootstrap/run-fast-tests.sh "$(CURDIR)/target/bootstrap/axiomc-native"
 	./axiom self-host
 
 # Regenerate pure-assembly Stage-0 seeds (arm64 + x86_64) and SHA256SUMS

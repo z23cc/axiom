@@ -5099,7 +5099,7 @@ fn check_backend_inner(backend: u64, is_tests: bool)
             if backend != 0 && has_foreign(fi) {
                 refuse_name(Fns[fi].name_tok, "", " has a Ptr, Tainted or handler value: use --obj-arm64 or --obj-x86_64");
             }
-            if backend != 0 && has_i64(fi) {
+            if backend != 0 && backend != 4 && has_i64(fi) {
                 refuse(Fns[fi].name_tok, "i64 is not in the subset of this backend: use --obj-arm64 or --obj-x86_64");
             }
             if backend != 0 && has_f64(fi) {
@@ -5117,12 +5117,14 @@ fn check_backend_inner(backend: u64, is_tests: bool)
     let mut ok_kind = Map<u64, u64>.new();
     let mut ci: u64 = 0;
     while ci < Constructs.len() {
+        let ck = Constructs[ci].kind;
         let ok = (backend == 0 && Constructs[ci].llvm)
             || (backend == 1 && Constructs[ci].wasm)
             || (backend == 2 && Constructs[ci].arm64)
-            || (backend == 3 && Constructs[ci].x86_64);
+            || (backend == 3 && Constructs[ci].x86_64)
+            || (backend == 4 && (Constructs[ci].wasm || ck == 32 || ck == 33 || ck == 160 || ck == 161 || ck == 270));
         if ok {
-            ok_kind[Constructs[ci].kind] = 1;
+            ok_kind[ck] = 1;
         }
         ci += 1;
     }

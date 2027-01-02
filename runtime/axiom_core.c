@@ -6063,3 +6063,21 @@ uint64_t axiom_net_sim_field(uint64_t idx, uint64_t col) {
     if (col == 2) return ax_net_sim_q[idx].payload;
     return ax_net_sim_q[idx].msg_id;
 }
+
+uint8_t axiom_io_append_file_sync(const char* path, const char* data) {
+    if (!path) return 0;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return 0;
+    int ok = 1;
+    if (data) {
+        size_t len = strlen(data), off = 0;
+        while (off < len) {
+            ssize_t w = write(fd, data + off, len - off);
+            if (w <= 0) { ok = 0; break; }
+            off += (size_t)w;
+        }
+    }
+    if (ok && fsync(fd) != 0) ok = 0;
+    close(fd);
+    return (uint8_t)(ok ? 1 : 0);
+}

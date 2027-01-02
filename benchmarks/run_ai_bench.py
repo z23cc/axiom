@@ -134,6 +134,59 @@ def main():
         sz_kb = os.path.getsize(srv) / 1024.0
         results.append((f"8. Flagship HTTP+KV+WAL zero-cc build ({sz_kb:.1f} KB)", "PASS (zero-cc)", (time.perf_counter() - t0) * 1000))
 
+        # Task 9: Built-in SMT v3 Array Read-Over-Write + Bounded Quantifier proof (zero-Z3!)
+        p9 = os.path.join(td, "t9_smt_v3.ax")
+        open(p9, "w").write(
+            "module t9\n"
+            "fn vec_row(i: u64, x: u64) -> u64\n"
+            "  requires { i < 4 }\n"
+            "  ensures |r| { r == x }\n"
+            "{\n  let mut v: Vec<u64> = [0, 0, 0, 0];\n  v[i] = x;\n  v[i]\n}\n"
+            "fn range_ok(x: u64) -> bool\n"
+            "  requires { x >= 10 && x <= 100 }\n"
+            "  ensures |r| { r }\n"
+            "{\n  (0..6).all(|k| x + k >= 10)\n}\n"
+            "fn main() -> u64 { if range_ok(12) { vec_row(2, 42) } else { 0 } }\n"
+        )
+        t0 = time.perf_counter()
+        j9 = json.loads(subprocess.run([BIN, "check", p9, "--json"], env=EMPTY_ENV, text=True, capture_output=True, check=True).stdout)
+        assert j9["status"] == "ok" and j9["proven"] == 2
+        results.append(("9. SMT v3 Array ROW + bounded forall (zero-Z3)", "PASS (2 proven)", (time.perf_counter() - t0) * 1000))
+
+        # Task 10: RFC 8439 ChaCha20-Poly1305 AEAD + RFC 5869 HKDF zero-cc build & run
+        p10 = os.path.join(td, "t10_crypto.ax")
+        open(p10, "w").write(
+            "module t10\n"
+            "import std_crypto;\n"
+            "fn main() -> u64 {\n"
+            "  let k = Crypto.hkdf_sha256_expand(Crypto.hkdf_sha256_extract(\"s\", \"ikm\"), \"info\", 32);\n"
+            "  let n = Crypto.hex_decode(\"000102030405060708090a0b\");\n"
+            "  let ct = Crypto.aead_seal(k, n, \"aad\", \"axiom-aead-ok\");\n"
+            "  let pt = Crypto.aead_open(k, n, \"aad\", ct).unwrap_or(\"\");\n"
+            "  if pt == \"axiom-aead-ok\" { 42 } else { 1 }\n"
+            "}\n"
+        )
+        t0 = time.perf_counter()
+        out10 = subprocess.run([BIN, "run", p10], env=EMPTY_ENV, text=True, capture_output=True, check=True).stdout
+        assert "42" in out10
+        results.append(("10. Pure-Axiom HKDF + ChaCha20-Poly1305 AEAD", "PASS (zero-cc)", (time.perf_counter() - t0) * 1000))
+
+        # Task 11: Direct Windows x86_64 PE32+ (.exe) cross-compilation in PATH=/nonexistent
+        p11 = os.path.join(td, "t11_win64.exe")
+        t0 = time.perf_counter()
+        subprocess.run([BIN, "build", "examples/pure_core.ax", "--target", "win-x86_64-exe", "-o", p11], env=EMPTY_ENV, capture_output=True, check=True)
+        raw_pe = open(p11, "rb").read()
+        assert raw_pe[:2] == b"MZ" and raw_pe[64:68] == b"PE\0\0" and b"KERNEL32.dll" in raw_pe
+        results.append((f"11. Direct Windows x86_64 PE32+ .exe ({len(raw_pe)/1024:.1f} KB)", "PASS (zero-cc)", (time.perf_counter() - t0) * 1000))
+
+        # Task 12: Direct Wasm32 + WASI Preview 1 (.wasm) cross-compilation in PATH=/nonexistent
+        p12 = os.path.join(td, "t12_wasi.wasm")
+        t0 = time.perf_counter()
+        subprocess.run([BIN, "build", "examples/pure_core.ax", "--target", "wasi", "-o", p12], env=EMPTY_ENV, capture_output=True, check=True)
+        raw_w = open(p12, "rb").read()
+        assert raw_w[:4] == b"\x00asm" and b"wasi_snapshot_preview1" in raw_w and b"_start" in raw_w
+        results.append((f"12. Direct Wasm32 + WASI Preview 1 ({len(raw_w)} B)", "PASS (zero-cc)", (time.perf_counter() - t0) * 1000))
+
     print("=" * 84)
     print("AXIOM TRACK-C AI-AGENT SELF-HEALING & VERIFICATION BENCHMARK (PATH=/nonexistent)")
     print("=" * 84)

@@ -5,12 +5,15 @@ module std_crypto
 //
 // Zero C, zero FFI, zero GC — runs identically on macOS ARM64, Linux x86_64,
 // Linux ARM64, and WebAssembly (`wasm32`):
-//   - Crypto.sha256_hex(s: str) -> str                  (FIPS 180-4 SHA-256)
-//   - Crypto.hmac_sha256_hex(key: str, msg: str) -> str (RFC 2104 HMAC-SHA256)
-//   - Crypto.crc32c(s: str) -> u64                      (Castagnoli CRC-32C)
-//   - Crypto.base64_encode(s: str) -> str               (RFC 4648 Base64)
-//   - Crypto.base64_decode(s: str) -> str               (RFC 4648 Base64)
-//   - Crypto.ct_eq(a: str, b: str) -> bool              (Constant-time equality)
+//   - Crypto.sha256_hex(s: str) -> str                        (FIPS 180-4 SHA-256)
+//   - Crypto.hmac_sha256_hex(key: str, msg: str) -> str       (RFC 2104 HMAC-SHA256)
+//   - Crypto.hkdf_sha256_extract/expand/hex(...)              (RFC 5869 HKDF-SHA256)
+//   - Crypto.chacha20_xor(key32, nonce12, counter, data)      (RFC 8439 ChaCha20)
+//   - Crypto.poly1305_hex(key32, msg)                         (RFC 8439 Poly1305)
+//   - Crypto.aead_seal / Crypto.aead_open                     (RFC 8439 ChaCha20-Poly1305)
+//   - Crypto.x25519 / Crypto.x25519_public                    (RFC 7748 Curve25519 ECDH)
+//   - Crypto.crc32c(s: str) -> u64                            (Castagnoli CRC-32C)
+//   - Crypto.base64_encode/decode, hex_encode/decode, ct_eq   (RFC 4648 + Constant-Time)
 // ============================================================================
 
 fn __cr_rotr32(x: u64, n: u64) -> u64
@@ -18,6 +21,27 @@ fn __cr_rotr32(x: u64, n: u64) -> u64
 {
     let v = x & 4294967295;
     ((v >> n) | (v << (32 - n))) & 4294967295
+}
+
+fn __cr_rotl32(x: u64, n: u64) -> u64
+    requires { n > 0 && n < 32 }
+{
+    let v = x & 4294967295;
+    ((v << n) | (v >> (32 - n))) & 4294967295
+}
+
+fn __cr_le32(s: str, off: u64) -> u64 {
+    s.byte_at_or(off, 0)
+        | (s.byte_at_or(off + 1, 0) << 8)
+        | (s.byte_at_or(off + 2, 0) << 16)
+        | (s.byte_at_or(off + 3, 0) << 24)
+}
+
+fn __cr_hex_val(b: u64) -> u64 {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 97 && b <= 102 { return b - 87; }
+    if b >= 65 && b <= 70 { return b - 55; }
+    255
 }
 
 fn __cr_hex_digit(n: u64) -> u64
@@ -150,11 +174,420 @@ fn __cr_b64_val(b: u64) -> u64 {
     255
 }
 
+fn __cr_hmac_sha256_raw(key: str, msg: str) -> str {
+    let ksrc = if key.len() > 64 { __cr_sha256_raw(key) } else { key };
+    let mut kblk: Vec<u8> = Vec<u8>.with_capacity(64);
+    let mut i: u64 = 0;
+    while i < ksrc.len() {
+        kblk.push(ksrc.byte_at_or(i, 0));
+        i += 1;
+    }
+    while kblk.len() < 64 {
+        kblk.push(0);
+    }
+
+    let mlen = msg.len();
+    let mut inner = StrBuf.with_capacity(64 + mlen);
+    i = 0;
+    while i < 64 { inner.push_byte(kblk[i] ^ 54); i += 1; }
+    i = 0;
+    while i < mlen { inner.push_byte(msg.byte_at_or(i, 0)); i += 1; }
+    let ih = __cr_sha256_raw(inner.as_str());
+
+    let mut outer = StrBuf.with_capacity(96);
+    i = 0;
+    while i < 64 { outer.push_byte(kblk[i] ^ 92); i += 1; }
+    i = 0;
+    while i < ih.len() { outer.push_byte(ih.byte_at_or(i, 0)); i += 1; }
+    __cr_sha256_raw(outer.as_str())
+}
+
+fn __cr_chacha_qr(mut st: Vec<u64>, ai: u64, bi: u64, ci: u64, di: u64) {
+    let mask: u64 = 4294967295;
+    let mut a = st[ai];
+    let mut b = st[bi];
+    let mut c = st[ci];
+    let mut d = st[di];
+    a = (a +% b) & mask; d = __cr_rotl32(d ^ a, 16);
+    c = (c +% d) & mask; b = __cr_rotl32(b ^ c, 12);
+    a = (a +% b) & mask; d = __cr_rotl32(d ^ a, 8);
+    c = (c +% d) & mask; b = __cr_rotl32(b ^ c, 7);
+    st[ai] = a; st[bi] = b; st[ci] = c; st[di] = d;
+}
+
+fn __cr_chacha20_block(key32: str, counter: u64, nonce12: str) -> str {
+    let mask: u64 = 4294967295;
+    let mut init: Vec<u64> = Vec.with_capacity(16);
+    init.push(1634760805); // "expa"
+    init.push(857760878);  // "nd 3"
+    init.push(2036477234); // "2-by"
+    init.push(1797285236); // "te k"
+    let mut i: u64 = 0;
+    while i < 8 {
+        init.push(__cr_le32(key32, i * 4));
+        i += 1;
+    }
+    init.push(counter & mask);
+    init.push(__cr_le32(nonce12, 0));
+    init.push(__cr_le32(nonce12, 4));
+    init.push(__cr_le32(nonce12, 8));
+
+    let mut w: Vec<u64> = Vec.with_capacity(16);
+    i = 0;
+    while i < 16 { w.push(init[i]); i += 1; }
+
+    let mut r: u64 = 0;
+    while r < 10 {
+        __cr_chacha_qr(mut w, 0, 4, 8, 12);
+        __cr_chacha_qr(mut w, 1, 5, 9, 13);
+        __cr_chacha_qr(mut w, 2, 6, 10, 14);
+        __cr_chacha_qr(mut w, 3, 7, 11, 15);
+        __cr_chacha_qr(mut w, 0, 5, 10, 15);
+        __cr_chacha_qr(mut w, 1, 6, 11, 12);
+        __cr_chacha_qr(mut w, 2, 7, 8, 13);
+        __cr_chacha_qr(mut w, 3, 4, 9, 14);
+        r += 1;
+    }
+
+    let mut out = StrBuf.with_capacity(64);
+    i = 0;
+    while i < 16 {
+        let v = (w[i] +% init[i]) & mask;
+        out.push_byte(v & 255);
+        out.push_byte((v >> 8) & 255);
+        out.push_byte((v >> 16) & 255);
+        out.push_byte((v >> 24) & 255);
+        i += 1;
+    }
+    out.as_str()
+}
+
+fn __cr_poly1305_raw(key32: str, msg: str) -> str {
+    let mut rb: Vec<u64> = Vec.with_capacity(16);
+    let mut i: u64 = 0;
+    while i < 16 { rb.push(key32.byte_at_or(i, 0)); i += 1; }
+    // Clamp r per RFC 8439 §2.5
+    rb[3] &= 15;
+    rb[7] &= 15;
+    rb[11] &= 15;
+    rb[15] &= 15;
+    rb[4] &= 252;
+    rb[8] &= 252;
+    rb[12] &= 252;
+
+    let t0 = rb[0] | (rb[1] << 8) | (rb[2] << 16) | (rb[3] << 24);
+    let t1 = rb[4] | (rb[5] << 8) | (rb[6] << 16) | (rb[7] << 24);
+    let t2 = rb[8] | (rb[9] << 8) | (rb[10] << 16) | (rb[11] << 24);
+    let t3 = rb[12] | (rb[13] << 8) | (rb[14] << 16) | (rb[15] << 24);
+
+    let m26: u64 = 67108863;
+    let r0 = t0 & m26;
+    let r1 = ((t0 >> 26) | (t1 << 6)) & m26;
+    let r2 = ((t1 >> 20) | (t2 << 12)) & m26;
+    let r3 = ((t2 >> 14) | (t3 << 18)) & m26;
+    let r4 = (t3 >> 8) & m26;
+
+    let s1 = r1 * 5;
+    let s2 = r2 * 5;
+    let s3 = r3 * 5;
+    let s4 = r4 * 5;
+
+    let mut h0: u64 = 0;
+    let mut h1: u64 = 0;
+    let mut h2: u64 = 0;
+    let mut h3: u64 = 0;
+    let mut h4: u64 = 0;
+
+    let mlen = msg.len();
+    let mut pos: u64 = 0;
+    let mut blk: Vec<u64> = Vec.with_capacity(16);
+    i = 0;
+    while i < 16 { blk.push(0); i += 1; }
+
+    while pos < mlen {
+        let mut chunk = mlen - pos;
+        let full = chunk >= 16;
+        if chunk > 16 { chunk = 16; }
+        i = 0;
+        while i < 16 {
+            if i < chunk {
+                blk[i] = msg.byte_at_or(pos + i, 0);
+            } else if i == chunk {
+                blk[i] = 1;
+            } else {
+                blk[i] = 0;
+            }
+            i += 1;
+        }
+        let b0 = blk[0] | (blk[1] << 8) | (blk[2] << 16) | (blk[3] << 24);
+        let b1 = blk[4] | (blk[5] << 8) | (blk[6] << 16) | (blk[7] << 24);
+        let b2 = blk[8] | (blk[9] << 8) | (blk[10] << 16) | (blk[11] << 24);
+        let b3 = blk[12] | (blk[13] << 8) | (blk[14] << 16) | (blk[15] << 24);
+
+        h0 += b0 & m26;
+        h1 += ((b0 >> 26) | (b1 << 6)) & m26;
+        h2 += ((b1 >> 20) | (b2 << 12)) & m26;
+        h3 += ((b2 >> 14) | (b3 << 18)) & m26;
+        h4 += (b3 >> 8) + if full { 16777216 } else { 0 };
+
+        let d0 = h0 *% r0 +% h1 *% s4 +% h2 *% s3 +% h3 *% s2 +% h4 *% s1;
+        let mut d1 = h0 *% r1 +% h1 *% r0 +% h2 *% s4 +% h3 *% s3 +% h4 *% s2;
+        let mut d2 = h0 *% r2 +% h1 *% r1 +% h2 *% r0 +% h3 *% s4 +% h4 *% s3;
+        let mut d3 = h0 *% r3 +% h1 *% r2 +% h2 *% r1 +% h3 *% r0 +% h4 *% s4;
+        let mut d4 = h0 *% r4 +% h1 *% r3 +% h2 *% r2 +% h3 *% r1 +% h4 *% r0;
+
+        let mut c = d0 >> 26; h0 = d0 & m26;
+        d1 +%= c; c = d1 >> 26; h1 = d1 & m26;
+        d2 +%= c; c = d2 >> 26; h2 = d2 & m26;
+        d3 +%= c; c = d3 >> 26; h3 = d3 & m26;
+        d4 +%= c; c = d4 >> 26; h4 = d4 & m26;
+        h0 +%= c *% 5; c = h0 >> 26; h0 &= m26;
+        h1 +%= c;
+        pos += chunk;
+    }
+
+    // Final carry propagation and canonical reduction mod (2^130 - 5)
+    let mut c = h1 >> 26; h1 &= m26;
+    h2 += c; c = h2 >> 26; h2 &= m26;
+    h3 += c; c = h3 >> 26; h3 &= m26;
+    h4 += c; c = h4 >> 26; h4 &= m26;
+    h0 += c * 5; c = h0 >> 26; h0 &= m26;
+    h1 += c;
+
+    let mut g0 = h0 + 5; c = g0 >> 26; g0 &= m26;
+    let mut g1 = h1 + c; c = g1 >> 26; g1 &= m26;
+    let mut g2 = h2 + c; c = g2 >> 26; g2 &= m26;
+    let mut g3 = h3 + c; c = g3 >> 26; g3 &= m26;
+    let g4 = h4 + c;
+    let use_g = if g4 >= 67108864 { 0 -% 1 } else { 0 };
+    let keep_h = use_g ^ (0 -% 1);
+    h0 = (h0 & keep_h) | (g0 & use_g);
+    h1 = (h1 & keep_h) | (g1 & use_g);
+    h2 = (h2 & keep_h) | (g2 & use_g);
+    h3 = (h3 & keep_h) | (g3 & use_g);
+    h4 = (h4 & keep_h) | ((g4 & m26) & use_g);
+
+    let mask32: u64 = 4294967295;
+    let mut f0 = (h0 | (h1 << 26)) & mask32;
+    let mut f1 = ((h1 >> 6) | (h2 << 20)) & mask32;
+    let mut f2 = ((h2 >> 12) | (h3 << 14)) & mask32;
+    let mut f3 = ((h3 >> 18) | (h4 << 8)) & mask32;
+
+    f0 += __cr_le32(key32, 16);
+    f1 += __cr_le32(key32, 20) + (f0 >> 32);
+    f2 += __cr_le32(key32, 24) + (f1 >> 32);
+    f3 += __cr_le32(key32, 28) + (f2 >> 32);
+
+    let mut tag = StrBuf.with_capacity(16);
+    let words: Vec<u64> = [f0 & mask32, f1 & mask32, f2 & mask32, f3 & mask32];
+    i = 0;
+    while i < 4 {
+        let w = words[i];
+        tag.push_byte(w & 255);
+        tag.push_byte((w >> 8) & 255);
+        tag.push_byte((w >> 16) & 255);
+        tag.push_byte((w >> 24) & 255);
+        i += 1;
+    }
+    tag.as_str()
+}
+
+fn __cr_aead_mac(otk: str, aad: str, ct: str) -> str {
+    let alen = aad.len();
+    let clen = ct.len();
+    let apad = (16 - (alen % 16)) % 16;
+    let cpad = (16 - (clen % 16)) % 16;
+    let mut m = StrBuf.with_capacity(alen + apad + clen + cpad + 16);
+    let mut i: u64 = 0;
+    while i < alen { m.push_byte(aad.byte_at_or(i, 0)); i += 1; }
+    i = 0;
+    while i < apad { m.push_byte(0); i += 1; }
+    i = 0;
+    while i < clen { m.push_byte(ct.byte_at_or(i, 0)); i += 1; }
+    i = 0;
+    while i < cpad { m.push_byte(0); i += 1; }
+    i = 0;
+    while i < 8 { m.push_byte((alen >> (i * 8)) & 255); i += 1; }
+    i = 0;
+    while i < 8 { m.push_byte((clen >> (i * 8)) & 255); i += 1; }
+    __cr_poly1305_raw(otk, m.as_str())
+}
+
+// ---- RFC 7748 Curve25519 (X25519) Field Arithmetic over GF(2^255 - 19) ----
+// 16 unsigned 16-bit limbs (`u64` entries in [0, 65535]), zero signed overflow, zero 128-bit math.
+
+fn __cr_fe_zero() -> Vec<u64> {
+    let mut v: Vec<u64> = Vec.with_capacity(16);
+    let mut i: u64 = 0;
+    while i < 16 { v.push(0); i += 1; }
+    v
+}
+
+fn __cr_fe_carry(mut a: Vec<u64>) {
+    let mut p: u64 = 0;
+    while p < 2 {
+        let mut i: u64 = 0;
+        while i < 15 {
+            let c = a[i] >> 16;
+            a[i] &= 65535;
+            a[i + 1] +%= c;
+            i += 1;
+        }
+        let c15 = a[15] >> 16;
+        a[15] &= 65535;
+        a[0] +%= c15 *% 38;
+        p += 1;
+    }
+}
+
+fn __cr_fe_add(a: Vec<u64>, b: Vec<u64>, mut out: Vec<u64>) {
+    let mut i: u64 = 0;
+    while i < 16 {
+        out[i] = a[i] +% b[i];
+        i += 1;
+    }
+    __cr_fe_carry(mut out);
+}
+
+fn __cr_fe_sub(a: Vec<u64>, b: Vec<u64>, mut out: Vec<u64>) {
+    // Add 4*(2^255 - 19) so every unsigned limb difference is strictly >= 0.
+    out[0] = (a[0] +% 262068) -% b[0];
+    let mut i: u64 = 1;
+    while i < 15 {
+        out[i] = (a[i] +% 262140) -% b[i];
+        i += 1;
+    }
+    out[15] = (a[15] +% 131068) -% b[15];
+    __cr_fe_carry(mut out);
+}
+
+fn __cr_fe_mul(a: Vec<u64>, b: Vec<u64>, mut out: Vec<u64>, mut tmp: Vec<u64>) {
+    let mut i: u64 = 0;
+    while i < 31 { tmp[i] = 0; i += 1; }
+    i = 0;
+    while i < 16 {
+        let ai = a[i];
+        let mut j: u64 = 0;
+        while j < 16 {
+            tmp[i + j] +%= ai *% b[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 15 {
+        out[i] = tmp[i] +% (38 *% tmp[i + 16]);
+        i += 1;
+    }
+    out[15] = tmp[15];
+    __cr_fe_carry(mut out);
+}
+
+fn __cr_fe_cswap(mut a: Vec<u64>, mut b: Vec<u64>, swap_bit: u64) {
+    let mask = 0 -% (swap_bit & 1);
+    let mut i: u64 = 0;
+    while i < 16 {
+        let diff = (a[i] ^ b[i]) & mask;
+        a[i] ^= diff;
+        b[i] ^= diff;
+        i += 1;
+    }
+}
+
+fn __cr_fe_inv(z: Vec<u64>, mut out: Vec<u64>, mut tmp: Vec<u64>) {
+    // Compute z^(2^255 - 21) mod (2^255 - 19) using standard binary square-and-multiply.
+    let mut cur = __cr_fe_zero();
+    let mut nxt = __cr_fe_zero();
+    let mut i: u64 = 0;
+    while i < 16 {
+        cur[i] = z[i];
+        out[i] = 0;
+        i += 1;
+    }
+    out[0] = 1;
+    // Exponent bits for p - 2 = 2^255 - 21: all 1s for bit 0..254 except bits 2 and 4 are 0!
+    // Check: 2^255 - 1 - 20 = 2^255 - 1 - (16 + 4) -> bits 4 and 2 are 0, all other bits 0..254 are 1!
+    let mut bit: u64 = 0;
+    while bit < 255 {
+        if bit != 2 && bit != 4 {
+            __cr_fe_mul(out, cur, mut nxt, mut tmp);
+            i = 0;
+            while i < 16 { out[i] = nxt[i]; i += 1; }
+        }
+        __cr_fe_mul(cur, cur, mut nxt, mut tmp);
+        i = 0;
+        while i < 16 { cur[i] = nxt[i]; i += 1; }
+        bit += 1;
+    }
+}
+
+fn __cr_fe_to_bytes(x_in: Vec<u64>) -> str {
+    let mut x = __cr_fe_zero();
+    let mut t = __cr_fe_zero();
+    let mut i: u64 = 0;
+    while i < 16 { x[i] = x_in[i]; i += 1; }
+    __cr_fe_carry(mut x);
+    // Two constant-time conditional reductions mod (2^255 - 19)
+    let mut pass: u64 = 0;
+    while pass < 2 {
+        let mut c: u64 = 19;
+        i = 0;
+        while i < 15 {
+            let s = x[i] + c;
+            t[i] = s & 65535;
+            c = s >> 16;
+            i += 1;
+        }
+        t[15] = x[15] + c;
+        let ge_p = if t[15] >= 32768 { 1 } else { 0 };
+        let mask = 0 -% ge_p;
+        let keep = mask ^ (0 -% 1);
+        t[15] -%= ge_p * 32768;
+        i = 0;
+        while i < 16 {
+            x[i] = (x[i] & keep) | (t[i] & mask);
+            i += 1;
+        }
+        pass += 1;
+    }
+    let mut sb = StrBuf.with_capacity(32);
+    i = 0;
+    while i < 16 {
+        sb.push_byte(x[i] & 255);
+        sb.push_byte((x[i] >> 8) & 255);
+        i += 1;
+    }
+    sb.as_str()
+}
+
 pub struct Crypto {
     _unused: u64,
 }
 
 impl Crypto {
+    /// Encodes raw bytes `s` into lowercase hexadecimal.
+    pub fn hex_encode(s: str) -> str {
+        __cr_raw_to_hex(s)
+    }
+
+    /// Decodes hexadecimal text `hex` into raw binary bytes.
+    pub fn hex_decode(hex: str) -> str {
+        let n = hex.len();
+        let mut sb = StrBuf.with_capacity(n / 2 + 1);
+        let mut i: u64 = 0;
+        while i + 1 < n {
+            let hi = __cr_hex_val(hex.byte_at_or(i, 0));
+            let lo = __cr_hex_val(hex.byte_at_or(i + 1, 0));
+            if hi < 16 && lo < 16 {
+                sb.push_byte((hi << 4) | lo);
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        sb.as_str()
+    }
+
     /// Computes the lowercase 64-hex-character FIPS 180-4 SHA-256 digest of `s`.
     pub fn sha256_hex(s: str) -> str {
         __cr_raw_to_hex(__cr_sha256_raw(s))
@@ -162,30 +595,194 @@ impl Crypto {
 
     /// Computes the RFC 2104 HMAC-SHA256 hex MAC of `msg` under `key`.
     pub fn hmac_sha256_hex(key: str, msg: str) -> str {
-        let ksrc = if key.len() > 64 { __cr_sha256_raw(key) } else { key };
-        let mut kblk: Vec<u8> = Vec<u8>.with_capacity(64);
+        __cr_raw_to_hex(__cr_hmac_sha256_raw(key, msg))
+    }
+
+    /// RFC 5869 HKDF-Extract(salt, ikm) returning 32 raw PRK bytes.
+    pub fn hkdf_sha256_extract(salt: str, ikm: str) -> str {
+        let mut actual_salt = salt;
+        if actual_salt.len() == 0 {
+            let mut z = StrBuf.with_capacity(32);
+            let mut i: u64 = 0;
+            while i < 32 { z.push_byte(0); i += 1; }
+            actual_salt = z.as_str();
+        }
+        __cr_hmac_sha256_raw(actual_salt, ikm)
+    }
+
+    /// RFC 5869 HKDF-Expand(prk, info, out_len) returning `out_len` raw key bytes.
+    pub fn hkdf_sha256_expand(prk: str, info: str, out_len: u64) -> str {
+        let mut okm = StrBuf.with_capacity(out_len + 32);
+        let mut t = "";
+        let mut ctr: u64 = 1;
+        while okm.len() < out_len && ctr <= 255 {
+            let mut inp = StrBuf.with_capacity(t.len() + info.len() + 1);
+            let mut i: u64 = 0;
+            while i < t.len() { inp.push_byte(t.byte_at_or(i, 0)); i += 1; }
+            i = 0;
+            while i < info.len() { inp.push_byte(info.byte_at_or(i, 0)); i += 1; }
+            inp.push_byte(ctr);
+            t = __cr_hmac_sha256_raw(prk, inp.as_str());
+            i = 0;
+            while i < t.len() && okm.len() < out_len {
+                okm.push_byte(t.byte_at_or(i, 0));
+                i += 1;
+            }
+            ctr += 1;
+        }
+        okm.as_str()
+    }
+
+    /// RFC 5869 HKDF-SHA256 one-shot key derivation returning lowercase hex (`2 * out_len` chars).
+    pub fn hkdf_sha256_hex(salt: str, ikm: str, info: str, out_len: u64) -> str {
+        let prk = Crypto.hkdf_sha256_extract(salt, ikm);
+        __cr_raw_to_hex(Crypto.hkdf_sha256_expand(prk, info, out_len))
+    }
+
+    /// RFC 8439 §2.4 ChaCha20 stream cipher XOR (32-byte key, 12-byte nonce, 32-bit block counter).
+    pub fn chacha20_xor(key32: str, nonce12: str, counter: u64, data: str) -> str {
+        let n = data.len();
+        let mut out = StrBuf.with_capacity(n);
+        let mut pos: u64 = 0;
+        let mut ctr = counter;
+        while pos < n {
+            let ks = __cr_chacha20_block(key32, ctr, nonce12);
+            let mut i: u64 = 0;
+            while i < 64 && pos + i < n {
+                out.push_byte(data.byte_at_or(pos + i, 0) ^ ks.byte_at_or(i, 0));
+                i += 1;
+            }
+            pos += 64;
+            ctr +%= 1;
+        }
+        out.as_str()
+    }
+
+    /// RFC 8439 §2.5 Poly1305 one-time authenticator returning 32-hex-char tag.
+    pub fn poly1305_hex(key32: str, msg: str) -> str {
+        __cr_raw_to_hex(__cr_poly1305_raw(key32, msg))
+    }
+
+    /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD encryption returning `ciphertext || 16-byte tag`.
+    pub fn aead_seal(key32: str, nonce12: str, aad: str, pt: str) -> str {
+        let otk = __cr_chacha20_block(key32, 0, nonce12).slice(0, 32);
+        let ct = Crypto.chacha20_xor(key32, nonce12, 1, pt);
+        let tag = __cr_aead_mac(otk, aad, ct);
+        let mut out = StrBuf.with_capacity(ct.len() + 16);
         let mut i: u64 = 0;
-        while i < ksrc.len() {
-            kblk.push(ksrc.byte_at_or(i, 0));
+        while i < ct.len() { out.push_byte(ct.byte_at_or(i, 0)); i += 1; }
+        i = 0;
+        while i < 16 { out.push_byte(tag.byte_at_or(i, 0)); i += 1; }
+        out.as_str()
+    }
+
+    /// RFC 8439 §2.8 ChaCha20-Poly1305 AEAD constant-time authenticated decryption.
+    pub fn aead_open(key32: str, nonce12: str, aad: str, ct_and_tag: str) -> Option<str> {
+        let n = ct_and_tag.len();
+        if n < 16 { return None; }
+        let ct = ct_and_tag.slice(0, n - 16);
+        let tag = ct_and_tag.slice(n - 16, n);
+        let otk = __cr_chacha20_block(key32, 0, nonce12).slice(0, 32);
+        let expected = __cr_aead_mac(otk, aad, ct);
+        if !Crypto.ct_eq(tag, expected) {
+            return None;
+        }
+        Some(Crypto.chacha20_xor(key32, nonce12, 1, ct))
+    }
+
+    /// RFC 7748 §5 X25519 Curve25519 Montgomery ladder scalar multiplication (32-byte raw in/out).
+    pub fn x25519(scalar32: str, u_coord32: str) -> str {
+        let mut k: Vec<u64> = Vec.with_capacity(32);
+        let mut i: u64 = 0;
+        while i < 32 { k.push(scalar32.byte_at_or(i, 0)); i += 1; }
+        // Scalar clamping per RFC 7748 §5
+        k[0] &= 248;
+        k[31] = (k[31] & 127) | 64;
+
+        let mut x1 = __cr_fe_zero();
+        i = 0;
+        while i < 16 {
+            let lo = u_coord32.byte_at_or(i * 2, 0);
+            let mut hi = u_coord32.byte_at_or(i * 2 + 1, 0);
+            if i == 15 { hi &= 127; } // Clear MSB of u-coordinate per RFC 7748 §5
+            x1[i] = lo | (hi << 8);
             i += 1;
         }
-        while kblk.len() < 64 {
-            kblk.push(0);
+
+        let mut x2 = __cr_fe_zero(); x2[0] = 1;
+        let mut z2 = __cr_fe_zero();
+        let mut x3 = __cr_fe_zero();
+        let mut z3 = __cr_fe_zero(); z3[0] = 1;
+        i = 0;
+        while i < 16 { x3[i] = x1[i]; i += 1; }
+
+        let mut a24 = __cr_fe_zero();
+        a24[0] = 56129; // 121665 = 1 * 65536 + 56129
+        a24[1] = 1;
+
+        let mut a = __cr_fe_zero();
+        let mut aa = __cr_fe_zero();
+        let mut b = __cr_fe_zero();
+        let mut bb = __cr_fe_zero();
+        let mut e = __cr_fe_zero();
+        let mut c = __cr_fe_zero();
+        let mut d = __cr_fe_zero();
+        let mut da = __cr_fe_zero();
+        let mut cb = __cr_fe_zero();
+        let mut t1 = __cr_fe_zero();
+        let mut t2 = __cr_fe_zero();
+        let mut tmp: Vec<u64> = Vec.with_capacity(31);
+        i = 0;
+        while i < 31 { tmp.push(0); i += 1; }
+
+        let mut swap: u64 = 0;
+        let mut pos: u64 = 254;
+        while true {
+            let kt = (k[pos >> 3] >> (pos & 7)) & 1;
+            swap ^= kt;
+            __cr_fe_cswap(mut x2, mut x3, swap);
+            __cr_fe_cswap(mut z2, mut z3, swap);
+            swap = kt;
+
+            __cr_fe_add(x2, z2, mut a);
+            __cr_fe_mul(a, a, mut aa, mut tmp);
+            __cr_fe_sub(x2, z2, mut b);
+            __cr_fe_mul(b, b, mut bb, mut tmp);
+            __cr_fe_sub(aa, bb, mut e);
+            __cr_fe_add(x3, z3, mut c);
+            __cr_fe_sub(x3, z3, mut d);
+            __cr_fe_mul(d, a, mut da, mut tmp);
+            __cr_fe_mul(c, b, mut cb, mut tmp);
+
+            __cr_fe_add(da, cb, mut t1);
+            __cr_fe_mul(t1, t1, mut x3, mut tmp);
+            __cr_fe_sub(da, cb, mut t2);
+            __cr_fe_mul(t2, t2, mut t1, mut tmp);
+            __cr_fe_mul(t1, x1, mut z3, mut tmp);
+
+            __cr_fe_mul(aa, bb, mut x2, mut tmp);
+            __cr_fe_mul(a24, e, mut t1, mut tmp);
+            __cr_fe_add(aa, t1, mut t2);
+            __cr_fe_mul(e, t2, mut z2, mut tmp);
+
+            if pos == 0 { break; }
+            pos -= 1;
         }
+        __cr_fe_cswap(mut x2, mut x3, swap);
+        __cr_fe_cswap(mut z2, mut z3, swap);
 
-        let mlen = msg.len();
-        let mut inner = StrBuf.with_capacity(64 + mlen);
-        i = 0;
-        while i < 64 { inner.push_byte(kblk[i] ^ 54); i += 1; }
-        inner.push_str(msg);
-        let ih = __cr_sha256_raw(inner.as_str());
+        __cr_fe_inv(z2, mut t1, mut tmp);
+        __cr_fe_mul(x2, t1, mut t2, mut tmp);
+        __cr_fe_to_bytes(t2)
+    }
 
-        let mut outer = StrBuf.with_capacity(96);
-        i = 0;
-        while i < 64 { outer.push_byte(kblk[i] ^ 92); i += 1; }
-        i = 0;
-        while i < ih.len() { outer.push_byte(ih.byte_at_or(i, 0)); i += 1; }
-        __cr_raw_to_hex(__cr_sha256_raw(outer.as_str()))
+    /// RFC 7748 X25519 public key derivation (`x25519(scalar32, basepoint=9)`).
+    pub fn x25519_public(scalar32: str) -> str {
+        let mut bp = StrBuf.with_capacity(32);
+        bp.push_byte(9);
+        let mut i: u64 = 1;
+        while i < 32 { bp.push_byte(0); i += 1; }
+        Crypto.x25519(scalar32, bp.as_str())
     }
 
     /// Computes the Castagnoli CRC-32C checksum (polynomial 0x82F63B78) of `s`.

@@ -359,14 +359,22 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
         return;
     }
 
-    // ARM64 NEON 128-bit SIMD vector reduction instructions (`_ax_neon_sum_u64`):
-    //   `eor v0.16b, v0.16b, v0.16b`, `ldr q1, [x0], #16`, `add v0.2d, v0.2d, v1.2d`, `addp d0, v0.2d`
+    // ARM64 NEON 128-bit/256-bit SIMD vector reduction instructions (`_ax_neon_sum_u64`):
+    //   `eor v0/v2.16b`, `ldr q1/q3, [x0], #16`, `add v0/v2.2d`, `addp d0, v0.2d`
     if b0 == 101 && b1 == 111 && b2 == 114 && p < end && s.byte_at_or(p, 0) == 118 {
-        obj_emit_word(1847598080); // 0x6e201c00 eor v0.16b, v0.16b, v0.16b
+        if s.byte_at_or(p + 1, 0) == 50 {
+            obj_emit_word(1847729218); // 0x6e221c42 eor v2.16b, v2.16b, v2.16b
+        } else {
+            obj_emit_word(1847598080); // 0x6e201c00 eor v0.16b, v0.16b, v0.16b
+        }
         return;
     }
     if b0 == 108 && b1 == 100 && b2 == 114 && p < end && s.byte_at_or(p, 0) == 113 {
-        obj_emit_word(1019282433); // 0x3cc10401 ldr q1, [x0], #16
+        if s.byte_at_or(p + 1, 0) == 51 {
+            obj_emit_word(1019282435); // 0x3cc10403 ldr q3, [x0], #16
+        } else {
+            obj_emit_word(1019282433); // 0x3cc10401 ldr q1, [x0], #16
+        }
         return;
     }
     if b0 == 97 && b1 == 100 && b2 == 100 {
@@ -375,9 +383,38 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
             return;
         }
         if mlen == 3 && p < end && s.byte_at_or(p, 0) == 118 {
-            obj_emit_word(1323402240); // 0x4ee18400 add v0.2d, v0.2d, v1.2d
+            if s.byte_at_or(p + 1, 0) == 50 {
+                obj_emit_word(1323533378); // 0x4ee38442 add v2.2d, v2.2d, v3.2d
+            } else {
+                let c1 = obj_find_char(s, p, end, 44);
+                let c2 = obj_find_char(s, c1 + 1, end, 44);
+                let p3 = obj_skip_ws(s, c2 + 1, end);
+                if p3 + 1 < end && s.byte_at_or(p3 + 1, 0) == 50 {
+                    obj_emit_word(1323467776); // 0x4ee28400 add v0.2d, v0.2d, v2.2d
+                } else {
+                    obj_emit_word(1323402240); // 0x4ee18400 add v0.2d, v0.2d, v1.2d
+                }
+            }
             return;
         }
+    }
+
+    // `tbz`, `tbnz` ('t' = 116, 'b' = 98): test bit and branch (14-bit PC-rel offset)
+    if b0 == 116 && b1 == 98 {
+        let t0 = obj_tok_end(s, p, end);
+        let rt = obj_parse_reg(s, p, t0) & 31;
+        p = obj_skip_sep(s, t0, end);
+        let t1 = obj_tok_end(s, p, end);
+        let bit = obj_parse_imm(s, p, t1) / 2;
+        p = obj_skip_sep(s, t1, end);
+        let t2 = obj_tok_end(s, p, end);
+        let b5 = (bit >> 5) & 1;
+        let b40 = bit & 31;
+        let mut base: u64 = 905969664; // 0x36000000 tbz
+        if mlen == 4 { base = 922746880; } // 0x37000000 tbnz
+        obj_emit_word(base | (b5 << 31) | (b40 << 19) | rt);
+        obj_add_fixup(word_idx, 7, p, t2 - p);
+        return;
     }
 
     // `b`, `bl`, `blr`, `b.<cc>` ('b' = 98)
@@ -1088,14 +1125,18 @@ fn emit_arm64_obj_inner(is_tests: bool, is_exe: bool, strict_exe: bool, is_linux
             let diff = target_w -% w;
             if fk == 1 || fk == 2 {
                 A64Words[w].insn |= diff & 67108863;
+            } else if fk == 7 {
+                A64Words[w].insn |= (diff & 16383) << 5;
             } else {
                 A64Words[w].insn |= (diff & 524287) << 5;
             }
-        } else if fk <= 4 && fl >= 2 && s.byte_at_or(fs, 0) == 76 && s.byte_at_or(fs + 1, 0) >= 48 && s.byte_at_or(fs + 1, 0) <= 57 {
+        } else if (fk <= 4 || fk == 7) && fl >= 2 && s.byte_at_or(fs, 0) == 76 && s.byte_at_or(fs + 1, 0) >= 48 && s.byte_at_or(fs + 1, 0) <= 57 {
             let target_w = local_lbl.get_or(obj_parse_u64(s, fs + 1, fs + fl), w);
             let diff = target_w -% w;
             if fk == 1 || fk == 2 {
                 A64Words[w].insn |= diff & 67108863;
+            } else if fk == 7 {
+                A64Words[w].insn |= (diff & 16383) << 5;
             } else {
                 A64Words[w].insn |= (diff & 524287) << 5;
             }

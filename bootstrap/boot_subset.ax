@@ -196,7 +196,12 @@ pub fn build_methods()
     method("Clock", "unix_seconds", "", 2, "Clock", 0, "axiom_clock_now");
     method("Clock", "monotonic_us", "", 2, "Clock", 0, "ax_platform_timer_us");
     // 2^61 + 4 is Tainted<str>.
+    let _get = Methods.insert("Net", "http_get", "sus", 2305843009213693956, "Net", 0, "axiom_net_http_get", 4);
     let _post = Methods.insert("Net", "http_post", "suss", 2305843009213693956, "Net", 0, "axiom_net_http_post", 4);
+    method("Net", "tcp_connect", "su", 2, "Net", 0, "axiom_tcp_connect");
+    method("Net", "tcp_send", "us", 2, "Net", 0, "axiom_tcp_send_fd");
+    method("Net", "tcp_recv", "uu", 4, "Net", 0, "axiom_tcp_recv_fd");
+    method("Net", "tcp_close", "u", 1, "Net", 0, "axiom_tcp_close_fd");
     method("Net", "send", "uuuu", 1, "Net", 0, "axiom_net_send");
     method("Net", "sim_reset", "", 1, "Net", 0, "axiom_net_sim_reset");
     method("Net", "sim_len", "", 2, "Net", 0, "axiom_net_sim_len");
@@ -205,6 +210,7 @@ pub fn build_methods()
     // 2^31 + 4 is Option<str>.
     method("Io", "arg", "u", 2147483652, "Io", 0, "ax.io_arg");
     method("Io", "read_file", "s", 2147483652, "Io", 0, "ax.io_read_file");
+    method("Io", "append_file_sync", "ss", 3, "Io", 0, "axiom_io_append_file_sync");
     method("Io", "read_sibling", "ssuu", 4, "Io", 0, "axiom_io_read_sibling");
     method("Io", "check_z3_buf", "", 2, "Io", 0, "axiom_io_check_z3_buf");
     method("Io", "exit", "u", 1, "Io", 0, "axiom_io_exit");
@@ -236,6 +242,7 @@ pub fn build_methods()
     method("RawMem", "apple", "", 2, "", 0, "ax.mem_apple");
     method("RawMem", "is_darwin", "", 3, "", 0, "ax.mem_is_darwin");
     method("RawMem", "rt_base", "", 2, "", 0, "ax.mem_rt_base");
+    method("RawMem", "call1", "uu", 1, "", 0, "ax.mem_call1");
     method("Vec", "new", "", 5, "", 0, "axiom_vec_new");
     method("Vec", "push", "u", 1, "", 2, "axiom_vec_push");
     // No program can write the name `[i]`. It is the read of `v[i]` and `m[k]`, which ends the

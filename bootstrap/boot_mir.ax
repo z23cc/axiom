@@ -703,7 +703,7 @@ fn mir_eval_u64_bounds(
     lo: Vec<u64>, hi: Vec<u64>, has_hi: Vec<u64>,
     mut out: Vec<u64>, depth: u64
 )
-    uses { AstNodes }
+    uses { AstNodes, Methods }
 {
     out[0] = 0;
     out[1] = 0;
@@ -724,6 +724,13 @@ fn mir_eval_u64_bounds(
             out[1] = hi[s];
             out[2] = has_hi[s];
         }
+        return;
+    }
+    if mir_is_vec_len_call(nid) != 999999 || mir_is_tbl_len_call(nid) != 999999 {
+        // Any in-memory Vec/Table length on 64-bit hardware fits strictly within 48-bit address space.
+        out[0] = 0;
+        out[1] = 281474976710655;
+        out[2] = 1;
         return;
     }
     if k == 33 && AstNodes[nid].a == 75 {
@@ -885,9 +892,16 @@ fn mir_assume_cmp(
     if b_vec != 999999 {
         if ak == 2 {
             let sa = AstNodes[a].e;
-            if nop == 62 { mir_env_add_rel(3, sa, b_vec, 0, mut rel_k, mut rel_a, mut rel_b, mut rel_c); }
-            else if nop == 63 { mir_env_add_rel(4, sa, b_vec, 0, mut rel_k, mut rel_a, mut rel_b, mut rel_c); }
-            else if nop == 60 { mir_env_add_rel(5, sa, b_vec, 0, mut rel_k, mut rel_a, mut rel_b, mut rel_c); }
+            if nop == 62 {
+                mir_env_add_rel(3, sa, b_vec, 0, mut rel_k, mut rel_a, mut rel_b, mut rel_c);
+                mir_tighten_hi(sa, 281474976710654, mut hi, mut has_hi);
+            } else if nop == 63 {
+                mir_env_add_rel(4, sa, b_vec, 0, mut rel_k, mut rel_a, mut rel_b, mut rel_c);
+                mir_tighten_hi(sa, 281474976710655, mut hi, mut has_hi);
+            } else if nop == 60 {
+                mir_env_add_rel(5, sa, b_vec, 0, mut rel_k, mut rel_a, mut rel_b, mut rel_c);
+                mir_tighten_hi(sa, 281474976710655, mut hi, mut has_hi);
+            }
         } else if ak == 1 {
             let c = AstNodes[a].a;
             if nop == 62 && c < u64_max { mir_env_add_rel(7, 0, b_vec, c + 1, mut rel_k, mut rel_a, mut rel_b, mut rel_c); }
@@ -1578,9 +1592,11 @@ fn mir_opt_stmt(
         }
         if rhs_vec_len != 999999 && rhs_vec_len != s {
             mir_env_add_rel(5, s, rhs_vec_len, 0, mut rel_k, mut rel_a, mut rel_b, mut rel_c);
+            mir_tighten_hi(s, 281474976710655, mut hi, mut has_hi);
         }
         if rhs_tbl_len != 999999 {
             mir_env_add_rel(10, s, rhs_tbl_len, 0, mut rel_k, mut rel_a, mut rel_b, mut rel_c);
+            mir_tighten_hi(s, 281474976710655, mut hi, mut has_hi);
         }
         if rhs_lt_vec != 999999 && rhs_lt_vec != s {
             mir_env_add_rel(3, s, rhs_lt_vec, 0, mut rel_k, mut rel_a, mut rel_b, mut rel_c);

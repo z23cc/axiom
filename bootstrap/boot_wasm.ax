@@ -5,7 +5,7 @@ import boot_checker;
 import boot_binary;
 
 // ============================================================================
-// SECTION 9: DIRECT WEBASSEMBLY 1.0 BINARY BACKEND (`--wasm`)
+// SECTION 9: DIRECT WEBASSEMBLY 1.0 & WASI PREVIEW 1 BACKEND (`--wasm`, `--wasi`)
 // ============================================================================
 
 fn put_uleb(value: u64)
@@ -27,6 +27,19 @@ fn uleb_len(value: u64) -> u64 {
         n += 1;
     }
     n
+}
+
+// `i32.const` with signed SLEB128 encoding for non-negative small integers.
+fn wasm_i32_const(value: u64)
+    uses { CodeBytes }
+{
+    put(65); // i32.const
+    let mut v = value;
+    while v >= 64 {
+        put(v % 128 + 128);
+        v /= 128;
+    }
+    put(v);
 }
 
 // `i64.const` with the bits of `value`, which LEB128 has as a signed number.
@@ -63,6 +76,18 @@ fn out_uleb(value: u64)
     Out.byte(v);
 }
 
+fn put_wasm_str(s: str)
+    uses { CodeBytes }
+{
+    let n = s.len();
+    put_uleb(n);
+    let mut i: u64 = 0;
+    while i < n {
+        put(s.byte_at_or(i, 0));
+        i += 1;
+    }
+}
+
 fn flush_wasm_section(id: u64)
     uses { CodeBytes, Out }
 {
@@ -72,36 +97,56 @@ fn flush_wasm_section(id: u64)
     CodeBytes.clear();
 }
 
-// Division traps by itself if the divisor is zero.
-fn wasm_operator(op: u64)
+// Checked arithmetic (`+`, `-`, `*` on u64) and comparisons (`u64` / `i64`).
+fn wasm_operator(op: u64, op_ty: u64, fn_base: u64)
     uses { Fns, CodeBytes }
 {
+    let is_signed = op_ty == 7;
     if op <= 42 {
-        put(16);
-        put_uleb(concrete_count() + op - 40);
+        if is_signed {
+            if op == 40 { put(124); }
+            else if op == 41 { put(125); }
+            else { put(126); }
+        } else {
+            put(16);
+            put_uleb(fn_base + concrete_count() + op - 40);
+        }
     } else if op == 43 {
-        put(128);
+        put(if is_signed { 127 } else { 128 }); // i64.div_s / i64.div_u
     } else if op == 44 {
-        put(130);
+        put(if is_signed { 129 } else { 130 }); // i64.rem_s / i64.rem_u
     } else {
         if op == 60 {
-            put(81);
+            put(81); // i64.eq
         } else if op == 61 {
-            put(82);
+            put(82); // i64.ne
         } else if op == 62 {
-            put(84);
+            put(if is_signed { 83 } else { 84 }); // i64.lt_s / i64.lt_u
         } else if op == 63 {
-            put(88);
+            put(if is_signed { 87 } else { 88 }); // i64.le_s / i64.le_u
         } else if op == 64 {
-            put(86);
+            put(if is_signed { 85 } else { 86 }); // i64.gt_s / i64.gt_u
         } else {
-            put(90);
+            put(if is_signed { 89 } else { 90 }); // i64.ge_s / i64.ge_u
         }
-        put(173);
+        put(173); // i64.extend_i32_u
     }
 }
 
-fn wasm_expr(nid: u64)
+fn wasm_bit_wrap_op(op: u64, op_ty: u64)
+    uses { CodeBytes }
+{
+    if op == 72 { put(124); }      // +% -> i64.add
+    else if op == 73 { put(125); } // -% -> i64.sub
+    else if op == 74 { put(126); } // *% -> i64.mul
+    else if op == 75 { put(131); } // &  -> i64.and
+    else if op == 47 { put(132); } // |  -> i64.or
+    else if op == 76 { put(133); } // ^  -> i64.xor
+    else if op == 77 { put(134); } // << -> i64.shl
+    else if op == 78 { put(if op_ty == 7 { 135 } else { 136 }); } // >> -> i64.shr_s / i64.shr_u
+}
+
+fn wasm_expr(nid: u64, fn_base: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
@@ -111,49 +156,60 @@ fn wasm_expr(nid: u64)
         put(32);
         put_uleb(AstNodes[nid].e);
     } else if k == 6 {
-        wasm_expr(AstNodes[nid].a);
+        wasm_expr(AstNodes[nid].a, fn_base);
         put2(80, 173);
+    } else if k == 32 {
+        // Unary `-x` on i64: `0 - x`
+        wasm_const(0);
+        wasm_expr(AstNodes[nid].a, fn_base);
+        put(125);
     } else if k == 25 {
-        wasm_expr(AstNodes[nid].a);
+        wasm_expr(AstNodes[nid].a, fn_base);
         put3(167, 4, 126); // i32.wrap_i64; if (result i64)
-        wasm_expr(AstNodes[nid].b);
+        wasm_expr(AstNodes[nid].b, fn_base);
         put(5);
-        wasm_expr(AstNodes[nid].c);
+        wasm_expr(AstNodes[nid].c, fn_base);
         put(11);
     } else if k == 3 {
         let op = AstNodes[nid].a;
-        wasm_expr(AstNodes[nid].b);
+        wasm_expr(AstNodes[nid].b, fn_base);
         if op == 70 || op == 71 {
             // i32.wrap_i64; if (result i64)
             put3(167, 4, 126);
             if op == 70 {
-                wasm_expr(AstNodes[nid].c);
+                wasm_expr(AstNodes[nid].c, fn_base);
                 put(5);
                 wasm_const(0);
             } else {
                 wasm_const(1);
                 put(5);
-                wasm_expr(AstNodes[nid].c);
+                wasm_expr(AstNodes[nid].c, fn_base);
             }
             put(11);
         } else {
-            wasm_expr(AstNodes[nid].c);
-            wasm_operator(op);
+            wasm_expr(AstNodes[nid].c, fn_base);
+            wasm_operator(op, AstNodes[AstNodes[nid].b].ty, fn_base);
         }
+    } else if k == 33 {
+        wasm_expr(AstNodes[nid].b, fn_base);
+        wasm_expr(AstNodes[nid].c, fn_base);
+        wasm_bit_wrap_op(AstNodes[nid].a, AstNodes[AstNodes[nid].b].ty);
     } else if k == 4 {
         let mut cur = AstNodes[nid].b;
         while cur != 0 {
-            wasm_expr(ListItems[cur].node_id);
+            wasm_expr(ListItems[cur].node_id, fn_base);
             cur = ListItems[cur].next;
         }
         put(16);
-        put_uleb(AstNodes[nid].e);
+        put_uleb(fn_base + AstNodes[nid].e);
     } else {
         refuse_node(nid);
     }
 }
 
-fn wasm_block(blk: u64)
+// `depth` = current structured control nesting depth.
+// `brk_d` / `cnt_d` = 1-based structured depths of enclosing loop's break/continue target (0 = none).
+fn wasm_block(blk: u64, fn_base: u64, depth: u64, brk_d: u64, cnt_d: u64, scratch_loc: u64, for_lvl: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, Io, Out, Console }
 {
     let mut cur = AstNodes[blk].a;
@@ -161,31 +217,67 @@ fn wasm_block(blk: u64)
         let nid = ListItems[cur].node_id;
         let k = AstNodes[nid].kind;
         if k == 10 || k == 11 {
-            wasm_expr(AstNodes[nid].c);
+            wasm_expr(AstNodes[nid].c, fn_base);
             put(33);
             put_uleb(AstNodes[nid].e);
         } else if k == 12 {
-            wasm_value(AstNodes[nid].a);
+            wasm_value(AstNodes[nid].a, fn_base);
             put(15);
         } else if k == 13 {
-            wasm_expr(AstNodes[nid].a);
+            wasm_expr(AstNodes[nid].a, fn_base);
             put3(167, 4, 64);
-            wasm_block(AstNodes[nid].b);
+            wasm_block(AstNodes[nid].b, fn_base, depth + 1, brk_d, cnt_d, scratch_loc, for_lvl);
             if AstNodes[nid].c != 0 {
                 put(5);
-                wasm_block(AstNodes[nid].c);
+                wasm_block(AstNodes[nid].c, fn_base, depth + 1, brk_d, cnt_d, scratch_loc, for_lvl);
             }
             put(11);
         } else if k == 14 {
+            // block (depth+1 = break target) { loop (depth+2 = continue target) { ... } }
             put2(2, 64);
             put2(3, 64);
-            wasm_expr(AstNodes[nid].a);
+            wasm_expr(AstNodes[nid].a, fn_base);
             put3(80, 13, 1);
-            wasm_block(AstNodes[nid].b);
+            wasm_block(AstNodes[nid].b, fn_base, depth + 2, depth + 1, depth + 2, scratch_loc, for_lvl);
             put2(12, 0);
             put2(11, 11);
+        } else if k == 270 {
+            // `for v in start..end { body }`: evaluate bounds once, increment even after `continue`!
+            if for_lvl >= 4 {
+                refuse_node(nid);
+            }
+            let vslot = AstNodes[nid].e;
+            let end_loc = scratch_loc + for_lvl;
+            wasm_expr(AstNodes[nid].a, fn_base);
+            put(33); put_uleb(vslot);
+            wasm_expr(AstNodes[nid].c, fn_base);
+            put(33); put_uleb(end_loc);
+            // block (depth+1 = break) { loop (depth+2) { if v >= end { br 1 }; block (depth+3 = continue) { body }; v += 1; br 0 } }
+            put2(2, 64);
+            put2(3, 64);
+            put(32); put_uleb(vslot);
+            put(32); put_uleb(end_loc);
+            put(if AstNodes[nid].ty == 7 { 89 } else { 90 }); // i64.ge_s / i64.ge_u
+            put2(13, 1); // br_if 1
+            put2(2, 64); // continue block at depth+3
+            wasm_block(AstNodes[nid].b, fn_base, depth + 3, depth + 1, depth + 3, scratch_loc, for_lvl + 1);
+            put(11); // end continue block
+            put(32); put_uleb(vslot);
+            wasm_const(1);
+            put(124); // i64.add
+            put(33); put_uleb(vslot);
+            put2(12, 0); // br 0
+            put2(11, 11); // end loop, end block
+        } else if k == 160 {
+            if brk_d == 0 || depth < brk_d { refuse_node(nid); }
+            put(12);
+            put_uleb(depth - brk_d);
+        } else if k == 161 {
+            if cnt_d == 0 || depth < cnt_d { refuse_node(nid); }
+            put(12);
+            put_uleb(depth - cnt_d);
         } else if k == 15 {
-            wasm_expr(AstNodes[nid].a);
+            wasm_expr(AstNodes[nid].a, fn_base);
             put(26);
         } else {
             refuse_node(nid);
@@ -193,42 +285,42 @@ fn wasm_block(blk: u64)
         cur = ListItems[cur].next;
     }
     if AstNodes[blk].b != 0 && AstNodes[AstNodes[blk].b].ty == 1 {
-        wasm_expr(AstNodes[blk].b);
+        wasm_expr(AstNodes[blk].b, fn_base);
         put(26);
     }
 }
 
 // A function without a result returns 0.
-fn wasm_value(nid: u64)
+fn wasm_value(nid: u64, fn_base: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, Io, Out, Console }
 {
     if nid == 0 {
         wasm_const(0);
     } else {
-        wasm_expr(nid);
+        wasm_expr(nid, fn_base);
     }
 }
 
-fn wasm_fn(fi: u64)
+fn wasm_fn(fi: u64, fn_base: u64, extra_locals: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, Io, Out, Console }
 {
-    let locals = Fns[fi].slots - Fns[fi].param_count;
+    let locals = Fns[fi].slots - Fns[fi].param_count + extra_locals;
     put(1);
     put_uleb(locals);
     put(126);
     let mut cur = Fns[fi].req_head;
     while cur != 0 {
-        wasm_expr(ListItems[cur].node_id);
+        wasm_expr(ListItems[cur].node_id, fn_base);
         put3(80, 4, 64);
         put2(0, 11);
         cur = ListItems[cur].next;
     }
     let body = Fns[fi].body;
-    wasm_block(body);
+    wasm_block(body, fn_base, 0, 0, 0, Fns[fi].slots, 0);
     if Fns[fi].ret == 1 {
         wasm_const(0);
     } else {
-        wasm_value(AstNodes[body].b);
+        wasm_value(AstNodes[body].b, fn_base);
     }
     put(11);
 }
@@ -276,13 +368,68 @@ fn wasm_checked(op: u64)
     put(11);
 }
 
+// Emits WASI Preview 1 `_start() -> ()` calling `main()`, formatting unsigned `u64` result
+// into linear memory after `"[Axiom WASI] "`, and invoking `wasi_snapshot_preview1.fd_write(1, ...)`.
+fn wasm_emit_wasi_start(main_fn_idx: u64)
+    uses { CodeBytes }
+{
+    // Locals: 2 groups -> (3 x i32: p=0, q=1, end=2), (1 x i64: val=3)
+    put(2);
+    put2(3, 127);
+    put2(1, 126);
+
+    // val = main()
+    put(16); put_uleb(main_fn_idx);
+    put2(33, 3);
+
+    // p = 60, end = 60
+    wasm_i32_const(60); put2(33, 0);
+    wasm_i32_const(60); put2(33, 2);
+
+    // Reverse decimal digits into [p..60)
+    put2(3, 64); // loop
+    put2(32, 0); wasm_i32_const(1); put(107); put2(34, 0); // p -= 1 (push p)
+    put2(32, 3); wasm_const(10); put(130); put(167); wasm_i32_const(48); put(106); // '0' + (val % 10)
+    put3(58, 0, 0); // i32.store8 [p]
+    put2(32, 3); wasm_const(10); put(128); put2(34, 3); // val /= 10 (push val)
+    wasm_const(0); put(82); put2(13, 0); // if val != 0 br 0
+    put(11); // end loop
+
+    // Copy [p..end) to [13..] (right after "[Axiom WASI] ")
+    wasm_i32_const(13); put2(33, 1);
+    put2(2, 64); put2(3, 64); // block { loop {
+    put2(32, 0); put2(32, 2); put(79); put2(13, 1); // if p >= end br 1
+    put2(32, 1); put2(32, 0); put3(45, 0, 0); put3(58, 0, 0); // mem[q] = mem[p]
+    put2(32, 0); wasm_i32_const(1); put(106); put2(33, 0); // p += 1
+    put2(32, 1); wasm_i32_const(1); put(106); put2(33, 1); // q += 1
+    put2(12, 0);
+    put2(11, 11);
+
+    // Append '\n' at mem[q], q += 1
+    put2(32, 1); wasm_i32_const(10); put3(58, 0, 0);
+    put2(32, 1); wasm_i32_const(1); put(106); put2(33, 1);
+
+    // Build ciovec at offset 128: { buf=0, len=q }
+    wasm_i32_const(128); wasm_i32_const(0); put3(54, 2, 0);
+    wasm_i32_const(132); put2(32, 1); put3(54, 2, 0);
+
+    // fd_write(1, 128, 1, 136); drop
+    wasm_i32_const(1);
+    wasm_i32_const(128);
+    wasm_i32_const(1);
+    wasm_i32_const(136);
+    put2(16, 0);
+    put(26);
+    put(11);
+}
+
 fn is_exported(fi: u64) -> bool
     uses { Tokens, Fns }
 {
     Fns[fi].generic_def == 0 && Tokens[Fns[fi].name_tok].twin == 0
 }
 
-fn put_export(fi: u64)
+fn put_export(fi: u64, fn_base: u64)
     uses { State, Tokens, Fns, CodeBytes }
 {
     let start = Tokens[Fns[fi].name_tok].start;
@@ -294,13 +441,30 @@ fn put_export(fi: u64)
         i += 1;
     }
     put(0);
-    put_uleb(fi);
+    put_uleb(fn_base + fi);
 }
 
-pub fn emit_wasm_binary() -> u64
+fn emit_wasm_inner(is_wasi: bool) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, FnOffsets, CodeBytes, Io, Out, Console }
 {
     let fn_count = concrete_count();
+    let fn_base: u64 = if is_wasi { 1 } else { 0 };
+    let extra_locals: u64 = if is_wasi { 4 } else { 0 };
+    let mut main_fi: u64 = 0;
+    if is_wasi {
+        let mut mi: u64 = 0;
+        while mi < fn_count {
+            let nt = Fns[mi].name_tok;
+            if Fns[mi].module_id == 0 && Fns[mi].self_ty == 0
+                && State[0].text.slice_eq(Tokens[nt].start, Tokens[nt].start + Tokens[nt].len, "main")
+            {
+                main_fi = mi;
+                break;
+            }
+            mi += 1;
+        }
+    }
+
     Out.reset();
     // Magic `\0asm` and version 1
     Out.byte(0);
@@ -310,9 +474,10 @@ pub fn emit_wasm_binary() -> u64
     Out.byte(0);
     Out.byte(0);
 
-    // Type section: one signature for each function and one for the checked operators
+    // Section 1 (Type): user fns + checked op type + (if WASI: fd_write type & _start type)
     CodeBytes.clear();
-    put_uleb(fn_count + 1);
+    let type_count = fn_count + 1 + if is_wasi { 2 } else { 0 };
+    put_uleb(type_count);
     let mut fi: u64 = 0;
     while fi <= fn_count {
         let mut params: u64 = 2;
@@ -328,9 +493,29 @@ pub fn emit_wasm_binary() -> u64
         put2(1, 126);
         fi += 1;
     }
+    let ty_fd_write = fn_count + 1;
+    let ty_start = fn_count + 2;
+    if is_wasi {
+        // fd_write: (i32, i32, i32, i32) -> i32
+        put(96); put(4); put(127); put(127); put(127); put(127); put2(1, 127);
+        // _start: () -> ()
+        put3(96, 0, 0);
+    }
     flush_wasm_section(1);
 
-    put_uleb(fn_count + 3);
+    // Section 2 (Import, WASI only): wasi_snapshot_preview1.fd_write -> func idx 0
+    if is_wasi {
+        put(1);
+        put_wasm_str("wasi_snapshot_preview1");
+        put_wasm_str("fd_write");
+        put(0); // func import
+        put_uleb(ty_fd_write);
+        flush_wasm_section(2);
+    }
+
+    // Section 3 (Function)
+    let def_count = fn_count + 3 + if is_wasi { 1 } else { 0 };
+    put_uleb(def_count);
     fi = 0;
     while fi < fn_count {
         put_uleb(fi);
@@ -339,11 +524,19 @@ pub fn emit_wasm_binary() -> u64
     put_uleb(fn_count);
     put_uleb(fn_count);
     put_uleb(fn_count);
+    if is_wasi {
+        put_uleb(ty_start);
+    }
     flush_wasm_section(3);
 
-    // Export names are unique. A generic instance and a function whose name an earlier module
-    // has too have none.
-    let mut exported: u64 = 0;
+    // Section 5 (Memory, WASI only): 1 page (64 KiB)
+    if is_wasi {
+        put3(1, 0, 1);
+        flush_wasm_section(5);
+    }
+
+    // Section 7 (Export)
+    let mut exported: u64 = if is_wasi { 2 } else { 0 };
     fi = 0;
     while fi < fn_count {
         if is_exported(fi) {
@@ -352,42 +545,75 @@ pub fn emit_wasm_binary() -> u64
         fi += 1;
     }
     put_uleb(exported);
+    if is_wasi {
+        put_wasm_str("memory");
+        put2(2, 0); // memory export 0
+        put_wasm_str("_start");
+        put(0);
+        put_uleb(fn_base + fn_count + 3);
+    }
     fi = 0;
     while fi < fn_count {
         if is_exported(fi) {
-            put_export(fi);
+            put_export(fi, fn_base);
         }
         fi += 1;
     }
     flush_wasm_section(7);
 
-    // Code section: the bodies first, as each one has its length before it
+    // Section 10 (Code)
     FnOffsets.clear();
     fi = 0;
-    while fi < fn_count + 3 {
+    while fi < def_count {
         let _o = FnOffsets.insert(CodeBytes.len());
         if fi < fn_count {
-            wasm_fn(fi);
-        } else {
+            wasm_fn(fi, fn_base, extra_locals);
+        } else if fi < fn_count + 3 {
             wasm_checked(40 + fi - fn_count);
+        } else {
+            wasm_emit_wasi_start(fn_base + main_fi);
         }
         fi += 1;
     }
     let _end = FnOffsets.insert(CodeBytes.len());
-    let mut size = uleb_len(fn_count + 3) + CodeBytes.len();
+    let mut size = uleb_len(def_count) + CodeBytes.len();
     fi = 0;
-    while fi < fn_count + 3 {
+    while fi < def_count {
         size += uleb_len(FnOffsets[fi + 1].at - FnOffsets[fi].at);
         fi += 1;
     }
     Out.byte(10);
     out_uleb(size);
-    out_uleb(fn_count + 3);
+    out_uleb(def_count);
     fi = 0;
-    while fi < fn_count + 3 {
+    while fi < def_count {
         out_uleb(FnOffsets[fi + 1].at - FnOffsets[fi].at);
         out_code_bytes(FnOffsets[fi].at, FnOffsets[fi + 1].at);
         fi += 1;
     }
+
+    // Section 11 (Data, WASI only): banner "[Axiom WASI] " at linear memory offset 0
+    if is_wasi {
+        CodeBytes.clear();
+        put(1); // 1 active data segment
+        put(0); // memory 0
+        wasm_i32_const(0);
+        put(11); // end offset expr
+        put_wasm_str("[Axiom WASI] ");
+        flush_wasm_section(11);
+    }
+
     Out.len()
+}
+
+pub fn emit_wasm_binary() -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, FnOffsets, CodeBytes, Io, Out, Console }
+{
+    emit_wasm_inner(false)
+}
+
+pub fn emit_wasi_binary() -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, FnOffsets, CodeBytes, Io, Out, Console }
+{
+    emit_wasm_inner(true)
 }

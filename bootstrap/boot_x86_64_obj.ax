@@ -973,13 +973,47 @@ fn x64o_out_shdr(name_off: u64, sh_type: u64, flags: u64, off: u64, size: u64, l
     out_u64le(entsize);
 }
 
-fn emit_x86_64_obj_inner(is_tests: bool, is_exe: bool, strict_exe: bool) -> u64
+fn x64o_pe_str_pad(text: str, total: u64)
+    uses { Out }
+{
+    let n = text.len();
+    let mut i: u64 = 0;
+    while i < n && i < total {
+        Out.byte(text.byte_at_or(i, 0));
+        i += 1;
+    }
+    while i < total {
+        Out.byte(0);
+        i += 1;
+    }
+}
+
+fn x64o_pe_shdr(name: str, vsz: u64, rva: u64, rawsz: u64, rawoff: u64, chars: u64)
+    uses { Out }
+{
+    x64o_pe_str_pad(name, 8);
+    out_u32le(vsz);
+    out_u32le(rva);
+    out_u32le(rawsz);
+    out_u32le(rawoff);
+    out_u32le(0); // PointerToRelocations
+    out_u32le(0); // PointerToLinenumbers
+    x64o_out_u16le(0); // NumberOfRelocations
+    x64o_out_u16le(0); // NumberOfLinenumbers
+    out_u32le(chars);
+}
+
+// `exe_mode`: 0 = ELF64 .o, 1 = Linux x86_64 static ELF64 exe, 2 = Windows x86_64 PE32+ .exe
+fn emit_x86_64_obj_inner(is_tests: bool, exe_mode: u64, strict_exe: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
 {
     if is_tests {
         let _asm_bytes = emit_x86_64_asm_tests(false);
     } else {
         let _asm_bytes = emit_x86_64_asm_module(false);
+    }
+    if exe_mode == 2 {
+        emit_x86_64_win_start();
     }
     let s = Out.snapshot();
     Out.reset();
@@ -1220,8 +1254,188 @@ fn emit_x86_64_obj_inner(is_tests: bool, is_exe: bool, strict_exe: bool) -> u64
         fi += 1;
     }
 
+    // Direct standalone Windows x86_64 PE32+ executable (`--exe-win-x86_64`, ZERO `cc`/`ld`/`msvc`!).
+    if exe_mode == 2 {
+        let text_rva: u64 = 4096; // 0x1000
+        let text_raw_off: u64 = 512; // 0x200
+        let text_size = CodeBytes.len();
+        let text_raw_sz = x64o_align(text_size, 512);
+        let text_v_span = x64o_align(if text_size == 0 { 1 } else { text_size }, 4096);
+
+        let rdata_rva = text_rva + text_v_span;
+        let rodata_size = rodata.len();
+        let imp_off = x64o_align(rodata_size, 16);
+        let imp_rva = rdata_rva + imp_off;
+        let ilt_rva = imp_rva + 40;
+        let iat_rva = imp_rva + 80;
+        let dll_name_rva = imp_rva + 120;
+        let hn_exit_rva = imp_rva + 136;
+        let hn_std_rva = imp_rva + 152;
+        let hn_wr_rva = imp_rva + 168;
+        let hn_va_rva = imp_rva + 184;
+
+        let rdata_vsz = imp_off + 208;
+        let rdata_raw_off = text_raw_off + text_raw_sz;
+        let rdata_raw_sz = x64o_align(rdata_vsz, 512);
+        let rdata_v_span = x64o_align(rdata_vsz, 4096);
+
+        let bss_rva = rdata_rva + rdata_v_span;
+        let mut bss_vsz = x64o_align(bss_size, 4096);
+        if bss_vsz == 0 { bss_vsz = 4096; }
+        let size_of_image = bss_rva + bss_vsz;
+
+        // Patch ALL relocations in `.text` (resolving `__imp_*` to our PE32+ IAT slots!).
+        let nreloc = rel_off.len();
+        let mut ri: u64 = 0;
+        while ri < nreloc {
+            let sid = rel_sym[ri];
+            let sec = sym_sec[sid];
+            let mut target_rva: u64 = 0;
+            if sec == 1 {
+                target_rva = text_rva + sym_off[sid];
+            } else if sec == 2 {
+                target_rva = rdata_rva + sym_off[sid];
+            } else if sec == 3 {
+                target_rva = bss_rva + sym_off[sid];
+            } else {
+                let ns = sym_name_s[sid];
+                let ne = ns + sym_name_l[sid];
+                if s.slice_eq(ns, ne, "__imp_ExitProcess") {
+                    target_rva = iat_rva;
+                } else if s.slice_eq(ns, ne, "__imp_GetStdHandle") {
+                    target_rva = iat_rva + 8;
+                } else if s.slice_eq(ns, ne, "__imp_WriteFile") {
+                    target_rva = iat_rva + 16;
+                } else if s.slice_eq(ns, ne, "__imp_VirtualAlloc") {
+                    target_rva = iat_rva + 24;
+                } else {
+                    let mut ubuf = StrBuf.with_capacity(64);
+                    ubuf.push_slice(s, ns, ne);
+                    Console.print("error: --exe-win-x86_64 unresolved symbol:", ubuf.as_str());
+                    Io.exit(1);
+                    return 0;
+                }
+            }
+            let patch_rva = text_rva + rel_off[ri];
+            let rel = target_rva +% rel_addend[ri] -% patch_rva;
+            x64o_patch_u32(rel_off[ri], rel);
+            ri += 1;
+        }
+
+        let start_id1 = sym_map.get_or("ax_win_start", 0);
+        if start_id1 == 0 {
+            Console.print("error: --exe-win-x86_64 missing ax_win_start symbol");
+            Io.exit(1);
+            return 0;
+        }
+        let entry_rva = text_rva + sym_off[start_id1 - 1];
+
+        // 1. DOS Header (64 bytes, `MZ` + `e_lfanew = 0x40`)
+        Out.byte(77); Out.byte(90); // "MZ"
+        let mut zi: u64 = 2;
+        while zi < 60 { Out.byte(0); zi += 1; }
+        out_u32le(64); // e_lfanew = 0x40
+
+        // 2. PE Signature + COFF File Header (24 bytes)
+        Out.byte(80); Out.byte(69); Out.byte(0); Out.byte(0); // "PE\0\0"
+        x64o_out_u16le(34404); // IMAGE_FILE_MACHINE_AMD64 (0x8664)
+        x64o_out_u16le(3);     // NumberOfSections (.text, .rdata, .bss)
+        out_u32le(0);          // TimeDateStamp
+        out_u32le(0);          // PointerToSymbolTable
+        out_u32le(0);          // NumberOfSymbols
+        x64o_out_u16le(240);   // SizeOfOptionalHeader (PE32+ standard = 0xF0)
+        x64o_out_u16le(34);    // Characteristics (EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE)
+
+        // 3. Optional Header PE32+ (240 bytes)
+        x64o_out_u16le(523);   // Magic = 0x020B (PE32+)
+        Out.byte(1); Out.byte(0); // LinkerVersion 1.0
+        out_u32le(text_raw_sz);   // SizeOfCode
+        out_u32le(rdata_raw_sz);  // SizeOfInitializedData
+        out_u32le(bss_vsz);       // SizeOfUninitializedData
+        out_u32le(entry_rva);     // AddressOfEntryPoint
+        out_u32le(text_rva);      // BaseOfCode
+        out_u64le(5368709120);    // ImageBase = 0x140000000
+        out_u32le(4096);          // SectionAlignment
+        out_u32le(512);           // FileAlignment
+        x64o_out_u16le(6); x64o_out_u16le(0); // OSVersion 6.0
+        x64o_out_u16le(0); x64o_out_u16le(0); // ImageVersion 0.0
+        x64o_out_u16le(6); x64o_out_u16le(0); // SubsystemVersion 6.0
+        out_u32le(0);             // Win32VersionValue
+        out_u32le(size_of_image); // SizeOfImage
+        out_u32le(512);           // SizeOfHeaders
+        out_u32le(0);             // CheckSum
+        x64o_out_u16le(3);        // Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI
+        x64o_out_u16le(256);      // DllCharacteristics = NX_COMPAT (0x0100)
+        out_u64le(1048576);       // SizeOfStackReserve (1 MiB)
+        out_u64le(65536);         // SizeOfStackCommit (64 KiB)
+        out_u64le(1048576);       // SizeOfHeapReserve (1 MiB)
+        out_u64le(65536);         // SizeOfHeapCommit (64 KiB)
+        out_u32le(0);             // LoaderFlags
+        out_u32le(16);            // NumberOfRvaAndSizes
+
+        // DataDirectories[0..15] (16 * 8 = 128 bytes)
+        out_u32le(0); out_u32le(0);         // [0] Export Table
+        out_u32le(imp_rva); out_u32le(40);  // [1] Import Table
+        let mut ddi: u64 = 2;
+        while ddi < 12 {
+            out_u32le(0); out_u32le(0);
+            ddi += 1;
+        }
+        out_u32le(iat_rva); out_u32le(40);  // [12] IAT
+        out_u32le(0); out_u32le(0);         // [13] Delay Import
+        out_u32le(0); out_u32le(0);         // [14] CLR Runtime
+        out_u32le(0); out_u32le(0);         // [15] Reserved
+
+        // 4. Section Headers (3 * 40 = 120 bytes)
+        x64o_pe_shdr(".text", text_size, text_rva, text_raw_sz, text_raw_off, 1610612768);
+        x64o_pe_shdr(".rdata", rdata_vsz, rdata_rva, rdata_raw_sz, rdata_raw_off, 1073741888);
+        x64o_pe_shdr(".bss", bss_vsz, bss_rva, 0, 0, 3221225600);
+
+        // 5. `.text` raw section
+        x64o_pad_to(text_raw_off);
+        out_code_bytes(0, text_size);
+
+        // 6. `.rdata` raw section (program constants + KERNEL32.dll Import Directory + ILT + IAT + Hint/Names)
+        x64o_pad_to(rdata_raw_off);
+        let mut rbi: u64 = 0;
+        while rbi < rodata_size {
+            Out.byte(rodata[rbi]);
+            rbi += 1;
+        }
+        x64o_pad_to(rdata_raw_off + imp_off);
+        // Import Directory Entry 0 (KERNEL32.dll) + Null Terminator (40 bytes)
+        out_u32le(ilt_rva);      // OriginalFirstThunk (ILT)
+        out_u32le(0);            // TimeDateStamp
+        out_u32le(0);            // ForwarderChain
+        out_u32le(dll_name_rva); // Name ("KERNEL32.dll")
+        out_u32le(iat_rva);      // FirstThunk (IAT)
+        out_u32le(0); out_u32le(0); out_u32le(0); out_u32le(0); out_u32le(0);
+        // ILT (40 bytes: 4 RVAs + NULL)
+        out_u64le(hn_exit_rva);
+        out_u64le(hn_std_rva);
+        out_u64le(hn_wr_rva);
+        out_u64le(hn_va_rva);
+        out_u64le(0);
+        // IAT (40 bytes: identical to ILT; patched by Windows loader at load time)
+        out_u64le(hn_exit_rva);
+        out_u64le(hn_std_rva);
+        out_u64le(hn_wr_rva);
+        out_u64le(hn_va_rva);
+        out_u64le(0);
+        // DLL name (16 bytes at +120)
+        x64o_pe_str_pad("KERNEL32.dll", 16);
+        // Hint/Name entries (16 bytes each at +136, +152, +168; 24 bytes at +184 -> +208)
+        x64o_out_u16le(0); x64o_pe_str_pad("ExitProcess", 14);
+        x64o_out_u16le(0); x64o_pe_str_pad("GetStdHandle", 14);
+        x64o_out_u16le(0); x64o_pe_str_pad("WriteFile", 14);
+        x64o_out_u16le(0); x64o_pe_str_pad("VirtualAlloc", 22);
+
+        x64o_pad_to(rdata_raw_off + rdata_raw_sz);
+        return Out.len();
+    }
+
     // Direct standalone static Linux x86_64 ELF64 executable (`--exe-x86_64`, ZERO `cc`, ZERO `ld`, ZERO `libc`!).
-    if is_exe {
+    if exe_mode == 1 {
         let base_va: u64 = 4194304; // 0x400000
         let text_off: u64 = 4096;
         let text_size = CodeBytes.len();
@@ -1505,29 +1719,35 @@ fn emit_x86_64_obj_inner(is_tests: bool, is_exe: bool, strict_exe: bool) -> u64
 pub fn emit_x86_64_obj_module() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
 {
-    emit_x86_64_obj_inner(false, false, true)
+    emit_x86_64_obj_inner(false, 0, true)
 }
 
 pub fn emit_x86_64_obj_tests() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
 {
-    emit_x86_64_obj_inner(true, false, true)
+    emit_x86_64_obj_inner(true, 0, true)
 }
 
 pub fn emit_x86_64_exe_module() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
 {
-    emit_x86_64_obj_inner(false, true, true)
+    emit_x86_64_obj_inner(false, 1, true)
 }
 
 pub fn emit_x86_64_exe_tests() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
 {
-    emit_x86_64_obj_inner(true, true, true)
+    emit_x86_64_obj_inner(true, 1, true)
 }
 
 pub fn emit_x86_64_exe_try(is_tests: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
 {
-    emit_x86_64_obj_inner(is_tests, true, false)
+    emit_x86_64_obj_inner(is_tests, 1, false)
+}
+
+pub fn emit_x86_64_pe_exe_module() -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+{
+    emit_x86_64_obj_inner(false, 2, true)
 }

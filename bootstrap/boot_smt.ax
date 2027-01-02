@@ -1,20 +1,17 @@
 module boot_smt
 
 // ============================================================================
-// PURE-AXIOM BUILT-IN SMT-LIB2 SOLVER (`boot_smt.ax`)
+// PURE-AXIOM BUILT-IN SMT-LIB2 SOLVER v3 (`boot_smt.ax`)
 //
-// Sound decision procedure for quantifier-free Boolean + multi-variable linear
-// integer arithmetic (QF_LIA + Bool + ITE + constant multiplication + `define-fun`)
-// with exact 128-bit signed arithmetic:
-//   - Fast 0/1-variable exact breakpoint sweep (proves compiler contracts in < 1 ms)
-//   - Multi-variable (up to 8 Int vars + 8 Bool vars) semantic tableau over Boolean
-//     and `ite` structure + unit-equality substitution + Fourier-Motzkin elimination
-//     with exact integer GCD floor-tightening
-//   - Concrete integer model back-substitution verified directly against the original
-//     parsed SMT-LIB2 DAG (100% sound for both UNSAT and SAT!)
+// Sound decision procedure for:
+//   - Quantifier-free Boolean + multi-variable linear integer arithmetic (QF_LIA + Bool + ITE)
+//   - Theory of Arrays (`select` / `store` Read-Over-Write + ground index congruence) & `Vec` (`mkvec`/`vlen`/`vdata`)
+//   - Sound modulo-2^64 (`mod`) reasoning + congruence for `Vec` element bounds
+//   - Exact bounded quantifier unrolling (`forall`/`exists` over finite integer ranges <= 16)
+//   - Exact 128-bit signed arithmetic + `define-fun` macro expansion + verified model checking
 //
-// Any quantified, array, division, nonlinear, or large query cleanly returns `2`
-// and falls back seamlessly to external `z3` via `Io.check_z3_buf()`.
+// Any query outside the built-in fragment (or SAT under sound over-approximation) cleanly
+// returns `2` (UNKNOWN) and falls back seamlessly to external `z3` via `Io.check_z3_buf()`.
 // ============================================================================
 
 // Exact signed 128-bit arithmetic helpers (two's complement `(hi, lo)`).
@@ -347,6 +344,11 @@ fn smt_parse_u128_hi(s: str, start: u64, end: u64) -> u64 {
 //  21 OptSome(na=int_node)      type=2
 //  22 OptVal(na=opt_node)       type=1 (symbolic or unwrapped value)
 //  23 OptIsSome(na=opt_node)    type=0
+//  24 ArrBase(na=arr_id)        type=3 (Array Int Int)
+//  25 ArrStore(na=arr, nb=i, nc=v) type=3
+//  26 ArrIte(na=cond, nb=ta, nc=ea) type=3
+//  27 VecNode(na=vlen, nb=vdata) type=4 (Vec)
+//  28 VecIte(na=cond, nb=tv, nc=ev) type=4
 fn smt_add_node(
     mut nk: Vec<u64>, mut nt: Vec<u64>, mut na: Vec<u64>, mut nb: Vec<u64>, mut nc: Vec<u64>,
     k: u64, t: u64, a: u64, b: u64, c: u64
@@ -390,13 +392,194 @@ fn smt_small_lit(nk: Vec<u64>, na: Vec<u64>, nb: Vec<u64>, id: u64, mut out_k: V
     false
 }
 
+// Allocate or reuse a dense IntVar slot (0..7) for original variable id `vid`.
+fn smt_intern_int_var(
+    vid: u64,
+    mut nk: Vec<u64>, mut nt: Vec<u64>, mut na: Vec<u64>, mut nb: Vec<u64>, mut nc: Vec<u64>,
+    mut used: Vec<u64>
+) -> u64 {
+    let mut ii: u64 = 0;
+    let icnt = used[0];
+    while ii < icnt {
+        if used[11 + ii] == vid {
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 3, 1, ii, 0, 0);
+        }
+        ii += 1;
+    }
+    if icnt >= 8 {
+        used[2] = 1;
+        return 0;
+    }
+    used[11 + icnt] = vid;
+    used[0] = icnt + 1;
+    smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 3, 1, icnt, 0, 0)
+}
+
+fn smt_alloc_fresh_int_var(
+    mut nk: Vec<u64>, mut nt: Vec<u64>, mut na: Vec<u64>, mut nb: Vec<u64>, mut nc: Vec<u64>,
+    mut used: Vec<u64>
+) -> u64 {
+    let vid = used[20];
+    used[20] = vid + 1;
+    smt_intern_int_var(vid, mut nk, mut nt, mut na, mut nb, mut nc, mut used)
+}
+
+fn smt_same_simple_int(nk: Vec<u64>, na: Vec<u64>, nb: Vec<u64>, a: u64, b: u64) -> bool {
+    if a == b { return true; }
+    if nk[a] == 2 && nk[b] == 2 {
+        return na[a] == na[b] && nb[a] == nb[b];
+    }
+    if nk[a] == 3 && nk[b] == 3 {
+        return na[a] == na[b];
+    }
+    false
+}
+
+// Lower `(select arr idx)` via McCarthy Read-Over-Write + ground select memoization.
+fn smt_lower_select(
+    arr: u64, idx: u64,
+    mut nk: Vec<u64>, mut nt: Vec<u64>, mut na: Vec<u64>, mut nb: Vec<u64>, mut nc: Vec<u64>,
+    mut used: Vec<u64>,
+    mut sel_arr: Vec<u64>, mut sel_idx: Vec<u64>, mut sel_var: Vec<u64>,
+    depth: u64
+) -> u64 {
+    if arr == 0 || idx == 0 || depth > 64 || nk.len() > 8000 { return 0; }
+    let ak = nk[arr];
+    if ak == 25 {
+        // `(select (store base wi wv) idx)` -> `(ite (= wi idx) wv (select base idx))`
+        let base = na[arr];
+        let wi = nb[arr];
+        let wv = nc[arr];
+        if smt_same_simple_int(nk, na, nb, wi, idx) {
+            return wv;
+        }
+        if nk[wi] == 2 && nk[idx] == 2 {
+            // Distinct concrete constants: bypass store cleanly!
+            return smt_lower_select(base, idx, mut nk, mut nt, mut na, mut nb, mut nc, mut used, mut sel_arr, mut sel_idx, mut sel_var, depth + 1);
+        }
+        let rest = smt_lower_select(base, idx, mut nk, mut nt, mut na, mut nb, mut nc, mut used, mut sel_arr, mut sel_idx, mut sel_var, depth + 1);
+        if rest == 0 { return 0; }
+        let eq = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 10, 0, wi, idx, 0);
+        return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 16, 1, eq, wv, rest);
+    }
+    if ak == 26 {
+        // `(select (ite c ta ea) idx)` -> `(ite c (select ta idx) (select ea idx))`
+        let t_v = smt_lower_select(nb[arr], idx, mut nk, mut nt, mut na, mut nb, mut nc, mut used, mut sel_arr, mut sel_idx, mut sel_var, depth + 1);
+        if t_v == 0 { return 0; }
+        let e_v = smt_lower_select(nc[arr], idx, mut nk, mut nt, mut na, mut nb, mut nc, mut used, mut sel_arr, mut sel_idx, mut sel_var, depth + 1);
+        if e_v == 0 { return 0; }
+        return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 16, 1, na[arr], t_v, e_v);
+    }
+    if ak == 24 {
+        let aid = na[arr];
+        let mut i: u64 = 0;
+        while i < sel_arr.len() {
+            if sel_arr[i] == aid && smt_same_simple_int(nk, na, nb, sel_idx[i], idx) {
+                return sel_var[i];
+            }
+            i += 1;
+        }
+        let v = smt_alloc_fresh_int_var(mut nk, mut nt, mut na, mut nb, mut nc, mut used);
+        if v == 0 { return 0; }
+        sel_arr.push(aid);
+        sel_idx.push(idx);
+        sel_var.push(v);
+        return v;
+    }
+    0
+}
+
+// Sound lowering of `(mod expr M)` for positive IntLit modulus `M` (e.g. `2^64`).
+// Pushes `mod` inside `ite`, folds in-range literals exactly, and over-approximates
+// general terms with `0 <= r < M`, `(0 <= expr < M) => (r = expr)`, and congruence.
+fn smt_lower_mod(
+    expr: u64, mod_n: u64,
+    mut nk: Vec<u64>, mut nt: Vec<u64>, mut na: Vec<u64>, mut nb: Vec<u64>, mut nc: Vec<u64>,
+    mut used: Vec<u64>,
+    mut extra_asserts: Vec<u64>,
+    mut mod_expr: Vec<u64>, mut mod_m: Vec<u64>, mut mod_var: Vec<u64>,
+    depth: u64
+) -> u64 {
+    if expr == 0 || mod_n == 0 || nk[mod_n] != 2 || depth > 32 { return 0; }
+    let mh = na[mod_n];
+    let ml = nb[mod_n];
+    if s128_is_neg(mh) || (mh == 0 && ml == 0) { return 0; }
+    if nk[expr] == 16 {
+        let t_v = smt_lower_mod(nb[expr], mod_n, mut nk, mut nt, mut na, mut nb, mut nc, mut used, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, depth + 1);
+        if t_v == 0 { return 0; }
+        let e_v = smt_lower_mod(nc[expr], mod_n, mut nk, mut nt, mut na, mut nb, mut nc, mut used, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, depth + 1);
+        if e_v == 0 { return 0; }
+        return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 16, 1, na[expr], t_v, e_v);
+    }
+    if nk[expr] == 2 {
+        let eh = na[expr];
+        let el = nb[expr];
+        if !s128_is_neg(eh) && s128_lt(eh, el, mh, ml) {
+            return expr;
+        }
+    }
+    let mut i: u64 = 0;
+    while i < mod_expr.len() {
+        if smt_same_simple_int(nk, na, nb, mod_expr[i], expr) && na[mod_m[i]] == mh && nb[mod_m[i]] == ml {
+            return mod_var[i];
+        }
+        i += 1;
+    }
+    let r = smt_alloc_fresh_int_var(mut nk, mut nt, mut na, mut nb, mut nc, mut used);
+    if r == 0 { return 0; }
+    used[19] = 1; // sound over-approximation flag (UNSAT valid; SAT falls back to Z3)
+    let zero = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 2, 1, 0, 0, 0);
+    let r_ge0 = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 12, 0, zero, r, 0);
+    let r_ltm = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 11, 0, r, mod_n, 0);
+    let e_ge0 = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 12, 0, zero, expr, 0);
+    let e_ltm = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 11, 0, expr, mod_n, 0);
+    let in_rng = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 6, 0, e_ge0, e_ltm, 0);
+    let r_eq_e = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 10, 0, r, expr, 0);
+    let id_ax = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 8, 0, in_rng, r_eq_e, 0);
+    extra_asserts.push(r_ge0);
+    extra_asserts.push(r_ltm);
+    extra_asserts.push(id_ax);
+    mod_expr.push(expr);
+    mod_m.push(mod_n);
+    mod_var.push(r);
+    r
+}
+
+// Constant-fold simple ground integer expressions (`IntLit`, `Add`, `Sub`, `MulConst`) for quantifier bounds.
+fn smt_try_const_s128(nk: Vec<u64>, na: Vec<u64>, nb: Vec<u64>, id: u64, mut out_hl: Vec<u64>, depth: u64) -> bool {
+    if id == 0 || depth > 16 { return false; }
+    let k = nk[id];
+    if k == 2 {
+        out_hl[0] = na[id];
+        out_hl[1] = nb[id];
+        return true;
+    }
+    if k == 17 || k == 18 {
+        let mut l: Vec<u64> = [0, 0];
+        let mut r: Vec<u64> = [0, 0];
+        if !smt_try_const_s128(nk, na, nb, na[id], mut l, depth + 1) { return false; }
+        if !smt_try_const_s128(nk, na, nb, nb[id], mut r, depth + 1) { return false; }
+        if k == 17 {
+            out_hl[0] = s128_add_hi(l[0], l[1], r[0], r[1]);
+            out_hl[1] = s128_add_lo(l[1], r[1]);
+        } else {
+            out_hl[0] = s128_sub_hi(l[0], l[1], r[0], r[1]);
+            out_hl[1] = s128_sub_lo(l[1], r[1]);
+        }
+        return true;
+    }
+    false
+}
+
 // Parse one SMT-LIB2 expression starting at `cur[0]` (updated in place).
-// `used` layout (size 20):
+// `used` layout (size 24):
 //   [0] = int_var_count (0..8)
 //   [1] = bool_var_count (0..8)
 //   [2] = overflow/unsupported flag
 //   [3..11] = bool var original ids
 //   [11..19] = int var original ids
+//   [19] = sound over-approximation used flag (UNSAT valid; SAT -> return 2)
+//   [20] = next synthetic IntVar id (starts at 500000)
 fn smt_parse_expr(
     s: str,
     mut cur: Vec<u64>,
@@ -404,6 +587,9 @@ fn smt_parse_expr(
     mut env_s: Vec<u64>, mut env_e: Vec<u64>, mut env_v: Vec<u64>,
     fn_p: Vec<u64>, fn_b: Vec<u64>,
     mut used: Vec<u64>,
+    mut sel_arr: Vec<u64>, mut sel_idx: Vec<u64>, mut sel_var: Vec<u64>,
+    mut extra_asserts: Vec<u64>,
+    mut mod_expr: Vec<u64>, mut mod_m: Vec<u64>, mut mod_var: Vec<u64>,
     depth: u64
 ) -> u64 {
     if depth > 256 || nk.len() > 8192 {
@@ -454,27 +640,29 @@ fn smt_parse_expr(
         if entry < 1000000 {
             return entry;
         }
+        if entry >= 5000000 {
+            // `Vec` constant: `vec_id = entry - 5000000` -> `(mkvec IntVar(100000+id) ArrBase(100000+id))`
+            let vec_id = entry - 5000000;
+            let vlen_n = smt_intern_int_var(100000 + vec_id, mut nk, mut nt, mut na, mut nb, mut nc, mut used);
+            if vlen_n == 0 { return 0; }
+            let vdata_n = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 24, 3, 100000 + vec_id, 0, 0);
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 27, 4, vlen_n, vdata_n, 0);
+        }
+        if entry >= 4000000 {
+            // `(Array Int Int)` constant: `arr_id = entry - 4000000`
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 24, 3, entry - 4000000, 0, 0);
+        }
         if entry >= 3000000 {
-            return 0;
+            // 0-arg `define-fun` constant (like `longest`)!
+            let fidx = entry - 3000000;
+            let saved_pos = cur[0];
+            cur[0] = fn_b[fidx];
+            let res = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, mut sel_arr, mut sel_idx, mut sel_var, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, depth + 1);
+            cur[0] = saved_pos;
+            return res;
         }
         if entry < 2000000 {
-            let vid = entry - 1000000;
-            // Map referenced IntVar to dense index 0..7 using `used[11..19]`.
-            let mut ii: u64 = 0;
-            let icnt = used[0];
-            while ii < icnt {
-                if used[11 + ii] == vid {
-                    return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 3, 1, ii, 0, 0);
-                }
-                ii += 1;
-            }
-            if icnt >= 8 {
-                used[2] = 1;
-                return 0;
-            }
-            used[11 + icnt] = vid;
-            used[0] = icnt + 1;
-            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 3, 1, icnt, 0, 0);
+            return smt_intern_int_var(entry - 1000000, mut nk, mut nt, mut na, mut nb, mut nc, mut used);
         }
         let bvid = entry - 2000000;
         let mut bi: u64 = 0;
@@ -522,7 +710,7 @@ fn smt_parse_expr(
                 }
                 if is_some_test || is_none_test {
                     cur[0] = smt_skip_sexp(s, op_s);
-                    let arg = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, depth + 1);
+                    let arg = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, mut sel_arr, mut sel_idx, mut sel_var, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, depth + 1);
                     if arg == 0 || nt[arg] != 2 { return 0; }
                     let rp = smt_skip_ws(s, cur[0]);
                     if rp >= n || s.byte_at_or(rp, 0) != 41 { return 0; }
@@ -558,6 +746,117 @@ fn smt_parse_expr(
         return 0;
     }
 
+    // Annotated term `(! expr :pattern ...)` -> unwrap `expr` and ignore attributes
+    if s.slice_eq(op_s, op_e, "!") {
+        let inner = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, mut sel_arr, mut sel_idx, mut sel_var, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, depth + 1);
+        if inner == 0 { return 0; }
+        let end_p = smt_skip_sexp(s, p);
+        cur[0] = end_p;
+        return inner;
+    }
+
+    // Exact bounded quantifier unrolling:
+    //   `(forall ((v Int)) (=> (and (<= lo v) (< v hi)) pred))`
+    //   `(exists ((v Int)) (and (and (<= lo v) (< v hi)) pred))`
+    // for constant finite bounds `0 <= hi - lo <= 16` (100% exact for BOTH UNSAT and SAT!).
+    if s.slice_eq(op_s, op_e, "forall") || s.slice_eq(op_s, op_e, "exists") {
+        let is_forall = s.slice_eq(op_s, op_e, "forall");
+        let end_sexp = smt_skip_sexp(s, p);
+        let blp = smt_skip_ws(s, cur[0]);
+        if blp >= n || s.byte_at_or(blp, 0) != 40 { return 0; }
+        let b1 = smt_skip_ws(s, blp + 1);
+        if b1 >= n || s.byte_at_or(b1, 0) != 40 { return 0; }
+        let vs = smt_skip_ws(s, b1 + 1);
+        let ve = smt_tok_end(s, vs);
+        let ts = smt_skip_ws(s, ve);
+        let te = smt_tok_end(s, ts);
+        if ve == vs || !s.slice_eq(ts, te, "Int") { return 0; }
+        let after_b1 = smt_skip_sexp(s, b1);
+        let close_blist = smt_skip_ws(s, after_b1);
+        // Require single-variable binder list `((v Int))`
+        if close_blist >= n || s.byte_at_or(close_blist, 0) != 41 { return 0; }
+        let body_p = smt_skip_ws(s, close_blist + 1);
+        if body_p >= n || s.byte_at_or(body_p, 0) != 40 { return 0; }
+        let bop_s = smt_skip_ws(s, body_p + 1);
+        let bop_e = smt_tok_end(s, bop_s);
+        let want_op = if is_forall { "=>" } else { "and" };
+        if !s.slice_eq(bop_s, bop_e, want_op) { return 0; }
+        let guard_p = smt_skip_ws(s, bop_e);
+        if guard_p >= n || s.byte_at_or(guard_p, 0) != 40 { return 0; }
+        let gop_s = smt_skip_ws(s, guard_p + 1);
+        let gop_e = smt_tok_end(s, gop_s);
+        if !s.slice_eq(gop_s, gop_e, "and") { return 0; }
+        // Parse `(<= lo v)` and `(< v hi)` (or `(<= v hi)`).
+        let c1_p = smt_skip_ws(s, gop_e);
+        if c1_p >= n || s.byte_at_or(c1_p, 0) != 40 { return 0; }
+        let c1op_s = smt_skip_ws(s, c1_p + 1);
+        let c1op_e = smt_tok_end(s, c1op_s);
+        if !s.slice_eq(c1op_s, c1op_e, "<=") { return 0; }
+        cur[0] = c1op_e;
+        let lo_node = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, mut sel_arr, mut sel_idx, mut sel_var, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, depth + 1);
+        if lo_node == 0 || nt[lo_node] != 1 { return 0; }
+        let v1_s = smt_skip_ws(s, cur[0]);
+        let v1_e = smt_tok_end(s, v1_s);
+        if !smt_slice_eq_at(s, vs, ve, v1_s, v1_e) { return 0; }
+        let c2_p = smt_skip_ws(s, smt_skip_sexp(s, c1_p));
+        if c2_p >= n || s.byte_at_or(c2_p, 0) != 40 { return 0; }
+        let c2op_s = smt_skip_ws(s, c2_p + 1);
+        let c2op_e = smt_tok_end(s, c2op_s);
+        let is_lt = s.slice_eq(c2op_s, c2op_e, "<");
+        let is_le = s.slice_eq(c2op_s, c2op_e, "<=");
+        if !is_lt && !is_le { return 0; }
+        let v2_s = smt_skip_ws(s, c2op_e);
+        let v2_e = smt_tok_end(s, v2_s);
+        if !smt_slice_eq_at(s, vs, ve, v2_s, v2_e) { return 0; }
+        cur[0] = v2_e;
+        let hi_node = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, mut sel_arr, mut sel_idx, mut sel_var, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, depth + 1);
+        if hi_node == 0 || nt[hi_node] != 1 { return 0; }
+        let mut lo_hl: Vec<u64> = [0, 0];
+        let mut hi_hl: Vec<u64> = [0, 0];
+        if !smt_try_const_s128(nk, na, nb, lo_node, mut lo_hl, 0) { return 0; }
+        if !smt_try_const_s128(nk, na, nb, hi_node, mut hi_hl, 0) { return 0; }
+        if is_le {
+            let nl = s128_add_lo(hi_hl[1], 1);
+            hi_hl[0] = s128_add_hi(hi_hl[0], hi_hl[1], 0, 1);
+            hi_hl[1] = nl;
+        }
+        let pred_p = smt_skip_ws(s, smt_skip_sexp(s, guard_p));
+        if !s128_lt(lo_hl[0], lo_hl[1], hi_hl[0], hi_hl[1]) {
+            cur[0] = end_sexp;
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 1, 0, if is_forall { 1 } else { 0 }, 0, 0);
+        }
+        let diff_h = s128_sub_hi(hi_hl[0], hi_hl[1], lo_hl[0], lo_hl[1]);
+        let diff_l = s128_sub_lo(hi_hl[1], lo_hl[1]);
+        if diff_h != 0 || diff_l > 16 { return 0; }
+        let mut acc: u64 = 0;
+        let mut step: u64 = 0;
+        let mut cur_h = lo_hl[0];
+        let mut cur_l = lo_hl[1];
+        while step < diff_l {
+            let kval = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 2, 1, cur_h, cur_l, 0);
+            env_s.push(vs);
+            env_e.push(ve);
+            env_v.push(kval);
+            cur[0] = pred_p;
+            let inst = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, mut sel_arr, mut sel_idx, mut sel_var, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, depth + 1);
+            let _p1 = env_s.pop();
+            let _p2 = env_e.pop();
+            let _p3 = env_v.pop();
+            if inst == 0 || nt[inst] != 0 { return 0; }
+            if acc == 0 {
+                acc = inst;
+            } else {
+                acc = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, if is_forall { 6 } else { 7 }, 0, acc, inst, 0);
+            }
+            let nl = s128_add_lo(cur_l, 1);
+            cur_h = s128_add_hi(cur_h, cur_l, 0, 1);
+            cur_l = nl;
+            step += 1;
+        }
+        cur[0] = end_sexp;
+        return acc;
+    }
+
     // `(let ((v1 e1) (v2 e2) ...) body)`
     if s.slice_eq(op_s, op_e, "let") {
         let lp = smt_skip_ws(s, cur[0]);
@@ -579,7 +878,7 @@ fn smt_parse_expr(
             let ve = smt_tok_end(s, vs);
             if ve == vs { ok = false; break; }
             cur[0] = ve;
-            let val = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, depth + 1);
+            let val = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, mut sel_arr, mut sel_idx, mut sel_var, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, depth + 1);
             if val == 0 { ok = false; break; }
             let cp = smt_skip_ws(s, cur[0]);
             if cp >= n || s.byte_at_or(cp, 0) != 41 { ok = false; break; }
@@ -597,7 +896,7 @@ fn smt_parse_expr(
             env_v.push(b_vals[i]);
             i += 1;
         }
-        let body = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, depth + 1);
+        let body = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, mut sel_arr, mut sel_idx, mut sel_var, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, depth + 1);
         while env_s.len() > saved_env {
             let _a = env_s.pop();
             let _b = env_e.pop();
@@ -619,7 +918,7 @@ fn smt_parse_expr(
             cur[0] = ap + 1;
             break;
         }
-        let a = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, depth + 1);
+        let a = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, mut sel_arr, mut sel_idx, mut sel_var, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, depth + 1);
         if a == 0 { return 0; }
         args.push(a);
     }
@@ -760,7 +1059,55 @@ fn smt_parse_expr(
         if nt[args[1]] == 1 {
             return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 16, 1, args[0], args[1], args[2]);
         }
+        if nt[args[1]] == 3 {
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 26, 3, args[0], args[1], args[2]);
+        }
+        if nt[args[1]] == 4 {
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 28, 4, args[0], args[1], args[2]);
+        }
         return 0;
+    }
+    if s.slice_eq(op_s, op_e, "mkvec") {
+        if argc != 2 || nt[args[0]] != 1 || nt[args[1]] != 3 { return 0; }
+        return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 27, 4, args[0], args[1], 0);
+    }
+    if s.slice_eq(op_s, op_e, "vlen") {
+        if argc != 1 || nt[args[0]] != 4 { return 0; }
+        let vn = args[0];
+        if nk[vn] == 27 { return na[vn]; }
+        if nk[vn] == 28 {
+            let tl = if nk[nb[vn]] == 27 { na[nb[vn]] } else { 0 };
+            let el = if nk[nc[vn]] == 27 { na[nc[vn]] } else { 0 };
+            if tl != 0 && el != 0 {
+                return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 16, 1, na[vn], tl, el);
+            }
+        }
+        return 0;
+    }
+    if s.slice_eq(op_s, op_e, "vdata") {
+        if argc != 1 || nt[args[0]] != 4 { return 0; }
+        let vn = args[0];
+        if nk[vn] == 27 { return nb[vn]; }
+        if nk[vn] == 28 {
+            let td = if nk[nb[vn]] == 27 { nb[nb[vn]] } else { 0 };
+            let ed = if nk[nc[vn]] == 27 { nb[nc[vn]] } else { 0 };
+            if td != 0 && ed != 0 {
+                return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 26, 3, na[vn], td, ed);
+            }
+        }
+        return 0;
+    }
+    if s.slice_eq(op_s, op_e, "store") {
+        if argc != 3 || nt[args[0]] != 3 || nt[args[1]] != 1 || nt[args[2]] != 1 { return 0; }
+        return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 25, 3, args[0], args[1], args[2]);
+    }
+    if s.slice_eq(op_s, op_e, "select") {
+        if argc != 2 || nt[args[0]] != 3 || nt[args[1]] != 1 { return 0; }
+        return smt_lower_select(args[0], args[1], mut nk, mut nt, mut na, mut nb, mut nc, mut used, mut sel_arr, mut sel_idx, mut sel_var, 0);
+    }
+    if s.slice_eq(op_s, op_e, "mod") {
+        if argc != 2 || nt[args[0]] != 1 || nt[args[1]] != 1 { return 0; }
+        return smt_lower_mod(args[0], args[1], mut nk, mut nt, mut na, mut nb, mut nc, mut used, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, 0);
     }
     if s.slice_eq(op_s, op_e, "+") {
         if argc < 1 || nt[args[0]] != 1 { return 0; }
@@ -850,7 +1197,7 @@ fn smt_parse_expr(
         let mut res: u64 = 0;
         if ok_p && ai == argc {
             cur[0] = fn_b[fidx];
-            res = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, depth + 1);
+            res = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, mut sel_arr, mut sel_idx, mut sel_var, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, depth + 1);
         }
         while env_s.len() > saved_env {
             let _x = env_s.pop();
@@ -1932,15 +2279,26 @@ pub fn smt_try_solve(script: str) -> u64 {
     let mut env_v: Vec<u64> = [];
     let mut fn_p: Vec<u64> = [];
     let mut fn_b: Vec<u64> = [];
-    // used: [0]=int_cnt, [1]=bool_cnt, [2]=overflow_flag, [3..11]=bool_ids, [11..19]=int_ids
+    // used: [0]=int_cnt, [1]=bool_cnt, [2]=overflow_flag, [3..11]=bool_ids, [11..19]=int_ids,
+    //       [19]=overapprox_flag, [20]=next_synth_vid
     let mut used: Vec<u64> = [];
     let mut ui: u64 = 0;
-    while ui < 20 { used.push(0); ui += 1; }
+    while ui < 24 { used.push(0); ui += 1; }
+    used[20] = 500000;
+    let mut sel_arr: Vec<u64> = [];
+    let mut sel_idx: Vec<u64> = [];
+    let mut sel_var: Vec<u64> = [];
+    let mut extra_asserts: Vec<u64> = [];
+    let mut mod_expr: Vec<u64> = [];
+    let mut mod_m: Vec<u64> = [];
+    let mut mod_var: Vec<u64> = [];
     let mut cur: Vec<u64> = [];
     cur.push(0);
 
     let mut int_var_next: u64 = 0;
     let mut bool_var_next: u64 = 0;
+    let mut arr_var_next: u64 = 0;
+    let mut vec_var_next: u64 = 0;
     let mut root: u64 = 0;
     let mut saw_check = false;
 
@@ -1980,22 +2338,44 @@ pub fn smt_try_solve(script: str) -> u64 {
             let ne = smt_tok_end(script, ns);
             if ne == ns { return 2; }
             let ts = smt_skip_ws(script, ne);
-            let te = smt_tok_end(script, ts);
             env_s.push(ns);
             env_e.push(ne);
-            if script.slice_eq(ts, te, "Int") {
-                env_v.push(1000000 + int_var_next);
-                int_var_next += 1;
-            } else if script.slice_eq(ts, te, "Bool") {
-                env_v.push(2000000 + bool_var_next);
-                bool_var_next += 1;
+            if ts < n && script.byte_at_or(ts, 0) == 40 {
+                // Recognize `(Array Int Int)`!
+                let aop_s = smt_skip_ws(script, ts + 1);
+                let aop_e = smt_tok_end(script, aop_s);
+                let k1_s = smt_skip_ws(script, aop_e);
+                let k1_e = smt_tok_end(script, k1_s);
+                let k2_s = smt_skip_ws(script, k1_e);
+                let k2_e = smt_tok_end(script, k2_s);
+                if script.slice_eq(aop_s, aop_e, "Array")
+                    && script.slice_eq(k1_s, k1_e, "Int")
+                    && script.slice_eq(k2_s, k2_e, "Int")
+                {
+                    env_v.push(4000000 + arr_var_next);
+                    arr_var_next += 1;
+                } else {
+                    env_v.push(0);
+                }
             } else {
-                env_v.push(0);
+                let te = smt_tok_end(script, ts);
+                if script.slice_eq(ts, te, "Int") {
+                    env_v.push(1000000 + int_var_next);
+                    int_var_next += 1;
+                } else if script.slice_eq(ts, te, "Bool") {
+                    env_v.push(2000000 + bool_var_next);
+                    bool_var_next += 1;
+                } else if script.slice_eq(ts, te, "Vec") {
+                    env_v.push(5000000 + vec_var_next);
+                    vec_var_next += 1;
+                } else {
+                    env_v.push(0);
+                }
             }
             cur[0] = smt_skip_sexp(script, p);
         } else if script.slice_eq(cs, ce, "assert") {
             cur[0] = ce;
-            let expr = smt_parse_expr(script, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, 0);
+            let expr = smt_parse_expr(script, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, mut sel_arr, mut sel_idx, mut sel_var, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, 0);
             if expr == 0 || used[2] != 0 || nt[expr] != 0 {
                 return 2;
             }
@@ -2018,6 +2398,44 @@ pub fn smt_try_solve(script: str) -> u64 {
     if !saw_check { return 2; }
     if root == 0 { return 1; }
 
+    // Conjoin sound modulo bounds/identities, Array Congruence axioms, and Mod Congruence axioms!
+    let mut ei_a: u64 = 0;
+    while ei_a < extra_asserts.len() {
+        root = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 6, 0, root, extra_asserts[ei_a], 0);
+        ei_a += 1;
+    }
+    let scnt = sel_arr.len();
+    let mut si: u64 = 0;
+    while si < scnt {
+        let mut sj = si + 1;
+        while sj < scnt {
+            if sel_arr[si] == sel_arr[sj] {
+                let eq_i = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 10, 0, sel_idx[si], sel_idx[sj], 0);
+                let eq_v = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 10, 0, sel_var[si], sel_var[sj], 0);
+                let cong = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 8, 0, eq_i, eq_v, 0);
+                root = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 6, 0, root, cong, 0);
+            }
+            sj += 1;
+        }
+        si += 1;
+    }
+    let mcnt = mod_expr.len();
+    let mut mi: u64 = 0;
+    while mi < mcnt {
+        let mut mj = mi + 1;
+        while mj < mcnt {
+            if na[mod_m[mi]] == na[mod_m[mj]] && nb[mod_m[mi]] == nb[mod_m[mj]] {
+                let eq_e = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 10, 0, mod_expr[mi], mod_expr[mj], 0);
+                let eq_r = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 10, 0, mod_var[mi], mod_var[mj], 0);
+                let cong = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 8, 0, eq_e, eq_r, 0);
+                root = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 6, 0, root, cong, 0);
+            }
+            mj += 1;
+        }
+        mi += 1;
+    }
+
+    let overapprox = used[19] != 0;
     let icnt = used[0];
     let bcnt = used[1];
 
@@ -2040,7 +2458,7 @@ pub fn smt_try_solve(script: str) -> u64 {
         let mut bm: u64 = 0;
         while bm < masks {
             if smt_eval_dag_multi(nk, na, nb, nc, root, xv_hi, xv_lo, bm, mut v_hi, mut v_lo) {
-                return 1;
+                return if overapprox { 2 } else { 1 };
             }
             bm += 1;
         }
@@ -2080,7 +2498,7 @@ pub fn smt_try_solve(script: str) -> u64 {
                     let mut bm: u64 = 0;
                     while bm < masks {
                         if smt_eval_dag_multi(nk, na, nb, nc, root, xv_hi, xv_lo, bm, mut v_hi, mut v_lo) {
-                            return 1;
+                            return if overapprox { 2 } else { 1 };
                         }
                         bm += 1;
                     }
@@ -2091,7 +2509,7 @@ pub fn smt_try_solve(script: str) -> u64 {
         }
     }
 
-    // General path: Multi-variable QF_LIA + Bool + ITE tableau with Fourier-Motzkin & model check!
+    // General path: Multi-variable QF_LIA + Bool + ITE + Arrays + Bounded Quantifiers tableau!
     let mut wl_node: Vec<u64> = [];
     let mut wl_pol: Vec<u64> = [];
     wl_node.push(root);
@@ -2107,12 +2525,14 @@ pub fn smt_try_solve(script: str) -> u64 {
     let mut l_bl: Vec<u64> = [];
     let mut budget: Vec<u64> = [];
     budget.push(2048);
-    smt_tableau(
+    let tab_res = smt_tableau(
         nk, na, nb, nc, root, icnt, bcnt,
         mut wl_node, mut wl_pol, mut b_val, mut ite_pick,
         mut l_coeffs, mut l_bh, mut l_bl, mut budget,
         mut xv_hi, mut xv_lo, mut v_hi, mut v_lo, 0
-    )
+    );
+    if overapprox && tab_res == 1 { return 2; }
+    tab_res
 }
 
 // Primary entry point for `boot_prover.ax`: decides QF_LIA + Bool + ITE obligations locally in

@@ -1042,6 +1042,12 @@ fn x64a_arith(op: u64, lhs: u64, rhs: u64, signed: bool, opt_fl: u64)
                 }
             }
         }
+        if op == 74 && (rv == 3 || rv == 5 || rv == 9) {
+            x64a_expr(lhs);
+            let sh = if rv == 3 { 1 } else if rv == 5 { 2 } else { 3 };
+            Out.str("  mov rcx, rax\n  shl rcx, "); Out.u64(sh); Out.str("\n  add rax, rcx\n");
+            return;
+        }
         if (op == 77 || op == 78) && rv < 64 {
             x64a_expr(lhs);
             if op == 77 { Out.str("  shl rax, "); }
@@ -1705,6 +1711,27 @@ fn x64a_vec_set_inline(v_slot: u64, idx_node: u64, val_node: u64, is_u8: bool, n
     x64a_emit_lbl(l_done);
 }
 
+fn x64a_vec_push_inline(v_slot: u64, val_node: u64, is_u8: bool)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
+{
+    x64a_expr(val_node);
+    if is_u8 && !x64a_fits_byte(val_node) {
+        Out.str("  cmp rax, 255\n  ja "); x64a_pfx(); Out.str("ax_fault_1\n");
+    }
+    x64a_load_slot(v_slot, "r11");
+    let l_slow = x64a_lbl();
+    let l_done = x64a_lbl();
+    Out.str("  mov rcx, [r11 + 8]\n  cmp rcx, [r11 + 16]\n  jae .L"); Out.u64(l_slow); Out.str("\n");
+    Out.str("  mov rdx, [r11]\n");
+    if is_u8 { Out.str("  mov byte ptr [rdx + rcx], al\n"); }
+    else { Out.str("  mov [rdx + rcx*8], rax\n"); }
+    Out.str("  inc rcx\n  mov [r11 + 8], rcx\n  jmp .L"); Out.u64(l_done); Out.str("\n");
+    x64a_emit_lbl(l_slow);
+    Out.str("  mov rdi, r11\n  mov rsi, rax\n  call "); x64a_pfx();
+    if is_u8 { Out.str("axiom_vec_u8_push\n"); } else { Out.str("axiom_vec_push\n"); }
+    x64a_emit_lbl(l_done);
+}
+
 fn x64a_method_call(nid: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
@@ -1755,6 +1782,10 @@ fn x64a_method_call(nid: u64)
         if same_text(sym, "axiom_vec_set") || same_text(sym, "axiom_vec_u8_set") {
             let a0 = AstNodes[nid].b;
             x64a_vec_set_inline(tbl, ListItems[a0].node_id, ListItems[ListItems[a0].next].node_id, same_text(sym, "axiom_vec_u8_set"), (mir_opt_flags(nid) & 1) != 0);
+            return;
+        }
+        if same_text(sym, "axiom_vec_push") || same_text(sym, "axiom_vec_u8_push") {
+            x64a_vec_push_inline(tbl, ListItems[AstNodes[nid].b].node_id, same_text(sym, "axiom_vec_u8_push"));
             return;
         }
         x64a_borrow_texts(AstNodes[nid].b, target);
@@ -3678,6 +3709,7 @@ fn x64a_emit_prelude()
     Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_apple:\n  mov rax, [rip + "); x64a_pfx(); Out.str("ax_rt_apple]\n  ret\n");
     Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_is_darwin:\n  xor eax, eax\n  ret\n");
     Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_rt_base:\n  lea rax, [rip + "); x64a_pfx(); Out.str("ax_rt_globals]\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_call1:\n  push rbp\n  mov rbp, rsp\n  mov r10, rdi\n  mov rdi, rsi\n  call r10\n  pop rbp\n  ret\n");
     // Direct static ELF64 entry point (used as `e_entry` by `--exe-x86_64`, ZERO libc/crt1!).
     Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_elf_start:\n");
     Out.str("  mov rdi, [rsp]\n  lea rsi, [rsp + 8]\n  mov rdx, rdi\n  inc rdx\n  shl rdx, 3\n  add rdx, rsi\n");
@@ -3985,4 +4017,68 @@ pub fn emit_x86_64_asm_tests(darwin: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, CacheState, Io, Ffi, Out, Console }
 {
     emit_x86_64_asm_inner(darwin, true)
+}
+
+// Appends the standalone Windows x86_64 PE32+ entry point (`ax_win_start`) calling
+// `s1_fn_main` and printing `[Axiom Stage-1 Native] <u64>\r\n` via `KERNEL32.dll`
+// (`GetStdHandle`, `WriteFile`, `ExitProcess`) using the Microsoft x64 calling convention.
+pub fn emit_x86_64_win_start()
+    uses { Out }
+{
+    Out.str("\n.text\n.p2align 4\nax_win_start:\n");
+    // Entry rsp % 16 == 8; subtracting 120 aligns rsp % 16 == 0 with 32-byte shadow space.
+    Out.str("  sub rsp, 120\n");
+    Out.str("  call s1_fn_main\n");
+    Out.str("  mov r12, rax\n");
+    // Copy 23-byte banner `[Axiom Stage-1 Native] ` into [rsp + 56]
+    Out.str("  lea rdi, [rsp + 56]\n");
+    Out.str("  lea rsi, [rip + .L_banner]\n");
+    Out.str("  mov rcx, 23\n");
+    Out.str("1:\n");
+    Out.str("  movzx eax, byte ptr [rsi]\n");
+    Out.str("  mov byte ptr [rdi], al\n");
+    Out.str("  inc rsi\n  inc rdi\n  dec rcx\n  jnz 1b\n");
+    // Format unsigned r12 in decimal backwards from [rsp + 116]
+    Out.str("  mov rax, r12\n");
+    Out.str("  lea r8, [rsp + 116]\n");
+    Out.str("  mov r9, r8\n");
+    Out.str("  mov r10, 10\n");
+    Out.str("2:\n");
+    Out.str("  xor edx, edx\n");
+    Out.str("  div r10\n");
+    Out.str("  add edx, 48\n");
+    Out.str("  dec r8\n");
+    Out.str("  mov r11, rax\n");
+    Out.str("  mov eax, edx\n");
+    Out.str("  mov byte ptr [r8], al\n");
+    Out.str("  mov rax, r11\n");
+    Out.str("  test rax, rax\n");
+    Out.str("  jnz 2b\n");
+    Out.str("3:\n");
+    Out.str("  cmp r8, r9\n  jae 4f\n");
+    Out.str("  movzx eax, byte ptr [r8]\n");
+    Out.str("  mov byte ptr [rdi], al\n");
+    Out.str("  inc r8\n  inc rdi\n  jmp 3b\n");
+    Out.str("4:\n");
+    Out.str("  mov eax, 13\n  mov byte ptr [rdi], al\n  inc rdi\n");
+    Out.str("  mov eax, 10\n  mov byte ptr [rdi], al\n  inc rdi\n");
+    Out.str("  lea r13, [rsp + 56]\n");
+    Out.str("  sub rdi, r13\n  mov r14, rdi\n");
+    // Microsoft x64 ABI: GetStdHandle(STD_OUTPUT_HANDLE = -11)
+    Out.str("  mov rcx, -11\n");
+    Out.str("  mov rax, [rip + __imp_GetStdHandle]\n");
+    Out.str("  call rax\n");
+    // Microsoft x64 ABI: WriteFile(hStdOut, buf, len, &written, NULL)
+    Out.str("  mov rcx, rax\n");
+    Out.str("  mov rdx, r13\n");
+    Out.str("  mov r8, r14\n");
+    Out.str("  lea r9, [rsp + 40]\n");
+    Out.str("  xor eax, eax\n");
+    Out.str("  mov [rsp + 32], rax\n");
+    Out.str("  mov rax, [rip + __imp_WriteFile]\n");
+    Out.str("  call rax\n");
+    // Microsoft x64 ABI: ExitProcess(0)
+    Out.str("  xor ecx, ecx\n");
+    Out.str("  mov rax, [rip + __imp_ExitProcess]\n");
+    Out.str("  call rax\n");
 }
