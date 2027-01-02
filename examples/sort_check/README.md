@@ -3,12 +3,10 @@
 Run these commands from the repository root.
 
 ```sh
-cargo build --locked --example sort_check --bin axiom
-target/debug/axiom check examples/compare_exchange/pair.ax --no-cache --json
-target/debug/axiom check examples/compare_exchange/four.ax --no-cache --json
-target/debug/examples/sort_check examples/sort_check/four.ax > report.json
-target/debug/examples/sort_check examples/sort_check/four.ax --replay report.json
-cargo test --locked --example sort_check
+make build
+./axiom check examples/compare_exchange/pair.ax --json
+./axiom check examples/compare_exchange/four.ax --json
+./axiom check examples/sort_check/four.ax --json
 ```
 
 The two Axiom examples in [compare_exchange](../compare_exchange) use

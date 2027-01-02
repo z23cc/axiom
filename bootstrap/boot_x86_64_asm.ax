@@ -215,16 +215,21 @@ fn x64a_slot_is_mut_self(fi: u64, slot: u64) -> bool
 }
 
 fn x64a_slot_in_reg(fi: u64, slot: u64) -> bool
-    uses { AstNodes, Params, Fns, SymTab }
+    uses { Fns, SymTab }
 {
     if x64a_slot_is_mut_self(fi, slot) {
         return true;
     }
-    if slot >= 5 {
-        return false;
+    SymTab[Fns[fi].first_sym + slot].last_use != 0
+}
+
+fn x64a_slot_reg(fi: u64, slot: u64) -> str
+    uses { Fns, SymTab }
+{
+    if x64a_slot_is_mut_self(fi, slot) {
+        return "rbx";
     }
-    let ty = asm_unwrap_state(x64a_slot_ty(fi, slot));
-    asm_type_words(ty) == 1 && !is_struct_type(ty)
+    x64a_reg_name(SymTab[Fns[fi].first_sym + slot].last_use - 1)
 }
 
 fn x64a_slot_bytes(fi: u64, slot: u64) -> u64
@@ -237,13 +242,15 @@ fn x64a_slot_bytes(fi: u64, slot: u64) -> u64
 }
 
 fn x64a_saved_count(fi: u64) -> u64
-    uses { AstNodes, Params, Fns, SymTab }
+    uses { Fns, SymTab }
 {
     let mut n: u64 = 0;
     let mut s: u64 = 0;
-    while s < Fns[fi].slots && s < 5 {
-        if x64a_slot_in_reg(fi, s) {
-            n = s + 1;
+    let first = Fns[fi].first_sym;
+    while s < Fns[fi].slots {
+        let r1 = SymTab[first + s].last_use;
+        if r1 > n {
+            n = r1;
         }
         s += 1;
     }
@@ -420,7 +427,7 @@ fn x64a_load_slot(slot: u64, dst: str)
         return;
     }
     if x64a_slot_in_reg(fi, slot) {
-        let r = x64a_reg_name(slot);
+        let r = x64a_slot_reg(fi, slot);
         if !same_text(dst, r) {
             Out.str("  mov ");
             Out.str(dst);
@@ -462,7 +469,7 @@ fn x64a_store_slot(slot: u64, src: str)
         return;
     }
     if x64a_slot_in_reg(fi, slot) {
-        let r = x64a_reg_name(slot);
+        let r = x64a_slot_reg(fi, slot);
         if !same_text(r, src) {
             Out.str("  mov ");
             Out.str(r);
@@ -484,7 +491,7 @@ fn x64a_clear_slot(slot: u64)
 {
     let fi = State[0].fn_id;
     if x64a_slot_in_reg(fi, slot) && !x64a_slot_is_mut_self(fi, slot) {
-        x64a_imm(x64a_reg_name(slot), 0);
+        x64a_imm(x64a_slot_reg(fi, slot), 0);
         return;
     }
     x64a_slot_addr(slot, "rdi");
@@ -967,6 +974,78 @@ fn x64a_arith_regs(op: u64, signed: bool, rhs_lit: bool)
 fn x64a_arith(op: u64, lhs: u64, rhs: u64, signed: bool)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
+    // 1. Constant-constant folding for safe unsigned integer literals!
+    if !signed && AstNodes[lhs].kind == 1 && AstNodes[rhs].kind == 1 {
+        let a = AstNodes[lhs].a;
+        let b = AstNodes[rhs].a;
+        if op == 72 || (op == 40 && a <= 18446744073709551615 - b) { x64a_imm("rax", a +% b); return; }
+        if op == 73 || (op == 41 && a >= b) { x64a_imm("rax", a -% b); return; }
+        if op == 74 { x64a_imm("rax", a *% b); return; }
+        if op == 42 && (b == 0 || a <= 18446744073709551615 / b) { x64a_imm("rax", a * b); return; }
+        if op == 43 && b != 0 { x64a_imm("rax", a / b); return; }
+        if op == 44 && b != 0 { x64a_imm("rax", a % b); return; }
+        if op == 75 { x64a_imm("rax", a & b); return; }
+        if op == 47 { x64a_imm("rax", a | b); return; }
+        if op == 76 { x64a_imm("rax", a ^ b); return; }
+        if op == 77 && b < 64 { x64a_imm("rax", a << b); return; }
+        if op == 78 && b < 64 { x64a_imm("rax", a >> b); return; }
+    }
+    // 2. Identity elimination, power-of-2 strength reduction, and immediate ALU ops!
+    if AstNodes[rhs].kind == 1 {
+        let rv = AstNodes[rhs].a;
+        if rv == 0 && (op == 40 || op == 41 || op == 72 || op == 73 || op == 47 || op == 76 || op == 77 || op == 78) {
+            x64a_expr(lhs);
+            return;
+        }
+        if rv == 1 && (op == 42 || op == 74 || (!signed && op == 43)) {
+            x64a_expr(lhs);
+            return;
+        }
+        if !signed {
+            let sh = asm_pow2_shift(rv);
+            if sh != 0 {
+                if op == 43 {
+                    x64a_expr(lhs);
+                    Out.str("  shr rax, "); Out.u64(sh); Out.str("\n");
+                    return;
+                }
+                if op == 44 && sh <= 31 {
+                    x64a_expr(lhs);
+                    Out.str("  and rax, "); Out.u64(rv - 1); Out.str("\n");
+                    return;
+                }
+                if op == 74 {
+                    x64a_expr(lhs);
+                    Out.str("  shl rax, "); Out.u64(sh); Out.str("\n");
+                    return;
+                }
+                if op == 42 {
+                    x64a_expr(lhs);
+                    Out.str("  mov rdx, rax\n  shr rdx, "); Out.u64(64 - sh);
+                    Out.str("\n  jnz "); x64a_pfx(); Out.str("ax_fault_1\n  shl rax, "); Out.u64(sh); Out.str("\n");
+                    return;
+                }
+            }
+        }
+        if (op == 77 || op == 78) && rv < 64 {
+            x64a_expr(lhs);
+            if op == 77 { Out.str("  shl rax, "); }
+            else if signed { Out.str("  sar rax, "); }
+            else { Out.str("  shr rax, "); }
+            Out.u64(rv); Out.str("\n");
+            return;
+        }
+        if (op == 72 || op == 73 || op == 75 || op == 47 || op == 76) && rv < 2147483648 {
+            x64a_expr(lhs);
+            if op == 72 { Out.str("  add rax, "); }
+            else if op == 73 { Out.str("  sub rax, "); }
+            else if op == 75 { Out.str("  and rax, "); }
+            else if op == 47 { Out.str("  or rax, "); }
+            else { Out.str("  xor rax, "); }
+            Out.u64(rv); Out.str("\n");
+            return;
+        }
+    }
     if (op == 40 || op == 41) && AstNodes[rhs].kind == 1 && AstNodes[rhs].a < 2147483648 {
         x64a_expr(lhs);
         if op == 40 {
@@ -981,6 +1060,22 @@ fn x64a_arith(op: u64, lhs: u64, rhs: u64, signed: bool)
             if signed { Out.str("\n  jo "); x64a_pfx(); Out.str("ax_fault_1\n"); }
             else { Out.str("\n  jc "); x64a_pfx(); Out.str("ax_fault_2\n"); }
         }
+        return;
+    }
+    // 3. Zero-spill register RHS fast path (avoids push/pop around `rhs` when rhs is a reg var or literal)!
+    if AstNodes[rhs].kind == 1 {
+        x64a_expr(lhs);
+        x64a_imm("rcx", AstNodes[rhs].a);
+        x64a_arith_regs(op, signed, true);
+        return;
+    }
+    let fi = State[0].fn_id;
+    if AstNodes[rhs].kind == 2 && !x64a_slot_is_mut_self(fi, AstNodes[rhs].e) && x64a_slot_in_reg(fi, AstNodes[rhs].e) {
+        x64a_expr(lhs);
+        Out.str("  mov rcx, ");
+        Out.str(x64a_slot_reg(fi, AstNodes[rhs].e));
+        Out.str("\n");
+        x64a_arith_regs(op, signed, false);
         return;
     }
     x64a_expr(lhs);
@@ -3190,6 +3285,7 @@ fn x64a_fn(fi: u64)
 {
     State[0].fn_id = fi;
     State[0].lbl = (fi + 1) * 10000;
+    asm_assign_hot_regs(fi, 5, false);
     State[0].tmp = x64a_temp_base(fi);
     let saved = x64a_saved_count(fi);
     let sub_b = x64a_sub_bytes(fi);

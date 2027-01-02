@@ -487,6 +487,299 @@ pub fn __axrt_axiom_str_parse_u64(s: u64, out_num: u64) -> u64 {
     1
 }
 
+pub fn __axrt_axiom_str_concat(a: u64, b: u64) -> u64 {
+    let la = rt_str_len_raw(a);
+    let lb = rt_str_len_raw(b);
+    let out = rt_alloc_str(la + lb);
+    if la > 0 { rt_memcpy(out, a, la); }
+    if lb > 0 { rt_memcpy(out + la, b, lb); }
+    out
+}
+
+pub fn __axrt_axiom_u64_to_str(v0: u64) -> u64 {
+    if v0 == 0 {
+        let z = rt_alloc_str(1);
+        RawMem.store8(z, 48);
+        return z;
+    }
+    let tmp = RawMem.rt_base() + 6480;
+    let mut n: u64 = 0;
+    let mut v = v0;
+    while v > 0 {
+        RawMem.store8(tmp + n, 48 + (v % 10));
+        v /= 10;
+        n += 1;
+    }
+    let out = rt_alloc_str(n);
+    let mut i: u64 = 0;
+    while i < n {
+        RawMem.store8(out + i, RawMem.load8(tmp + (n - 1 - i)));
+        i += 1;
+    }
+    out
+}
+
+pub fn __axrt_axiom_i64_to_str(v0: u64) -> u64 {
+    let neg = (v0 >> 63) != 0;
+    let mag = if neg { 0 -% v0 } else { v0 };
+    if mag == 0 {
+        let z = rt_alloc_str(1);
+        RawMem.store8(z, 48);
+        return z;
+    }
+    let tmp = RawMem.rt_base() + 6480;
+    let mut n: u64 = 0;
+    let mut v = mag;
+    while v > 0 {
+        RawMem.store8(tmp + n, 48 + (v % 10));
+        v /= 10;
+        n += 1;
+    }
+    let total = if neg { n + 1 } else { n };
+    let out = rt_alloc_str(total);
+    let mut dst: u64 = 0;
+    if neg {
+        RawMem.store8(out, 45);
+        dst = 1;
+    }
+    let mut i: u64 = 0;
+    while i < n {
+        RawMem.store8(out + dst + i, RawMem.load8(tmp + (n - 1 - i)));
+        i += 1;
+    }
+    out
+}
+
+pub fn __axrt_axiom_bool_to_str(b: u64) -> u64 {
+    if b != 0 { RawMem.str_addr("true") } else { RawMem.str_addr("false") }
+}
+
+pub fn __axrt_axiom_str_trim(s: u64) -> u64 {
+    let slen = rt_str_len_raw(s);
+    let mut lo: u64 = 0;
+    while lo < slen {
+        let c = RawMem.load8(s + lo);
+        if c == 32 || c == 9 || c == 10 || c == 13 { lo += 1; } else { break; }
+    }
+    let mut hi = slen;
+    while hi > lo {
+        let c = RawMem.load8(s + hi - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 { hi -= 1; } else { break; }
+    }
+    __axrt_axiom_str_slice(s, lo, hi)
+}
+
+pub fn __axrt_axiom_str_starts_with(s: u64, pre: u64) -> u64 {
+    let sl = rt_str_len_raw(s);
+    let pl = rt_str_len_raw(pre);
+    if pl > sl { return 0; }
+    if rt_memeq(s, pre, pl) { 1 } else { 0 }
+}
+
+pub fn __axrt_axiom_str_ends_with(s: u64, suf: u64) -> u64 {
+    let sl = rt_str_len_raw(s);
+    let fl = rt_str_len_raw(suf);
+    if fl > sl { return 0; }
+    if rt_memeq(s + (sl - fl), suf, fl) { 1 } else { 0 }
+}
+
+pub fn __axrt_axiom_str_contains(s: u64, pat: u64) -> u64 {
+    let sl = rt_str_len_raw(s);
+    let pl = rt_str_len_raw(pat);
+    if pl == 0 { return 1; }
+    if pl > sl { return 0; }
+    let mut i: u64 = 0;
+    while i + pl <= sl {
+        if rt_memeq(s + i, pat, pl) { return 1; }
+        i += 1;
+    }
+    0
+}
+
+pub fn __axrt_axiom_str_replace(s: u64, from: u64, to: u64) -> u64 {
+    let sl = rt_str_len_raw(s);
+    let fl = rt_str_len_raw(from);
+    if fl == 0 || fl > sl { return __axrt_axiom_str_slice(s, 0, sl); }
+    let sb = __axrt_axiom_strbuf_with_capacity(sl + 16);
+    let mut i: u64 = 0;
+    while i < sl {
+        if i + fl <= sl && rt_memeq(s + i, from, fl) {
+            __axrt_axiom_strbuf_push_str(sb, to);
+            i += fl;
+        } else {
+            __axrt_axiom_strbuf_push_byte(sb, RawMem.load8(s + i));
+            i += 1;
+        }
+    }
+    __axrt_axiom_strbuf_as_str(sb)
+}
+
+pub fn __axrt_axiom_str_to_lower(s: u64) -> u64 {
+    let sl = rt_str_len_raw(s);
+    let out = rt_alloc_str(sl);
+    let mut i: u64 = 0;
+    while i < sl {
+        let mut c = RawMem.load8(s + i);
+        if c >= 65 && c <= 90 { c += 32; }
+        RawMem.store8(out + i, c);
+        i += 1;
+    }
+    out
+}
+
+pub fn __axrt_axiom_str_to_upper(s: u64) -> u64 {
+    let sl = rt_str_len_raw(s);
+    let out = rt_alloc_str(sl);
+    let mut i: u64 = 0;
+    while i < sl {
+        let mut c = RawMem.load8(s + i);
+        if c >= 97 && c <= 122 { c -= 32; }
+        RawMem.store8(out + i, c);
+        i += 1;
+    }
+    out
+}
+
+pub fn __axrt_axiom_str_split(s: u64, sep: u64) -> u64 {
+    let v = __axrt_axiom_vec_new();
+    let sl = rt_str_len_raw(s);
+    let pl = rt_str_len_raw(sep);
+    if pl == 0 {
+        __axrt_axiom_vec_push(v, __axrt_axiom_str_slice(s, 0, sl));
+        return v;
+    }
+    let mut start: u64 = 0;
+    let mut i: u64 = 0;
+    while i + pl <= sl {
+        if rt_memeq(s + i, sep, pl) {
+            __axrt_axiom_vec_push(v, __axrt_axiom_str_slice(s, start, i));
+            i += pl;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    __axrt_axiom_vec_push(v, __axrt_axiom_str_slice(s, start, sl));
+    v
+}
+
+pub fn __axrt_axiom_u64_to_f64_bits(v: u64) -> u64 {
+    if v == 0 { return 0; }
+    let mut msb: u64 = 63;
+    while msb > 0 && ((v >> msb) & 1) == 0 { msb -= 1; }
+    let mut exp: u64 = 1023 + msb;
+    let mut mant: u64 = 0;
+    if msb <= 52 {
+        mant = (v << (52 - msb)) & 4503599627370495;
+    } else {
+        let sh = msb - 52;
+        let mut q = v >> sh;
+        let rem = v & ((1 << sh) - 1);
+        let half = 1 << (sh - 1);
+        if rem > half || (rem == half && (q & 1) == 1) { q += 1; }
+        if q >= 9007199254740992 {
+            q >>= 1;
+            exp += 1;
+        }
+        mant = q & 4503599627370495;
+    }
+    (exp << 52) | mant
+}
+
+pub fn __axrt_axiom_f64_bits_to_str(bits: u64) -> u64 {
+    let sign = bits >> 63;
+    let exp = (bits >> 52) & 2047;
+    let mant = bits & 4503599627370495;
+    if exp == 2047 {
+        if mant != 0 { return RawMem.str_addr("NaN"); }
+        if sign != 0 { return RawMem.str_addr("-inf"); }
+        return RawMem.str_addr("inf");
+    }
+    if exp == 0 && mant == 0 {
+        if sign != 0 { return RawMem.str_addr("-0"); }
+        return RawMem.str_addr("0");
+    }
+    let sb = __axrt_axiom_strbuf_with_capacity(32);
+    if sign != 0 { __axrt_axiom_strbuf_push_byte(sb, 45); }
+    let sig = if exp == 0 { mant } else { mant | 4503599627370496 };
+    let e_raw = if exp == 0 { 1 } else { exp };
+    let mut ipart: u64 = 0;
+    let mut frac_sig: u64 = 0;
+    let mut frac_sh: u64 = 0;
+    if e_raw >= 1075 {
+        let sh = e_raw - 1075;
+        if sh < 12 { ipart = sig << sh; } else { ipart = 18446744073709551615; }
+    } else if e_raw >= 1023 {
+        let sh = 1075 - e_raw;
+        ipart = sig >> sh;
+        frac_sig = sig & ((1 << sh) - 1);
+        frac_sh = sh;
+    } else {
+        let sh = 1075 - e_raw;
+        if sh < 63 {
+            frac_sig = sig;
+            frac_sh = sh;
+        }
+    }
+    __axrt_axiom_strbuf_push_u64(sb, ipart);
+    if frac_sig != 0 && frac_sh > 0 && frac_sh <= 56 {
+        // Format up to 6 fractional decimal digits, stripping trailing zeros.
+        let mut f = frac_sig;
+        let base: u64 = 1 << frac_sh;
+        let tmp = RawMem.rt_base() + 6512;
+        let mut nd: u64 = 0;
+        let mut last_nz: u64 = 0;
+        while nd < 6 && f != 0 {
+            // Multiply by 10 safely (shift down if close to 64-bit limit)
+            while f >= 1844674407370955161 && frac_sh > 1 {
+                f >>= 1;
+                frac_sh -= 1;
+            }
+            let cur_base: u64 = 1 << frac_sh;
+            let prod = f * 10;
+            let dig = prod / cur_base;
+            f = prod % cur_base;
+            RawMem.store8(tmp + nd, 48 + (dig % 10));
+            if dig != 0 { last_nz = nd + 1; }
+            nd += 1;
+        }
+        let _b = base;
+        if last_nz > 0 {
+            __axrt_axiom_strbuf_push_byte(sb, 46);
+            let mut k: u64 = 0;
+            while k < last_nz {
+                __axrt_axiom_strbuf_push_byte(sb, RawMem.load8(tmp + k));
+                k += 1;
+            }
+        }
+    }
+    __axrt_axiom_strbuf_as_str(sb)
+}
+
+pub fn __axrt_axiom_f64_bits_print(bits: u64) {
+    let s = __axrt_axiom_f64_bits_to_str(bits);
+    let n = rt_str_len_raw(s);
+    let mut i: u64 = 0;
+    while i < n {
+        let _p = __axrt_putchar(RawMem.load8(s + i));
+        i += 1;
+    }
+}
+
+pub fn __axrt_axiom_arena_enter() {}
+pub fn __axrt_axiom_arena_exit() {}
+
+pub fn __axrt_axiom_parallel_sum_u64(col: u64, len: u64) -> u64 {
+    if col == 0 || len == 0 { return 0; }
+    let mut total: u64 = 0;
+    let mut i: u64 = 0;
+    while i < len {
+        total +%= RawMem.load64(col + i * 8);
+        i += 1;
+    }
+    total
+}
+
 // ----------------------------------------------------------------------------
 // 5. `Vec<u64>` & `Vec<u8>`
 // ----------------------------------------------------------------------------
@@ -540,8 +833,60 @@ pub fn __axrt_axiom_vec_len(vp: u64) -> u64 {
 
 pub fn __axrt_axiom_vec_drop(vp: u64) {}
 
+pub fn __axrt_axiom_vec_with_capacity(cap0: u64) -> u64 {
+    let vp = rt_alloc(24);
+    if cap0 > 0 {
+        let data = rt_alloc(cap0 * 8);
+        RawMem.store64(vp, data);
+        RawMem.store64(vp + 16, cap0);
+    }
+    vp
+}
+
+pub fn __axrt_axiom_vec_clear(vp: u64) {
+    if vp != 0 { RawMem.store64(vp + 8, 0); }
+}
+
+pub fn __axrt_axiom_vec_clone(vp: u64) -> u64 {
+    if vp == 0 { return __axrt_axiom_vec_new(); }
+    let len = RawMem.load64(vp + 8);
+    let nv = __axrt_axiom_vec_with_capacity(len);
+    if len > 0 {
+        rt_memcpy(RawMem.load64(nv), RawMem.load64(vp), len * 8);
+        RawMem.store64(nv + 8, len);
+    }
+    nv
+}
+
+pub fn __axrt_axiom_vec_contains(vp: u64, val: u64) -> u64 {
+    if vp == 0 { return 0; }
+    let len = RawMem.load64(vp + 8);
+    let data = RawMem.load64(vp);
+    let mut i: u64 = 0;
+    while i < len {
+        if RawMem.load64(data + i * 8) == val { return 1; }
+        i += 1;
+    }
+    0
+}
+
+pub fn __axrt_axiom_vec_sum(vp: u64) -> u64 {
+    if vp == 0 { return 0; }
+    __axrt_axiom_parallel_sum_u64(RawMem.load64(vp), RawMem.load64(vp + 8))
+}
+
 pub fn __axrt_axiom_vec_u8_new() -> u64 {
     rt_alloc(24)
+}
+
+pub fn __axrt_axiom_vec_u8_with_capacity(cap0: u64) -> u64 {
+    let vp = rt_alloc(24);
+    if cap0 > 0 {
+        let data = rt_alloc(cap0);
+        RawMem.store64(vp, data);
+        RawMem.store64(vp + 16, cap0);
+    }
+    vp
 }
 
 pub fn __axrt_axiom_vec_u8_push(vp: u64, val: u64) {
@@ -581,10 +926,50 @@ pub fn __axrt_axiom_vec_u8_len(vp: u64) -> u64 {
 
 pub fn __axrt_axiom_vec_u8_drop(vp: u64) {}
 
+pub fn __axrt_axiom_vec_u8_set(vp: u64, idx: u64, val: u64) {
+    let len = RawMem.load64(vp + 8);
+    if idx >= len { __axrt_axiom_fault(4); }
+    let data = RawMem.load64(vp);
+    RawMem.store8(data + idx, val & 255);
+}
+
+pub fn __axrt_axiom_vec_u8_clone(vp: u64) -> u64 {
+    if vp == 0 { return __axrt_axiom_vec_u8_new(); }
+    let len = RawMem.load64(vp + 8);
+    let nv = __axrt_axiom_vec_u8_with_capacity(len);
+    if len > 0 {
+        rt_memcpy(RawMem.load64(nv), RawMem.load64(vp), len);
+        RawMem.store64(nv + 8, len);
+    }
+    nv
+}
+
+pub fn __axrt_axiom_vec_u8_copy_utf8(vp: u64) -> u64 {
+    if vp == 0 { return rt_alloc_str(0); }
+    let len = RawMem.load64(vp + 8);
+    let out = rt_alloc_str(len);
+    if len > 0 { rt_memcpy(out, RawMem.load64(vp), len); }
+    out
+}
+
+pub fn __axrt_axiom_vec_u8_freeze_utf8(vp: u64) -> u64 {
+    let out = __axrt_axiom_vec_u8_copy_utf8(vp);
+    if vp != 0 {
+        RawMem.store64(vp, 0);
+        RawMem.store64(vp + 8, 0);
+        RawMem.store64(vp + 16, 0);
+    }
+    out
+}
+
 // ----------------------------------------------------------------------------
 // 6. `StrBuf` (`axiom_strbuf_*`)
 // ----------------------------------------------------------------------------
 // Layout: [0]=data_ptr, [8]=len, [16]=cap
+
+pub fn __axrt_axiom_strbuf_new() -> u64 {
+    __axrt_axiom_strbuf_with_capacity(32)
+}
 
 pub fn __axrt_axiom_strbuf_with_capacity(cap0: u64) -> u64 {
     let sb = rt_alloc(24);
@@ -695,6 +1080,18 @@ pub fn __axrt_axiom_strbuf_borrow_str(sb: u64) -> u64 {
 
 pub fn __axrt_axiom_strbuf_drop(sb: u64) {}
 
+pub fn __axrt_axiom_strbuf_clone(sb: u64) -> u64 {
+    if sb == 0 { return __axrt_axiom_strbuf_new(); }
+    let len = RawMem.load64(sb + 8);
+    let out = __axrt_axiom_strbuf_with_capacity(len + 1);
+    if len > 0 {
+        rt_memcpy(RawMem.load64(out), RawMem.load64(sb), len);
+        RawMem.store8(RawMem.load64(out) + len, 0);
+        RawMem.store64(out + 8, len);
+    }
+    out
+}
+
 // ----------------------------------------------------------------------------
 // 7. `Map<u64, u64>` (`axiom_map_*`) & `Map<str, u64>` (`axiom_smap_*`)
 // ----------------------------------------------------------------------------
@@ -729,7 +1126,7 @@ fn rt_map_grow(mp: u64, ncap: u64) {
     let mask = ncap - 1;
     let mut i: u64 = 0;
     while i < old_cap {
-        if RawMem.load8(old_st + i) != 0 {
+        if RawMem.load8(old_st + i) == 1 {
             let k = RawMem.load64(old_k + i * 8);
             let v = RawMem.load64(old_v + i * 8);
             let mut idx = rt_hash_u64(k) & mask;
@@ -765,15 +1162,20 @@ pub fn __axrt_axiom_map_set(mp: u64, key: u64, val: u64) {
     let vs = RawMem.load64(mp + 16);
     let mask = cap - 1;
     let mut idx = rt_hash_u64(key) & mask;
+    let mut tomb: u64 = cap;
     while true {
-        if RawMem.load8(st + idx) == 0 {
-            RawMem.store8(st + idx, 1);
-            RawMem.store64(ks + idx * 8, key);
-            RawMem.store64(vs + idx * 8, val);
+        let s = RawMem.load8(st + idx);
+        if s == 0 {
+            let dst = if tomb < cap { tomb } else { idx };
+            RawMem.store8(st + dst, 1);
+            RawMem.store64(ks + dst * 8, key);
+            RawMem.store64(vs + dst * 8, val);
             RawMem.store64(mp + 24, len + 1);
             return;
         }
-        if RawMem.load64(ks + idx * 8) == key {
+        if s == 2 {
+            if tomb == cap { tomb = idx; }
+        } else if RawMem.load64(ks + idx * 8) == key {
             RawMem.store64(vs + idx * 8, val);
             return;
         }
@@ -788,8 +1190,10 @@ pub fn __axrt_axiom_map_has(mp: u64, key: u64) -> u64 {
     let ks = RawMem.load64(mp + 8);
     let mask = cap - 1;
     let mut idx = rt_hash_u64(key) & mask;
-    while RawMem.load8(st + idx) != 0 {
-        if RawMem.load64(ks + idx * 8) == key { return 1; }
+    while true {
+        let s = RawMem.load8(st + idx);
+        if s == 0 { return 0; }
+        if s == 1 && RawMem.load64(ks + idx * 8) == key { return 1; }
         idx = (idx + 1) & mask;
     }
     0
@@ -803,8 +1207,10 @@ pub fn __axrt_axiom_map_get(mp: u64, key: u64) -> u64 {
     let vs = RawMem.load64(mp + 16);
     let mask = cap - 1;
     let mut idx = rt_hash_u64(key) & mask;
-    while RawMem.load8(st + idx) != 0 {
-        if RawMem.load64(ks + idx * 8) == key {
+    while true {
+        let s = RawMem.load8(st + idx);
+        if s == 0 { return 0; }
+        if s == 1 && RawMem.load64(ks + idx * 8) == key {
             return RawMem.load64(vs + idx * 8);
         }
         idx = (idx + 1) & mask;
@@ -815,6 +1221,55 @@ pub fn __axrt_axiom_map_get(mp: u64, key: u64) -> u64 {
 pub fn __axrt_axiom_map_len(mp: u64) -> u64 {
     if mp == 0 { return 0; }
     RawMem.load64(mp + 24)
+}
+
+pub fn __axrt_axiom_map_remove(mp: u64, key: u64) -> u64 {
+    let cap = RawMem.load64(mp + 32);
+    if cap == 0 { return 0; }
+    let st = RawMem.load64(mp);
+    let ks = RawMem.load64(mp + 8);
+    let mask = cap - 1;
+    let mut idx = rt_hash_u64(key) & mask;
+    while true {
+        let s = RawMem.load8(st + idx);
+        if s == 0 { return 0; }
+        if s == 1 && RawMem.load64(ks + idx * 8) == key {
+            RawMem.store8(st + idx, 2);
+            RawMem.store64(mp + 24, RawMem.load64(mp + 24) - 1);
+            return 1;
+        }
+        idx = (idx + 1) & mask;
+    }
+    0
+}
+
+pub fn __axrt_axiom_map_clear(mp: u64) {
+    if mp == 0 { return; }
+    let cap = RawMem.load64(mp + 32);
+    let st = RawMem.load64(mp);
+    let mut i: u64 = 0;
+    while i < cap {
+        RawMem.store8(st + i, 0);
+        i += 1;
+    }
+    RawMem.store64(mp + 24, 0);
+}
+
+pub fn __axrt_axiom_map_clone(mp: u64) -> u64 {
+    let out = __axrt_axiom_map_new();
+    if mp == 0 { return out; }
+    let cap = RawMem.load64(mp + 32);
+    let st = RawMem.load64(mp);
+    let ks = RawMem.load64(mp + 8);
+    let vs = RawMem.load64(mp + 16);
+    let mut i: u64 = 0;
+    while i < cap {
+        if RawMem.load8(st + i) == 1 {
+            __axrt_axiom_map_set(out, RawMem.load64(ks + i * 8), RawMem.load64(vs + i * 8));
+        }
+        i += 1;
+    }
+    out
 }
 
 pub fn __axrt_axiom_map_drop(mp: u64) {}
@@ -834,7 +1289,7 @@ fn rt_smap_grow(mp: u64, ncap: u64) {
     let mut i: u64 = 0;
     while i < old_cap {
         let k = RawMem.load64(old_k + i * 8);
-        if k != 0 {
+        if k > 1 {
             let h = RawMem.load64(old_h + i * 8);
             let v = RawMem.load64(old_v + i * 8);
             let kl = RawMem.load64(old_kl + i * 8);
@@ -876,19 +1331,23 @@ pub fn __axrt_axiom_smap_set(mp: u64, key: u64, val: u64) {
     let kls = RawMem.load64(mp + 40);
     let mask = cap - 1;
     let mut idx = h & mask;
+    let mut tomb: u64 = cap;
     while true {
         let ek = RawMem.load64(ks + idx * 8);
         if ek == 0 {
+            let dst = if tomb < cap { tomb } else { idx };
             let owned = rt_alloc_str(klen);
             if klen > 0 { rt_memcpy(owned, key, klen); }
-            RawMem.store64(hs + idx * 8, h);
-            RawMem.store64(ks + idx * 8, owned);
-            RawMem.store64(vs + idx * 8, val);
-            RawMem.store64(kls + idx * 8, klen);
+            RawMem.store64(hs + dst * 8, h);
+            RawMem.store64(ks + dst * 8, owned);
+            RawMem.store64(vs + dst * 8, val);
+            RawMem.store64(kls + dst * 8, klen);
             RawMem.store64(mp + 24, len + 1);
             return;
         }
-        if RawMem.load64(hs + idx * 8) == h && RawMem.load64(kls + idx * 8) == klen && rt_memeq(ek, key, klen) {
+        if ek == 1 {
+            if tomb == cap { tomb = idx; }
+        } else if RawMem.load64(hs + idx * 8) == h && RawMem.load64(kls + idx * 8) == klen && rt_memeq(ek, key, klen) {
             RawMem.store64(vs + idx * 8, val);
             return;
         }
@@ -909,7 +1368,7 @@ pub fn __axrt_axiom_smap_has(mp: u64, key: u64) -> u64 {
     while true {
         let ek = RawMem.load64(ks + idx * 8);
         if ek == 0 { return 0; }
-        if RawMem.load64(hs + idx * 8) == h && RawMem.load64(kls + idx * 8) == klen && rt_memeq(ek, key, klen) {
+        if ek > 1 && RawMem.load64(hs + idx * 8) == h && RawMem.load64(kls + idx * 8) == klen && rt_memeq(ek, key, klen) {
             return 1;
         }
         idx = (idx + 1) & mask;
@@ -931,12 +1390,69 @@ pub fn __axrt_axiom_smap_get(mp: u64, key: u64) -> u64 {
     while true {
         let ek = RawMem.load64(ks + idx * 8);
         if ek == 0 { return 0; }
-        if RawMem.load64(hs + idx * 8) == h && RawMem.load64(kls + idx * 8) == klen && rt_memeq(ek, key, klen) {
+        if ek > 1 && RawMem.load64(hs + idx * 8) == h && RawMem.load64(kls + idx * 8) == klen && rt_memeq(ek, key, klen) {
             return RawMem.load64(vs + idx * 8);
         }
         idx = (idx + 1) & mask;
     }
     0
+}
+
+pub fn __axrt_axiom_smap_len(mp: u64) -> u64 {
+    if mp == 0 { return 0; }
+    RawMem.load64(mp + 24)
+}
+
+pub fn __axrt_axiom_smap_remove(mp: u64, key: u64) -> u64 {
+    let cap = RawMem.load64(mp + 32);
+    if cap == 0 { return 0; }
+    let klen = rt_str_len_raw(key);
+    let h = rt_hash_str(key, klen);
+    let hs = RawMem.load64(mp);
+    let ks = RawMem.load64(mp + 8);
+    let kls = RawMem.load64(mp + 40);
+    let mask = cap - 1;
+    let mut idx = h & mask;
+    while true {
+        let ek = RawMem.load64(ks + idx * 8);
+        if ek == 0 { return 0; }
+        if ek > 1 && RawMem.load64(hs + idx * 8) == h && RawMem.load64(kls + idx * 8) == klen && rt_memeq(ek, key, klen) {
+            RawMem.store64(ks + idx * 8, 1);
+            RawMem.store64(mp + 24, RawMem.load64(mp + 24) - 1);
+            return 1;
+        }
+        idx = (idx + 1) & mask;
+    }
+    0
+}
+
+pub fn __axrt_axiom_smap_clear(mp: u64) {
+    if mp == 0 { return; }
+    let cap = RawMem.load64(mp + 32);
+    let ks = RawMem.load64(mp + 8);
+    let mut i: u64 = 0;
+    while i < cap {
+        RawMem.store64(ks + i * 8, 0);
+        i += 1;
+    }
+    RawMem.store64(mp + 24, 0);
+}
+
+pub fn __axrt_axiom_smap_clone(mp: u64) -> u64 {
+    let out = __axrt_axiom_smap_new();
+    if mp == 0 { return out; }
+    let cap = RawMem.load64(mp + 32);
+    let ks = RawMem.load64(mp + 8);
+    let vs = RawMem.load64(mp + 16);
+    let mut i: u64 = 0;
+    while i < cap {
+        let ek = RawMem.load64(ks + i * 8);
+        if ek > 1 {
+            __axrt_axiom_smap_set(out, ek, RawMem.load64(vs + i * 8));
+        }
+        i += 1;
+    }
+    out
 }
 
 pub fn __axrt_axiom_smap_drop(mp: u64) {}

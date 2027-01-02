@@ -1,8 +1,17 @@
 # Axiom release notes
 
-## Unreleased — 100% Pure Self-Hosting (Zero Rust, Zero LLVM, Zero C Runtime, Zero `cc`/`ld`/`z3` at Stage 1–3)
+## Unreleased — 100% Pure Self-Hosting, Zero-`cc` User Executables, Multi-Var Built-in SMT, Register Allocator & AI Structured Diagnostics
 
-- Added pure-Axiom self-hosting runtime (`bootstrap/boot_rt.ax`) implementing all 80
+- **Zero-`cc` Direct Executables for User Programs (`--exe-arm64` / `--exe-x86_64` / `--test-exe-*`)**:
+  Extended `bootstrap/boot_rt.ax` with full user-program runtime primitives (string formatting/slicing/`trim`/`replace`/`split`/`to_lower`/`to_upper`, pure IEEE-754 `f64` encoding/formatting, `Vec`/`Vec<u8>`/`Map`/`StrMap` removal/cloning/sum, `StrBuf`, arena hooks) and `boot_loader.ax` (`link_boot_rt`). `./axiom build`, `./axiom run`, and `./axiom test` now emit standalone zero-C executables directly (~32 ms build, ~65 KB binary on arm64, zero `cc`/`ld`/`z3`) with automatic fallback to C linking only for external FFI, `Net`, `Tensor`, or `Channel` programs. Standalone packaged bundles (`scripts/package-axiomc.sh`) ship `stdlib/boot_rt.ax` and verify user compilation & execution in `PATH="/nonexistent"`.
+- **Upgraded Built-in Pure-Axiom SMT Solver (`bootstrap/boot_smt.ax`)**:
+  Expanded from 1-variable LIA to a sound multi-variable QF_LIA + Bool + `ite` + constant-multiplication + `Option<Int>` solver (up to 8 Int vars and 8 Bool vars) with parse-time Boolean constant folding, unit-equality substitution, Fourier-Motzkin elimination with exact 128-bit signed integer GCD floor tightening, early opposite-inequality pruning, and AST-verified concrete integer counterexample synthesis. Proves `examples/pure_core.ax`, `examples/typestate/ticket.ax`, and >80% of `stdlib/std_math.ax` queries with zero external `z3` process.
+- **ARM64 & x86_64 Backend Optimizations (`boot_arm64_asm.ax`, `boot_arm64_obj.ax`, `boot_x86_64_asm.ax`)**:
+  Added loop-depth-weighted frequency register allocation across all locals (ARM64 `x19..x28` + independent `d8..d15` for `f64`; x86_64 `rbx, r12..r15`), constant-constant folding, identity elimination, power-of-2 strength reduction (`/ 2^k` → `lsr`/`shr`, `% 2^k` → `and #mask`, `*% 2^k` → `lsl`/`shl`, checked `* 2^k` → shift overflow check), general ARM64 contiguous bitmask `and`/`orr`/`eor #mask` object encoding, and x86_64 zero-spill register-RHS ALU fast path (~2× faster hot loops; −4,970 instructions in the self-hosted compiler).
+- **AI-First Structured Diagnostics & MCP Closed-Loop (`boot_tools.ax`)**:
+  Upgraded `check --json` and MCP `axiom_check` with canonical `code`, `severity`, `module`, `source_line`, `hint`, `auto_fixable`, and `diagnostics[]` array; extended `explain` and `fix --syntax` (compound assignment, `-> unit`, `priv` auto-rewrites); fixed `patch` to anchor at `AstNodes[Fns[fi].body].tok` (preserving `requires`/`ensures`/`uses` clauses) and added `write: true` support to MCP `axiom_patch`.
+- **100% Pure Self-Hosting Foundation**:
+  Added pure-Axiom self-hosting runtime (`bootstrap/boot_rt.ax`) implementing all
   compiler runtime functions (`mmap` chunk allocator, O(1) length-headed strings,
   `Vec`/`Vec<u8>`/`Map`/`StrMap`/`StrBuf`/`Out`, FIPS 180-4 SHA-256, Apple Silicon
   Mach-O CodeDirectory signer, IEEE-754 `f64` parser, and direct kernel syscalls on

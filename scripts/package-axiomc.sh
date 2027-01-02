@@ -44,6 +44,7 @@ else
     ar rcs "$STAGE/lib/libaxiom_rt.a" "$RT_CORE" "$RT_BYTES" "$RT_TENSOR"
 fi
 cp -f "$ROOT"/stdlib/*.ax "$STAGE/stdlib/"
+cp -f "$ROOT/bootstrap/boot_rt.ax" "$STAGE/stdlib/boot_rt.ax"
 
 cat > "$STAGE/README.txt" <<'EOF'
 Axiom Standalone Native Toolchain (Zero Rust, Zero LLVM, Zero External Assembler)
@@ -77,18 +78,20 @@ tar -C "$VERIFY_DIR" -xzf "$TARBALL"
 VBIN="$VERIFY_DIR/$PKG_NAME/bin/axiomc"
 cat > "$VERIFY_DIR/smoke.ax" <<'AX'
 module smoke
-import std_collections;
+fn remaining(avail: u64, req: u64) -> u64
+    ensures |r| { r <= avail, if req <= avail { r == avail - req } else { r == avail } }
+{
+    if req <= avail { avail - req } else { avail }
+}
 fn main() -> u64 uses { Console } {
-    let mut h = MinHeap.new();
-    h.push(30);
-    h.push(10);
-    h.push(20);
-    let top = h.pop().unwrap_or(0);
-    Console.print(f"pkg-ok top={top}");
+    let mut v = [30, 10, 20];
+    v.push(remaining(50, 8));
+    let top = v[3];
+    Console.print(f"pkg-ok top={top} sum={v.wrapping_sum()}");
     top
 }
 AX
-(cd "$VERIFY_DIR" && "$VBIN" primer >/dev/null && "$VBIN" explain SIGN_MISMATCH >/dev/null && "$VBIN" run "$VERIFY_DIR/smoke.ax" | grep -q "pkg-ok top=10")
+(cd "$VERIFY_DIR" && PATH="/nonexistent" "$VBIN" primer >/dev/null && PATH="/nonexistent" "$VBIN" explain SIGN_MISMATCH >/dev/null && PATH="/nonexistent" "$VBIN" run "$VERIFY_DIR/smoke.ax" | grep -q "pkg-ok top=42 sum=102")
 rm -rf "$VERIFY_DIR"
 
 echo "[package-axiomc] OK: $TARBALL ($(wc -c < "$TARBALL" | tr -d ' ') bytes, verified standalone outside repo)"

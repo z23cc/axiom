@@ -3,13 +3,18 @@ module boot_smt
 // ============================================================================
 // PURE-AXIOM BUILT-IN SMT-LIB2 SOLVER (`boot_smt.ax`)
 //
-// Sound and complete decision procedure for quantifier-free Boolean + 1-variable
-// linear integer arithmetic (QF_LIA + Bool) with exact 128-bit signed arithmetic
-// (handling full `i64` and `u64` ranges including `U64.MAX + 1` with zero overflow).
+// Sound decision procedure for quantifier-free Boolean + multi-variable linear
+// integer arithmetic (QF_LIA + Bool + ITE + constant multiplication + `define-fun`)
+// with exact 128-bit signed arithmetic:
+//   - Fast 0/1-variable exact breakpoint sweep (proves compiler contracts in < 1 ms)
+//   - Multi-variable (up to 8 Int vars + 8 Bool vars) semantic tableau over Boolean
+//     and `ite` structure + unit-equality substitution + Fourier-Motzkin elimination
+//     with exact integer GCD floor-tightening
+//   - Concrete integer model back-substitution verified directly against the original
+//     parsed SMT-LIB2 DAG (100% sound for both UNSAT and SAT!)
 //
-// Decides self-hosting contract obligations in < 1 ms with ZERO external `z3`
-// processes; any multi-variable, quantified, array, division, or nonlinear query
-// cleanly returns `2` and falls back to external `z3` via `Io.check_z3_buf()`.
+// Any quantified, array, division, nonlinear, or large query cleanly returns `2`
+// and falls back seamlessly to external `z3` via `Io.check_z3_buf()`.
 // ============================================================================
 
 // Exact signed 128-bit arithmetic helpers (two's complement `(hi, lo)`).
@@ -29,6 +34,9 @@ fn s128_neg_hi(hi: u64, lo: u64) -> u64 {
     let borrow: u64 = if lo != 0 { 1 } else { 0 };
     (0 -% hi) -% borrow
 }
+fn s128_is_neg(hi: u64) -> bool {
+    (hi >> 63) != 0
+}
 fn s128_lt(h1: u64, l1: u64, h2: u64, l2: u64) -> bool {
     let s1 = h1 ^ 9223372036854775808;
     let s2 = h2 ^ 9223372036854775808;
@@ -39,7 +47,13 @@ fn s128_eq(h1: u64, l1: u64, h2: u64, l2: u64) -> bool {
     h1 == h2 && l1 == l2
 }
 
-// Multiply signed 128-bit `(hi, lo)` by small unsigned `k` (0..64) using doubling.
+// True iff |x| < 2^95 (guarantees multiplying by k <= 10^9 and adding two products never overflows s128).
+fn s128_safe_mul(hi: u64) -> bool {
+    let top = hi >> 31;
+    top == 0 || top == 8589934591
+}
+
+// Multiply signed 128-bit `(hi, lo)` by unsigned `k` using doubling.
 fn s128_mul_small_lo(hi: u64, lo: u64, k: u64) -> u64 {
     let mut rh: u64 = 0;
     let mut rl: u64 = 0;
@@ -79,7 +93,7 @@ fn s128_mul_small_hi(hi: u64, lo: u64, k: u64) -> u64 {
     rh
 }
 
-// Multiply signed 128-bit `(hi, lo)` by signed small `k` stored as two's complement `u64` (|k| <= 64).
+// Multiply signed 128-bit `(hi, lo)` by signed `k` (stored as two's complement `u64`).
 fn s128_mul_i64_lo(hi: u64, lo: u64, k: u64) -> u64 {
     if k >= 9223372036854775808 {
         let ak = 0 -% k;
@@ -96,6 +110,91 @@ fn s128_mul_i64_hi(hi: u64, lo: u64, k: u64) -> u64 {
         return s128_neg_hi(rh, rl);
     }
     s128_mul_small_hi(hi, lo, k)
+}
+
+// Unsigned 128-bit division by `d` (1 <= d <= 10^9). Writes `(qh, ql, rem)` into `out[0..3]`.
+fn u128_divmod(hi: u64, lo: u64, d: u64, mut out: Vec<u64>) {
+    let mut rem: u64 = 0;
+    let mut qh: u64 = 0;
+    let mut ql: u64 = 0;
+    let mut i: u64 = 0;
+    while i < 64 {
+        let bit = (hi >> (63 - i)) & 1;
+        rem = (rem << 1) | bit;
+        qh <<= 1;
+        if rem >= d {
+            rem -= d;
+            qh |= 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 64 {
+        let bit = (lo >> (63 - i)) & 1;
+        rem = (rem << 1) | bit;
+        ql <<= 1;
+        if rem >= d {
+            rem -= d;
+            ql |= 1;
+        }
+        i += 1;
+    }
+    out[0] = qh;
+    out[1] = ql;
+    out[2] = rem;
+}
+
+// Exact signed floor division `floor(x / d)` for `d > 0`, `d <= 10^9`. Writes `(qh, ql)` to `out[0..2]`.
+fn s128_floor_div(hi: u64, lo: u64, d: u64, mut out: Vec<u64>) {
+    if !s128_is_neg(hi) {
+        u128_divmod(hi, lo, d, mut out);
+        return;
+    }
+    let ml = s128_neg_lo(lo);
+    let mh = s128_neg_hi(hi, lo);
+    u128_divmod(mh, ml, d, mut out);
+    let mut qh = out[0];
+    let mut ql = out[1];
+    let rem = out[2];
+    if rem != 0 {
+        let nl = s128_add_lo(ql, 1);
+        qh = s128_add_hi(qh, ql, 0, 1);
+        ql = nl;
+    }
+    out[0] = s128_neg_hi(qh, ql);
+    out[1] = s128_neg_lo(ql);
+}
+
+// Exact signed ceiling division `ceil(x / d) = -floor((-x) / d)` for `d > 0`, `d <= 10^9`.
+fn s128_ceil_div(hi: u64, lo: u64, d: u64, mut out: Vec<u64>) {
+    let nl = s128_neg_lo(lo);
+    let nh = s128_neg_hi(hi, lo);
+    s128_floor_div(nh, nl, d, mut out);
+    let qh = out[0];
+    let ql = out[1];
+    out[0] = s128_neg_hi(qh, ql);
+    out[1] = s128_neg_lo(ql);
+}
+
+// Signed 64-bit coefficient helpers (stored as two's complement `u64`).
+fn sc_is_neg(v: u64) -> bool { (v >> 63) != 0 }
+fn sc_abs(v: u64) -> u64 { if sc_is_neg(v) { 0 -% v } else { v } }
+fn sc_neg(v: u64) -> u64 { 0 -% v }
+fn sc_div_pos(v: u64, d: u64) -> u64 {
+    if sc_is_neg(v) {
+        return 0 -% ((0 -% v) / d);
+    }
+    v / d
+}
+fn smt_gcd(a0: u64, b0: u64) -> u64 {
+    let mut a = a0;
+    let mut b = b0;
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
 }
 
 // S-expression lexer helpers.
@@ -227,8 +326,8 @@ fn smt_parse_u128_hi(s: str, start: u64, end: u64) -> u64 {
 // Kinds:
 //   1 BoolLit(na=0/1)           type=0
 //   2 IntLit(na=hi, nb=lo)      type=1
-//   3 IntVar(na=var_id)         type=1
-//   4 BoolVar(na=var_id)        type=0
+//   3 IntVar(na=dense_vid 0..7) type=1
+//   4 BoolVar(na=dense_bid 0..7) type=0
 //   5 Not(na)                   type=0
 //   6 And(na, nb)               type=0
 //   7 Or(na, nb)                type=0
@@ -243,6 +342,11 @@ fn smt_parse_u128_hi(s: str, start: u64, end: u64) -> u64 {
 //  16 IteInt(na, nb, nc)        type=1
 //  17 Add(na, nb)               type=1
 //  18 Sub(na, nb)               type=1
+//  19 MulConst(na=expr, nb=k)   type=1 (k is signed i64 stored as u64, |k| <= 1024)
+//  20 OptNone                   type=2
+//  21 OptSome(na=int_node)      type=2
+//  22 OptVal(na=opt_node)       type=1 (symbolic or unwrapped value)
+//  23 OptIsSome(na=opt_node)    type=0
 fn smt_add_node(
     mut nk: Vec<u64>, mut nt: Vec<u64>, mut na: Vec<u64>, mut nb: Vec<u64>, mut nc: Vec<u64>,
     k: u64, t: u64, a: u64, b: u64, c: u64
@@ -269,8 +373,30 @@ fn smt_slice_eq_at(s: str, a_s: u64, a_e: u64, b_s: u64, b_e: u64) -> bool {
     true
 }
 
+// Extract small signed constant k (|k| <= 1024) from an IntLit node; returns 0 if not small lit,
+// else writes k to `out_k[0]` and returns 1.
+fn smt_small_lit(nk: Vec<u64>, na: Vec<u64>, nb: Vec<u64>, id: u64, mut out_k: Vec<u64>) -> bool {
+    if nk[id] != 2 { return false; }
+    let hi = na[id];
+    let lo = nb[id];
+    if hi == 0 && lo <= 1024 {
+        out_k[0] = lo;
+        return true;
+    }
+    if hi == 18446744073709551615 && lo >= (0 -% 1024) {
+        out_k[0] = lo;
+        return true;
+    }
+    false
+}
+
 // Parse one SMT-LIB2 expression starting at `cur[0]` (updated in place).
-// Returns 1-based node id, or 0 if unsupported (triggers external Z3 fallback).
+// `used` layout (size 20):
+//   [0] = int_var_count (0..8)
+//   [1] = bool_var_count (0..8)
+//   [2] = overflow/unsupported flag
+//   [3..11] = bool var original ids
+//   [11..19] = int var original ids
 fn smt_parse_expr(
     s: str,
     mut cur: Vec<u64>,
@@ -325,11 +451,6 @@ fn smt_parse_expr(
         if !found || entry == 0 {
             return 0;
         }
-        // Encoding in env_v:
-        //   0 = unsupported symbol
-        //   1..=999999 = let-bound node id
-        //   1000000 + var_id = declared IntVar
-        //   2000000 + var_id = declared BoolVar
         if entry < 1000000 {
             return entry;
         }
@@ -338,18 +459,24 @@ fn smt_parse_expr(
         }
         if entry < 2000000 {
             let vid = entry - 1000000;
-            // Record referenced IntVar in `used[0]`.
-            if used[0] == 0 {
-                used[0] = vid + 1;
-            } else if used[0] != vid + 1 {
-                // More than 1 IntVar referenced -> bail out to Z3.
+            // Map referenced IntVar to dense index 0..7 using `used[11..19]`.
+            let mut ii: u64 = 0;
+            let icnt = used[0];
+            while ii < icnt {
+                if used[11 + ii] == vid {
+                    return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 3, 1, ii, 0, 0);
+                }
+                ii += 1;
+            }
+            if icnt >= 8 {
                 used[2] = 1;
                 return 0;
             }
-            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 3, 1, 0, 0, 0);
+            used[11 + icnt] = vid;
+            used[0] = icnt + 1;
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 3, 1, icnt, 0, 0);
         }
         let bvid = entry - 2000000;
-        // Map referenced BoolVar to dense index 0..5 using `used[3..9]`.
         let mut bi: u64 = 0;
         let bcnt = used[1];
         while bi < bcnt {
@@ -358,7 +485,7 @@ fn smt_parse_expr(
             }
             bi += 1;
         }
-        if bcnt >= 6 {
+        if bcnt >= 8 {
             used[2] = 1;
             return 0;
         }
@@ -369,11 +496,67 @@ fn smt_parse_expr(
 
     // List `(op arg1 ...)`
     let op_s = smt_skip_ws(s, p + 1);
-    if op_s >= n || s.byte_at_or(op_s, 0) == 40 || s.byte_at_or(op_s, 0) == 41 {
+    if op_s >= n || s.byte_at_or(op_s, 0) == 41 {
+        return 0;
+    }
+    // Compound operator head: `((_ is (some ...)) arg)` or `((as none (Opt Int)))`
+    if s.byte_at_or(op_s, 0) == 40 {
+        let h_op_s = smt_skip_ws(s, op_s + 1);
+        let h_op_e = smt_tok_end(s, h_op_s);
+        if s.slice_eq(h_op_s, h_op_e, "_") {
+            let is_s = smt_skip_ws(s, h_op_e);
+            let is_e = smt_tok_end(s, is_s);
+            if s.slice_eq(is_s, is_e, "is") {
+                let ctor_s = smt_skip_ws(s, is_e);
+                let mut is_some_test = false;
+                let mut is_none_test = false;
+                if ctor_s < n && s.byte_at_or(ctor_s, 0) == 40 {
+                    let cn_s = smt_skip_ws(s, ctor_s + 1);
+                    let cn_e = smt_tok_end(s, cn_s);
+                    if s.slice_eq(cn_s, cn_e, "some") { is_some_test = true; }
+                    else if s.slice_eq(cn_s, cn_e, "none") { is_none_test = true; }
+                } else {
+                    let cn_e = smt_tok_end(s, ctor_s);
+                    if s.slice_eq(ctor_s, cn_e, "some") { is_some_test = true; }
+                    else if s.slice_eq(ctor_s, cn_e, "none") { is_none_test = true; }
+                }
+                if is_some_test || is_none_test {
+                    cur[0] = smt_skip_sexp(s, op_s);
+                    let arg = smt_parse_expr(s, mut cur, mut nk, mut nt, mut na, mut nb, mut nc, mut env_s, mut env_e, mut env_v, fn_p, fn_b, mut used, depth + 1);
+                    if arg == 0 || nt[arg] != 2 { return 0; }
+                    let rp = smt_skip_ws(s, cur[0]);
+                    if rp >= n || s.byte_at_or(rp, 0) != 41 { return 0; }
+                    cur[0] = rp + 1;
+                    let mut res_b: u64 = 0;
+                    if nk[arg] == 21 {
+                        res_b = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 1, 0, if is_some_test { 1 } else { 0 }, 0, 0);
+                    } else if nk[arg] == 20 {
+                        res_b = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 1, 0, if is_none_test { 1 } else { 0 }, 0, 0);
+                    } else {
+                        return 0;
+                    }
+                    return res_b;
+                }
+            }
+        }
         return 0;
     }
     let op_e = smt_tok_end(s, op_s);
     cur[0] = op_e;
+
+    // `(as none (Opt Int))`
+    if s.slice_eq(op_s, op_e, "as") {
+        let cs = smt_skip_ws(s, cur[0]);
+        let ce = smt_tok_end(s, cs);
+        if s.slice_eq(cs, ce, "none") {
+            let after_ty = smt_skip_sexp(s, ce);
+            let rp = smt_skip_ws(s, after_ty);
+            if rp >= n || s.byte_at_or(rp, 0) != 41 { return 0; }
+            cur[0] = rp + 1;
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 20, 2, 0, 0, 0);
+        }
+        return 0;
+    }
 
     // `(let ((v1 e1) (v2 e2) ...) body)`
     if s.slice_eq(op_s, op_e, "let") {
@@ -444,19 +627,33 @@ fn smt_parse_expr(
 
     if s.slice_eq(op_s, op_e, "not") {
         if argc != 1 || nt[args[0]] != 0 { return 0; }
+        if nk[args[0]] == 1 {
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 1, 0, if na[args[0]] == 0 { 1 } else { 0 }, 0, 0);
+        }
         return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 5, 0, args[0], 0, 0);
     }
     if s.slice_eq(op_s, op_e, "and") {
         if argc == 0 {
             return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 1, 0, 1, 0, 0);
         }
-        if nt[args[0]] != 0 { return 0; }
-        let mut acc = args[0];
-        let mut i: u64 = 1;
+        let mut acc: u64 = 0;
+        let mut i: u64 = 0;
         while i < argc {
-            if nt[args[i]] != 0 { return 0; }
-            acc = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 6, 0, acc, args[i], 0);
+            let a = args[i];
+            if nt[a] != 0 { return 0; }
+            if nk[a] == 1 {
+                if na[a] == 0 {
+                    return a;
+                }
+            } else if acc == 0 {
+                acc = a;
+            } else {
+                acc = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 6, 0, acc, a, 0);
+            }
             i += 1;
+        }
+        if acc == 0 {
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 1, 0, 1, 0, 0);
         }
         return acc;
     }
@@ -464,13 +661,24 @@ fn smt_parse_expr(
         if argc == 0 {
             return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 1, 0, 0, 0, 0);
         }
-        if nt[args[0]] != 0 { return 0; }
-        let mut acc = args[0];
-        let mut i: u64 = 1;
+        let mut acc: u64 = 0;
+        let mut i: u64 = 0;
         while i < argc {
-            if nt[args[i]] != 0 { return 0; }
-            acc = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 7, 0, acc, args[i], 0);
+            let a = args[i];
+            if nt[a] != 0 { return 0; }
+            if nk[a] == 1 {
+                if na[a] != 0 {
+                    return a;
+                }
+            } else if acc == 0 {
+                acc = a;
+            } else {
+                acc = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 7, 0, acc, a, 0);
+            }
             i += 1;
+        }
+        if acc == 0 {
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 1, 0, 0, 0, 0);
         }
         return acc;
     }
@@ -481,8 +689,17 @@ fn smt_parse_expr(
         let mut i = argc - 1;
         while i > 0 {
             i -= 1;
-            if nt[args[i]] != 0 { return 0; }
-            acc = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 8, 0, args[i], acc, 0);
+            let a = args[i];
+            if nt[a] != 0 { return 0; }
+            if nk[a] == 1 && na[a] == 0 {
+                acc = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 1, 0, 1, 0, 0);
+            } else if nk[acc] == 1 && na[acc] != 0 {
+                // `a => true` is `true`
+            } else if nk[a] == 1 && na[a] != 0 {
+                // `true => acc` is `acc`
+            } else {
+                acc = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 8, 0, a, acc, 0);
+            }
         }
         return acc;
     }
@@ -534,10 +751,16 @@ fn smt_parse_expr(
     }
     if s.slice_eq(op_s, op_e, "ite") {
         if argc != 3 || nt[args[0]] != 0 || nt[args[1]] != nt[args[2]] { return 0; }
+        if nk[args[0]] == 1 {
+            return if na[args[0]] != 0 { args[1] } else { args[2] };
+        }
         if nt[args[1]] == 0 {
             return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 15, 0, args[0], args[1], args[2]);
         }
-        return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 16, 1, args[0], args[1], args[2]);
+        if nt[args[1]] == 1 {
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 16, 1, args[0], args[1], args[2]);
+        }
+        return 0;
     }
     if s.slice_eq(op_s, op_e, "+") {
         if argc < 1 || nt[args[0]] != 1 { return 0; }
@@ -564,6 +787,32 @@ fn smt_parse_expr(
             i += 1;
         }
         return acc;
+    }
+    if s.slice_eq(op_s, op_e, "some") {
+        if argc != 1 || nt[args[0]] != 1 { return 0; }
+        return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 21, 2, args[0], 0, 0);
+    }
+    if s.slice_eq(op_s, op_e, "oval") {
+        if argc != 1 || nt[args[0]] != 2 { return 0; }
+        if nk[args[0]] == 21 {
+            return na[args[0]];
+        }
+        if nk[args[0]] == 20 {
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 2, 1, 0, 0, 0);
+        }
+        return 0;
+    }
+    if s.slice_eq(op_s, op_e, "*") {
+        if argc != 2 || nt[args[0]] != 1 || nt[args[1]] != 1 { return 0; }
+        let mut kv: Vec<u64> = [];
+        kv.push(0);
+        if smt_small_lit(nk, na, nb, args[0], mut kv) {
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 19, 1, args[1], kv[0], 0);
+        }
+        if smt_small_lit(nk, na, nb, args[1], mut kv) {
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 19, 1, args[0], kv[0], 0);
+        }
+        return 0;
     }
     // Check if `op` is a `define-fun` macro (`entry >= 3000000`), and expand its body inline!
     let mut fi_e = env_s.len();
@@ -614,26 +863,11 @@ fn smt_parse_expr(
     0
 }
 
-fn smt_push_pt(mut pts_hi: Vec<u64>, mut pts_lo: Vec<u64>, hi: u64, lo: u64) {
-    let mut i: u64 = 0;
-    while i < pts_hi.len() {
-        if pts_hi[i] == hi && pts_lo[i] == lo { return; }
-        i += 1;
-    }
-    pts_hi.push(hi);
-    pts_lo.push(lo);
-}
-
-fn smt_push_pt_neighbors(mut pts_hi: Vec<u64>, mut pts_lo: Vec<u64>, hi: u64, lo: u64) {
-    smt_push_pt(mut pts_hi, mut pts_lo, s128_sub_hi(hi, lo, 0, 1), s128_sub_lo(lo, 1));
-    smt_push_pt(mut pts_hi, mut pts_lo, hi, lo);
-    smt_push_pt(mut pts_hi, mut pts_lo, s128_add_hi(hi, lo, 0, 1), s128_add_lo(lo, 1));
-}
-
-// Forward-evaluate all DAG nodes `1..n` for a concrete `(x_hi, x_lo, bmask)`.
-fn smt_eval_dag(
+// Forward-evaluate all DAG nodes `1..root` for concrete multi-variable Int assignment
+// `(xv_hi[0..8], xv_lo[0..8])` and Boolean mask `bmask`.
+fn smt_eval_dag_multi(
     nk: Vec<u64>, na: Vec<u64>, nb: Vec<u64>, nc: Vec<u64>,
-    root: u64, x_hi: u64, x_lo: u64, bmask: u64,
+    root: u64, xv_hi: Vec<u64>, xv_lo: Vec<u64>, bmask: u64,
     mut v_hi: Vec<u64>, mut v_lo: Vec<u64>
 ) -> bool {
     let mut i: u64 = 1;
@@ -645,8 +879,9 @@ fn smt_eval_dag(
             v_hi[i] = na[i];
             v_lo[i] = nb[i];
         } else if k == 3 {
-            v_hi[i] = x_hi;
-            v_lo[i] = x_lo;
+            let vid = na[i];
+            v_hi[i] = xv_hi[vid];
+            v_lo[i] = xv_lo[vid];
         } else if k == 4 {
             v_lo[i] = (bmask >> na[i]) & 1;
         } else if k == 5 {
@@ -688,22 +923,42 @@ fn smt_eval_dag(
             let a = na[i]; let b = nb[i];
             v_hi[i] = s128_sub_hi(v_hi[a], v_lo[a], v_hi[b], v_lo[b]);
             v_lo[i] = s128_sub_lo(v_lo[a], v_lo[b]);
+        } else if k == 19 {
+            let a = na[i]; let c = nb[i];
+            v_hi[i] = s128_mul_i64_hi(v_hi[a], v_lo[a], c);
+            v_lo[i] = s128_mul_i64_lo(v_hi[a], v_lo[a], c);
         }
         i += 1;
     }
     v_lo[root] != 0
 }
 
-// Compute affine representation `slope * x + offset` for each `Int` node when possible
-// (unit-slope `slope in {-1, 0, +1}`, no `IteInt`). Returns true if every Int comparison
-// yields exact critical breakpoints in `(pts_hi, pts_lo)`.
+// ----------------------------------------------------------------------------
+// Fast 0/1-Variable Exact Sweep (zero overhead for 1D self-host proofs!)
+// ----------------------------------------------------------------------------
+
+fn smt_push_pt(mut pts_hi: Vec<u64>, mut pts_lo: Vec<u64>, hi: u64, lo: u64) {
+    let mut i: u64 = 0;
+    while i < pts_hi.len() {
+        if pts_hi[i] == hi && pts_lo[i] == lo { return; }
+        i += 1;
+    }
+    pts_hi.push(hi);
+    pts_lo.push(lo);
+}
+
+fn smt_push_pt_neighbors(mut pts_hi: Vec<u64>, mut pts_lo: Vec<u64>, hi: u64, lo: u64) {
+    smt_push_pt(mut pts_hi, mut pts_lo, s128_sub_hi(hi, lo, 0, 1), s128_sub_lo(lo, 1));
+    smt_push_pt(mut pts_hi, mut pts_lo, hi, lo);
+    smt_push_pt(mut pts_hi, mut pts_lo, s128_add_hi(hi, lo, 0, 1), s128_add_lo(lo, 1));
+}
+
 fn smt_collect_breakpoints(
-    nk: Vec<u64>, nt: Vec<u64>, na: Vec<u64>, nb: Vec<u64>,
+    nk: Vec<u64>, na: Vec<u64>, nb: Vec<u64>,
     root: u64,
     mut pts_hi: Vec<u64>, mut pts_lo: Vec<u64>
 ) -> bool {
     let n = root + 1;
-    // slope encoded as: 0 = -1, 1 = 0, 2 = +1
     let mut sl: Vec<u64> = [];
     let mut oh: Vec<u64> = [];
     let mut ol: Vec<u64> = [];
@@ -725,8 +980,7 @@ fn smt_collect_breakpoints(
             sl[i] = 2;
             oh[i] = 0;
             ol[i] = 0;
-        } else if k == 16 {
-            // IteInt: bail out to Z3 to preserve 100% soundness without branch-product blowup.
+        } else if k == 16 || k == 19 {
             return false;
         } else if k == 17 {
             let a = na[i]; let b = nb[i];
@@ -743,23 +997,18 @@ fn smt_collect_breakpoints(
             oh[i] = s128_sub_hi(oh[a], ol[a], oh[b], ol[b]);
             ol[i] = s128_sub_lo(ol[a], ol[b]);
         } else if k >= 10 && k <= 14 {
-            // Comparison: (sl[a]-1)*x + off[a] <op> (sl[b]-1)*x + off[b]
-            // => ds * x <op> (off[b] - off[a]), where ds in {-2, -1, 0, +1, +2}.
             let a = na[i]; let b = nb[i];
             let sa = sl[a]; let sb = sl[b];
             if sa != sb {
                 let dh = s128_sub_hi(oh[b], ol[b], oh[a], ol[a]);
                 let dl = s128_sub_lo(ol[b], ol[a]);
                 if (sa == 2 && sb == 1) || (sa == 1 && sb == 0) {
-                    // ds = +1: x0 = diff
                     smt_push_pt_neighbors(mut pts_hi, mut pts_lo, dh, dl);
                 } else if (sa == 0 && sb == 1) || (sa == 1 && sb == 2) {
-                    // ds = -1: x0 = -diff
                     let nh = s128_neg_hi(dh, dl);
                     let nl = s128_neg_lo(dl);
                     smt_push_pt_neighbors(mut pts_hi, mut pts_lo, nh, nl);
                 } else {
-                    // |ds| == 2: exact arithmetic right shift by 1 gives floor(diff/2), neighbors cover exact boundary!
                     let mut qh = dh;
                     let mut ql = dl;
                     if sa == 0 && sb == 2 {
@@ -778,6 +1027,889 @@ fn smt_collect_breakpoints(
         i += 1;
     }
     true
+}
+
+// ----------------------------------------------------------------------------
+// Multi-Variable QF_LIA Engine (Fourier-Motzkin + Unit Substitution +
+// Exact Integer GCD Tightening + Verified Integer Back-Substitution)
+// ----------------------------------------------------------------------------
+
+// Flatten an Int DAG node into linear form `sum(lin[0..8] * x_j) + (lin[8], lin[9])`
+// under current `ite_pick` choices (`0=undecided, 1=then, 2=else`).
+// Returns:
+//   0 = success (linear form written to `lin[0..10]`)
+//   1 = overflow / unsupported (caller must return UNKNOWN=2)
+//   id >= 2 = needs branch split on `IteInt` node `id`!
+fn smt_linearize_int(
+    nk: Vec<u64>, na: Vec<u64>, nb: Vec<u64>, nc: Vec<u64>,
+    id: u64, ite_pick: Vec<u64>,
+    mut lin: Vec<u64>, depth: u64
+) -> u64 {
+    if depth > 96 { return 1; }
+    let k = nk[id];
+    if k == 2 {
+        let mut j: u64 = 0;
+        while j < 8 { lin[j] = 0; j += 1; }
+        lin[8] = na[id];
+        lin[9] = nb[id];
+        return 0;
+    }
+    if k == 3 {
+        let mut j: u64 = 0;
+        while j < 8 { lin[j] = 0; j += 1; }
+        lin[na[id]] = 1;
+        lin[8] = 0;
+        lin[9] = 0;
+        return 0;
+    }
+    if k == 16 {
+        let pick = ite_pick[id];
+        if pick == 0 {
+            return id;
+        }
+        let target = if pick == 1 { nb[id] } else { nc[id] };
+        return smt_linearize_int(nk, na, nb, nc, target, ite_pick, mut lin, depth + 1);
+    }
+    if k == 17 || k == 18 {
+        let r1 = smt_linearize_int(nk, na, nb, nc, na[id], ite_pick, mut lin, depth + 1);
+        if r1 != 0 { return r1; }
+        let mut rhs: Vec<u64> = [];
+        let mut j: u64 = 0;
+        while j < 10 { rhs.push(0); j += 1; }
+        let r2 = smt_linearize_int(nk, na, nb, nc, nb[id], ite_pick, mut rhs, depth + 1);
+        if r2 != 0 { return r2; }
+        if !s128_safe_mul(lin[8]) || !s128_safe_mul(rhs[8]) { return 1; }
+        j = 0;
+        while j < 8 {
+            let v = if k == 17 { lin[j] +% rhs[j] } else { lin[j] -% rhs[j] };
+            if sc_abs(v) > 1000000000 { return 1; }
+            lin[j] = v;
+            j += 1;
+        }
+        if k == 17 {
+            let nl = s128_add_lo(lin[9], rhs[9]);
+            lin[8] = s128_add_hi(lin[8], lin[9], rhs[8], rhs[9]);
+            lin[9] = nl;
+        } else {
+            let nl = s128_sub_lo(lin[9], rhs[9]);
+            lin[8] = s128_sub_hi(lin[8], lin[9], rhs[8], rhs[9]);
+            lin[9] = nl;
+        }
+        return 0;
+    }
+    if k == 19 {
+        let r1 = smt_linearize_int(nk, na, nb, nc, na[id], ite_pick, mut lin, depth + 1);
+        if r1 != 0 { return r1; }
+        let c = nb[id];
+        if !s128_safe_mul(lin[8]) { return 1; }
+        let mut j: u64 = 0;
+        while j < 8 {
+            let a = lin[j];
+            let am = sc_abs(a);
+            let cm = sc_abs(c);
+            if am > 1000000 || cm > 1024 { return 1; }
+            let mut prod = am * cm;
+            if sc_is_neg(a) != sc_is_neg(c) { prod = sc_neg(prod); }
+            lin[j] = prod;
+            j += 1;
+        }
+        let nl = s128_mul_i64_lo(lin[8], lin[9], c);
+        lin[8] = s128_mul_i64_hi(lin[8], lin[9], c);
+        lin[9] = nl;
+        return 0;
+    }
+    1
+}
+
+// Append a normalized inequality `sum(row[0..8]*x_j) <= (bh, bl)` to `(coeffs, rhs_hi, rhs_lo)`
+// starting at `lvl_start`, applying GCD tightening and deduplication.
+// Returns: 0 = ok, 1 = immediate UNSAT (0 <= negative), 2 = overflow/limit exceeded.
+fn fm_push_row(
+    mut coeffs: Vec<u64>, mut rhs_hi: Vec<u64>, mut rhs_lo: Vec<u64>,
+    lvl_start: u64, row: Vec<u64>, bh0: u64, bl0: u64, mut div_out: Vec<u64>
+) -> u64 {
+    let mut g: u64 = 0;
+    let mut j: u64 = 0;
+    while j < 8 {
+        let a = sc_abs(row[j]);
+        if a > 1000000000 { return 2; }
+        if a != 0 {
+            g = if g == 0 { a } else { smt_gcd(g, a) };
+        }
+        j += 1;
+    }
+    if g == 0 {
+        if s128_is_neg(bh0) { return 1; }
+        return 0;
+    }
+    let mut bh = bh0;
+    let mut bl = bl0;
+    let mut nr: Vec<u64> = [];
+    j = 0;
+    while j < 8 {
+        if g > 1 {
+            nr.push(sc_div_pos(row[j], g));
+        } else {
+            nr.push(row[j]);
+        }
+        j += 1;
+    }
+    if g > 1 {
+        s128_floor_div(bh, bl, g, mut div_out);
+        bh = div_out[0];
+        bl = div_out[1];
+    }
+    // Check for duplicate or opposite-direction contradiction among existing rows in this level.
+    let nrows = rhs_hi.len();
+    let mut r = lvl_start;
+    while r < nrows {
+        let base = r * 8;
+        let mut same = true;
+        let mut opp = true;
+        j = 0;
+        while j < 8 {
+            let e = coeffs[base + j];
+            if e != nr[j] { same = false; }
+            if e != sc_neg(nr[j]) { opp = false; }
+            j += 1;
+        }
+        if same {
+            if s128_lt(bh, bl, rhs_hi[r], rhs_lo[r]) {
+                rhs_hi[r] = bh;
+                rhs_lo[r] = bl;
+            }
+            return 0;
+        }
+        if opp {
+            // `a*x <= b1` and `-a*x <= b2` => `0 <= b1 + b2`. If `b1 + b2 < 0`, UNSAT!
+            let sh = s128_add_hi(rhs_hi[r], rhs_lo[r], bh, bl);
+            if s128_is_neg(sh) { return 1; }
+        }
+        r += 1;
+    }
+    if nrows - lvl_start >= 160 { return 2; }
+    j = 0;
+    while j < 8 {
+        coeffs.push(nr[j]);
+        j += 1;
+    }
+    rhs_hi.push(bh);
+    rhs_lo.push(bl);
+    0
+}
+
+// Solve a conjunction of linear integer inequalities `sum(a_ij * x_j) <= b_i` over `nvars` (<= 8) vars.
+// Returns:
+//   0 = provably UNSAT over Z
+//   1 = concrete integer solution found and written into `(sol_hi[0..8], sol_lo[0..8])`
+//   2 = unknown (limit/overflow/fractional gap -> fall back to Z3)
+fn smt_solve_lia_leaf(
+    init_coeffs: Vec<u64>, init_bh: Vec<u64>, init_bl: Vec<u64>,
+    nvars: u64,
+    mut sol_hi: Vec<u64>, mut sol_lo: Vec<u64>
+) -> u64 {
+    let mut coeffs: Vec<u64> = [];
+    let mut rhs_hi: Vec<u64> = [];
+    let mut rhs_lo: Vec<u64> = [];
+    let mut div_out: Vec<u64> = [];
+    div_out.push(0); div_out.push(0); div_out.push(0);
+    let mut tmp_row: Vec<u64> = [];
+    let mut ti: u64 = 0;
+    while ti < 8 { tmp_row.push(0); ti += 1; }
+
+    let m0 = init_bh.len();
+    let mut i: u64 = 0;
+    while i < m0 {
+        let mut j: u64 = 0;
+        while j < 8 { tmp_row[j] = init_coeffs[i * 8 + j]; j += 1; }
+        let st = fm_push_row(mut coeffs, mut rhs_hi, mut rhs_lo, 0, tmp_row, init_bh[i], init_bl[i], mut div_out);
+        if st == 1 { return 0; }
+        if st == 2 { return 2; }
+        i += 1;
+    }
+
+    // Elimination stack frames: `(lvl_start, lvl_end, elim_var)`.
+    let mut st_lo: Vec<u64> = [];
+    let mut st_hi: Vec<u64> = [];
+    let mut st_var: Vec<u64> = [];
+    let mut eliminated: Vec<u64> = [];
+    i = 0;
+    while i < 8 { eliminated.push(0); i += 1; }
+
+    let mut cur_lo: u64 = 0;
+    let mut rem_vars = nvars;
+    while rem_vars > 0 {
+        let cur_hi = rhs_hi.len();
+        // Pick best active variable to eliminate:
+        //   - Prefer a variable with a unit equality (`x = linear_expr`, zero blowup!)
+        //   - Otherwise minimize `pos_cnt * neg_cnt`!
+        let mut best_v: u64 = 8;
+        let mut best_cost: u64 = 999999999;
+        let mut best_eq_p: u64 = 0;
+        let mut best_eq_n: u64 = 0;
+        let mut best_is_eq = false;
+
+        let mut v: u64 = 0;
+        while v < nvars {
+            if eliminated[v] == 0 {
+                let mut pc: u64 = 0;
+                let mut nc: u64 = 0;
+                let mut eq_p: u64 = 0;
+                let mut eq_n: u64 = 0;
+                let mut has_eq = false;
+                let mut r = cur_lo;
+                while r < cur_hi {
+                    let c = coeffs[r * 8 + v];
+                    if c != 0 {
+                        if sc_is_neg(c) { nc += 1; } else { pc += 1; }
+                    }
+                    r += 1;
+                }
+                // Check for a unit equality pair on `v`: row r1 with `c == 1`, row r2 with `c == -1`,
+                // all other coeffs negated, and `b1 + b2 == 0`.
+                if pc > 0 && nc > 0 {
+                    let mut r1 = cur_lo;
+                    while r1 < cur_hi && !has_eq {
+                        if coeffs[r1 * 8 + v] == 1 {
+                            let mut r2 = cur_lo;
+                            while r2 < cur_hi && !has_eq {
+                                if coeffs[r2 * 8 + v] == sc_neg(1) {
+                                    let sh = s128_add_hi(rhs_hi[r1], rhs_lo[r1], rhs_hi[r2], rhs_lo[r2]);
+                                    let sl = s128_add_lo(rhs_lo[r1], rhs_lo[r2]);
+                                    if sh == 0 && sl == 0 {
+                                        let mut match_all = true;
+                                        let mut j: u64 = 0;
+                                        while j < 8 {
+                                            if coeffs[r1 * 8 + j] != sc_neg(coeffs[r2 * 8 + j]) {
+                                                match_all = false;
+                                                break;
+                                            }
+                                            j += 1;
+                                        }
+                                        if match_all {
+                                            has_eq = true;
+                                            eq_p = r1;
+                                            eq_n = r2;
+                                        }
+                                    }
+                                }
+                                r2 += 1;
+                            }
+                        }
+                        r1 += 1;
+                    }
+                }
+                if has_eq {
+                    best_v = v;
+                    best_is_eq = true;
+                    best_eq_p = eq_p;
+                    best_eq_n = eq_n;
+                    break;
+                }
+                let cost = pc * nc;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_v = v;
+                }
+            }
+            v += 1;
+        }
+        if best_v >= nvars { break; }
+
+        st_lo.push(cur_lo);
+        st_hi.push(cur_hi);
+        st_var.push(best_v);
+        eliminated[best_v] = 1;
+        rem_vars -= 1;
+
+        let next_lo = rhs_hi.len();
+        if best_is_eq {
+            // Fast exact substitution using `x_v = rhs[eq_p] - sum_{j != v} coeffs[eq_p, j] * x_j`!
+            let ep_base = best_eq_p * 8;
+            let ep_bh = rhs_hi[best_eq_p];
+            let ep_bl = rhs_lo[best_eq_p];
+            if !s128_safe_mul(ep_bh) { return 2; }
+            let mut r = cur_lo;
+            while r < cur_hi {
+                if r != best_eq_p && r != best_eq_n {
+                    let rb = r * 8;
+                    let cv = coeffs[rb + best_v];
+                    if cv == 0 {
+                        let mut j: u64 = 0;
+                        while j < 8 { tmp_row[j] = coeffs[rb + j]; j += 1; }
+                        let st = fm_push_row(mut coeffs, mut rhs_hi, mut rhs_lo, next_lo, tmp_row, rhs_hi[r], rhs_lo[r], mut div_out);
+                        if st == 1 { return 0; }
+                        if st == 2 { return 2; }
+                    } else {
+                        if !s128_safe_mul(rhs_hi[r]) || sc_abs(cv) > 1000000 { return 2; }
+                        // Substitute `cv * x_v` using `cv * (ep_b - sum_{j!=v} ep_a_j * x_j)`:
+                        // New row: `(a_j - cv * ep_a_j) * x_j <= b_r - cv * ep_b`.
+                        let mut j: u64 = 0;
+                        while j < 8 {
+                            if j == best_v {
+                                tmp_row[j] = 0;
+                            } else {
+                                let ej = coeffs[ep_base + j];
+                                let am = sc_abs(cv);
+                                let em = sc_abs(ej);
+                                if em > 1000000 { return 2; }
+                                let mut prod = am * em;
+                                if prod > 1000000000 { return 2; }
+                                if sc_is_neg(cv) != sc_is_neg(ej) { prod = sc_neg(prod); }
+                                let nv = coeffs[rb + j] -% prod;
+                                if sc_abs(nv) > 1000000000 { return 2; }
+                                tmp_row[j] = nv;
+                            }
+                            j += 1;
+                        }
+                        let ml = s128_mul_i64_lo(ep_bh, ep_bl, cv);
+                        let mh = s128_mul_i64_hi(ep_bh, ep_bl, cv);
+                        let nbl = s128_sub_lo(rhs_lo[r], ml);
+                        let nbh = s128_sub_hi(rhs_hi[r], rhs_lo[r], mh, ml);
+                        let st = fm_push_row(mut coeffs, mut rhs_hi, mut rhs_lo, next_lo, tmp_row, nbh, nbl, mut div_out);
+                        if st == 1 { return 0; }
+                        if st == 2 { return 2; }
+                    }
+                }
+                r += 1;
+            }
+        } else {
+            // Standard Fourier-Motzkin elimination on `best_v`:
+            // 1. Copy rows with coeff[best_v] == 0.
+            let mut r = cur_lo;
+            while r < cur_hi {
+                if coeffs[r * 8 + best_v] == 0 {
+                    let mut j: u64 = 0;
+                    while j < 8 { tmp_row[j] = coeffs[r * 8 + j]; j += 1; }
+                    let st = fm_push_row(mut coeffs, mut rhs_hi, mut rhs_lo, next_lo, tmp_row, rhs_hi[r], rhs_lo[r], mut div_out);
+                    if st == 1 { return 0; }
+                    if st == 2 { return 2; }
+                }
+                r += 1;
+            }
+            // 2. Pair each positive row `rp` with each negative row `rn`.
+            let mut rp = cur_lo;
+            while rp < cur_hi {
+                let cp = coeffs[rp * 8 + best_v];
+                if cp != 0 && !sc_is_neg(cp) {
+                    if !s128_safe_mul(rhs_hi[rp]) || cp > 1000000 { return 2; }
+                    let mut rn = cur_lo;
+                    while rn < cur_hi {
+                        let cn = coeffs[rn * 8 + best_v];
+                        if cn != 0 && sc_is_neg(cn) {
+                            let acn = sc_abs(cn);
+                            if !s128_safe_mul(rhs_hi[rn]) || acn > 1000000 { return 2; }
+                            let gpn = smt_gcd(cp, acn);
+                            let mp = acn / gpn;
+                            let mn = cp / gpn;
+                            if mp > 1000000 || mn > 1000000 { return 2; }
+                            let mut j: u64 = 0;
+                            while j < 8 {
+                                if j == best_v {
+                                    tmp_row[j] = 0;
+                                } else {
+                                    let ap = coeffs[rp * 8 + j];
+                                    let an = coeffs[rn * 8 + j];
+                                    if sc_abs(ap) > 1000000 || sc_abs(an) > 1000000 { return 2; }
+                                    let mut t1 = sc_abs(ap) * mp;
+                                    if sc_is_neg(ap) { t1 = sc_neg(t1); }
+                                    let mut t2 = sc_abs(an) * mn;
+                                    if sc_is_neg(an) { t2 = sc_neg(t2); }
+                                    let s_v = t1 +% t2;
+                                    if sc_abs(s_v) > 1000000000 { return 2; }
+                                    tmp_row[j] = s_v;
+                                }
+                                j += 1;
+                            }
+                            let p1l = s128_mul_small_lo(rhs_hi[rp], rhs_lo[rp], mp);
+                            let p1h = s128_mul_small_hi(rhs_hi[rp], rhs_lo[rp], mp);
+                            let p2l = s128_mul_small_lo(rhs_hi[rn], rhs_lo[rn], mn);
+                            let p2h = s128_mul_small_hi(rhs_hi[rn], rhs_lo[rn], mn);
+                            let nbl = s128_add_lo(p1l, p2l);
+                            let nbh = s128_add_hi(p1h, p1l, p2h, p2l);
+                            let st = fm_push_row(mut coeffs, mut rhs_hi, mut rhs_lo, next_lo, tmp_row, nbh, nbl, mut div_out);
+                            if st == 1 { return 0; }
+                            if st == 2 { return 2; }
+                        }
+                        rn += 1;
+                    }
+                }
+                rp += 1;
+            }
+        }
+        cur_lo = next_lo;
+        if rhs_hi.len() > 2048 { return 2; }
+    }
+
+    // Back-substitute concrete integer values from the top of the elimination stack down!
+    i = 0;
+    while i < 8 { sol_hi[i] = 0; sol_lo[i] = 0; i += 1; }
+    let mut sp = st_var.len();
+    while sp > 0 {
+        sp -= 1;
+        let v = st_var[sp];
+        let lo_r = st_lo[sp];
+        let hi_r = st_hi[sp];
+        let mut has_lb = false;
+        let mut lb_h: u64 = 0;
+        let mut lb_l: u64 = 0;
+        let mut has_ub = false;
+        let mut ub_h: u64 = 0;
+        let mut ub_l: u64 = 0;
+
+        let mut r = lo_r;
+        while r < hi_r {
+            let cv = coeffs[r * 8 + v];
+            if cv != 0 {
+                // Compute `rem = rhs[r] - sum_{j != v} coeffs[r, j] * sol[j]`
+                let mut rh = rhs_hi[r];
+                let mut rl = rhs_lo[r];
+                let mut j: u64 = 0;
+                while j < nvars {
+                    if j != v {
+                        let cj = coeffs[r * 8 + j];
+                        if cj != 0 {
+                            if !s128_safe_mul(sol_hi[j]) { return 2; }
+                            let pl = s128_mul_i64_lo(sol_hi[j], sol_lo[j], cj);
+                            let ph = s128_mul_i64_hi(sol_hi[j], sol_lo[j], cj);
+                            let nl = s128_sub_lo(rl, pl);
+                            rh = s128_sub_hi(rh, rl, ph, pl);
+                            rl = nl;
+                        }
+                    }
+                    j += 1;
+                }
+                if !sc_is_neg(cv) {
+                    // cv * x_v <= rem  =>  x_v <= floor(rem / cv)
+                    s128_floor_div(rh, rl, cv, mut div_out);
+                    let bh = div_out[0];
+                    let bl = div_out[1];
+                    if !has_ub || s128_lt(bh, bl, ub_h, ub_l) {
+                        has_ub = true;
+                        ub_h = bh;
+                        ub_l = bl;
+                    }
+                } else {
+                    // -acv * x_v <= rem  =>  x_v >= ceil(-rem / acv)
+                    let acv = sc_abs(cv);
+                    let nrl = s128_neg_lo(rl);
+                    let nrh = s128_neg_hi(rh, rl);
+                    s128_ceil_div(nrh, nrl, acv, mut div_out);
+                    let ah = div_out[0];
+                    let al = div_out[1];
+                    if !has_lb || s128_lt(lb_h, lb_l, ah, al) {
+                        has_lb = true;
+                        lb_h = ah;
+                        lb_l = al;
+                    }
+                }
+            }
+            r += 1;
+        }
+        if has_lb && has_ub && s128_lt(ub_h, ub_l, lb_h, lb_l) {
+            // Rational feasible but no integer in this slice -> defer to Z3!
+            return 2;
+        }
+        // Pick cleanest integer in [lb, ub]: prefer 0 if allowed, else lb, else ub!
+        let mut pick_h: u64 = 0;
+        let mut pick_l: u64 = 0;
+        let zero_ok = (!has_lb || !s128_lt(0, 0, lb_h, lb_l)) && (!has_ub || !s128_lt(ub_h, ub_l, 0, 0));
+        if !zero_ok {
+            if has_lb {
+                pick_h = lb_h;
+                pick_l = lb_l;
+            } else if has_ub {
+                pick_h = ub_h;
+                pick_l = ub_l;
+            }
+        }
+        sol_hi[v] = pick_h;
+        sol_lo[v] = pick_l;
+    }
+    1
+}
+
+// Push linear inequality `lin <= 0` (i.e. `sum(lin[0..8]*x_j) <= -const`) onto leaf stack.
+// Performs immediate duplicate & opposite-inequality contradiction pruning (`a*x <= b1 && -a*x <= b2` with `b1+b2 < 0`).
+// Returns true if consistent, false if immediately contradictory.
+fn tab_push_le_zero(
+    mut l_coeffs: Vec<u64>, mut l_bh: Vec<u64>, mut l_bl: Vec<u64>,
+    lin: Vec<u64>, extra_c: u64
+) -> bool {
+    let cl = s128_add_lo(lin[9], extra_c);
+    let ch = s128_add_hi(lin[8], lin[9], 0, extra_c);
+    let bl = s128_neg_lo(cl);
+    let bh = s128_neg_hi(ch, cl);
+    let mut all_z = true;
+    let mut j: u64 = 0;
+    while j < 8 {
+        if lin[j] != 0 { all_z = false; }
+        j += 1;
+    }
+    if all_z {
+        return !s128_is_neg(bh);
+    }
+    // Check existing inequalities on the current branch for immediate contradiction or redundancy.
+    let m = l_bh.len();
+    let mut r: u64 = 0;
+    while r < m {
+        let base = r * 8;
+        let mut same = true;
+        let mut opp = true;
+        j = 0;
+        while j < 8 {
+            let e = l_coeffs[base + j];
+            if e != lin[j] { same = false; }
+            if e != sc_neg(lin[j]) { opp = false; }
+            j += 1;
+        }
+        if same && !s128_lt(bh, bl, l_bh[r], l_bl[r]) {
+            // Existing inequality is already at least as tight.
+            return true;
+        }
+        if opp {
+            let sh = s128_add_hi(l_bh[r], l_bl[r], bh, bl);
+            if s128_is_neg(sh) { return false; }
+        }
+        r += 1;
+    }
+    j = 0;
+    while j < 8 { l_coeffs.push(lin[j]); j += 1; }
+    l_bh.push(bh);
+    l_bl.push(bl);
+    true
+}
+
+// Recursive semantic tableau over Boolean + `IteInt` structure with leaf QF_LIA solver.
+// Returns: 0 = UNSAT, 1 = verified SAT, 2 = UNKNOWN (budget/overflow/fractional gap).
+fn smt_tableau(
+    nk: Vec<u64>, na: Vec<u64>, nb: Vec<u64>, nc: Vec<u64>,
+    root: u64, nvars: u64, nbools: u64,
+    mut wl_node: Vec<u64>, mut wl_pol: Vec<u64>,
+    mut b_val: Vec<u64>, mut ite_pick: Vec<u64>,
+    mut l_coeffs: Vec<u64>, mut l_bh: Vec<u64>, mut l_bl: Vec<u64>,
+    mut budget: Vec<u64>,
+    mut sol_hi: Vec<u64>, mut sol_lo: Vec<u64>,
+    mut eval_hi: Vec<u64>, mut eval_lo: Vec<u64>,
+    depth: u64
+) -> u64 {
+    if budget[0] == 0 || depth > 128 { return 2; }
+    budget[0] -= 1;
+
+    let saved_wl = wl_node.len();
+    let saved_lc = l_bh.len();
+    let mut saved_b: Vec<u64> = [];
+    let mut bi: u64 = 0;
+    while bi < 8 { saved_b.push(b_val[bi]); bi += 1; }
+
+    let mut ret_code: u64 = 0;
+    let mut done = false;
+
+    while !done && wl_node.len() > 0 {
+        let idx = wl_node.len() - 1;
+        let id = wl_node[idx];
+        let pol = wl_pol[idx];
+        let _p1 = wl_node.pop();
+        let _p2 = wl_pol.pop();
+        let k = nk[id];
+
+        if k == 1 {
+            if na[id] != pol { ret_code = 0; done = true; }
+        } else if k == 4 {
+            let bv = na[id];
+            let want = if pol != 0 { 2 } else { 1 };
+            if b_val[bv] == 0 {
+                b_val[bv] = want;
+            } else if b_val[bv] != want {
+                ret_code = 0;
+                done = true;
+            }
+        } else if k == 5 {
+            wl_node.push(na[id]);
+            wl_pol.push(if pol == 0 { 1 } else { 0 });
+        } else if k == 6 {
+            if pol != 0 {
+                wl_node.push(nb[id]); wl_pol.push(1);
+                wl_node.push(na[id]); wl_pol.push(1);
+            } else {
+                // Branch: (na=0) OR (na=1 && nb=0)
+                let snap_w = wl_node.len();
+                let mut w_a_n: Vec<u64> = [];
+                let mut w_a_p: Vec<u64> = [];
+                let mut wi: u64 = 0;
+                while wi < snap_w { w_a_n.push(wl_node[wi]); w_a_p.push(wl_pol[wi]); wi += 1; }
+                wl_node.push(na[id]); wl_pol.push(0);
+                let r1 = smt_tableau(nk, na, nb, nc, root, nvars, nbools, mut wl_node, mut wl_pol, mut b_val, mut ite_pick, mut l_coeffs, mut l_bh, mut l_bl, mut budget, mut sol_hi, mut sol_lo, mut eval_hi, mut eval_lo, depth + 1);
+                if r1 != 0 { ret_code = r1; done = true; }
+                else {
+                    wl_node.clear(); wl_pol.clear();
+                    wi = 0;
+                    while wi < snap_w { wl_node.push(w_a_n[wi]); wl_pol.push(w_a_p[wi]); wi += 1; }
+                    wl_node.push(nb[id]); wl_pol.push(0);
+                    wl_node.push(na[id]); wl_pol.push(1);
+                }
+            }
+        } else if k == 7 {
+            if pol == 0 {
+                wl_node.push(nb[id]); wl_pol.push(0);
+                wl_node.push(na[id]); wl_pol.push(0);
+            } else {
+                let snap_w = wl_node.len();
+                let mut w_a_n: Vec<u64> = [];
+                let mut w_a_p: Vec<u64> = [];
+                let mut wi: u64 = 0;
+                while wi < snap_w { w_a_n.push(wl_node[wi]); w_a_p.push(wl_pol[wi]); wi += 1; }
+                wl_node.push(na[id]); wl_pol.push(1);
+                let r1 = smt_tableau(nk, na, nb, nc, root, nvars, nbools, mut wl_node, mut wl_pol, mut b_val, mut ite_pick, mut l_coeffs, mut l_bh, mut l_bl, mut budget, mut sol_hi, mut sol_lo, mut eval_hi, mut eval_lo, depth + 1);
+                if r1 != 0 { ret_code = r1; done = true; }
+                else {
+                    wl_node.clear(); wl_pol.clear();
+                    wi = 0;
+                    while wi < snap_w { wl_node.push(w_a_n[wi]); wl_pol.push(w_a_p[wi]); wi += 1; }
+                    wl_node.push(nb[id]); wl_pol.push(1);
+                    wl_node.push(na[id]); wl_pol.push(0);
+                }
+            }
+        } else if k == 8 {
+            if pol == 0 {
+                // not(a => b)  <=>  a && !b
+                wl_node.push(nb[id]); wl_pol.push(0);
+                wl_node.push(na[id]); wl_pol.push(1);
+            } else {
+                // a => b  <=>  !a || (a && b)
+                let snap_w = wl_node.len();
+                let mut w_a_n: Vec<u64> = [];
+                let mut w_a_p: Vec<u64> = [];
+                let mut wi: u64 = 0;
+                while wi < snap_w { w_a_n.push(wl_node[wi]); w_a_p.push(wl_pol[wi]); wi += 1; }
+                wl_node.push(na[id]); wl_pol.push(0);
+                let r1 = smt_tableau(nk, na, nb, nc, root, nvars, nbools, mut wl_node, mut wl_pol, mut b_val, mut ite_pick, mut l_coeffs, mut l_bh, mut l_bl, mut budget, mut sol_hi, mut sol_lo, mut eval_hi, mut eval_lo, depth + 1);
+                if r1 != 0 { ret_code = r1; done = true; }
+                else {
+                    wl_node.clear(); wl_pol.clear();
+                    wi = 0;
+                    while wi < snap_w { wl_node.push(w_a_n[wi]); wl_pol.push(w_a_p[wi]); wi += 1; }
+                    wl_node.push(nb[id]); wl_pol.push(1);
+                    wl_node.push(na[id]); wl_pol.push(1);
+                }
+            }
+        } else if k == 9 {
+            let snap_w = wl_node.len();
+            let mut w_a_n: Vec<u64> = [];
+            let mut w_a_p: Vec<u64> = [];
+            let mut wi: u64 = 0;
+            while wi < snap_w { w_a_n.push(wl_node[wi]); w_a_p.push(wl_pol[wi]); wi += 1; }
+            wl_node.push(nb[id]); wl_pol.push(pol);
+            wl_node.push(na[id]); wl_pol.push(1);
+            let r1 = smt_tableau(nk, na, nb, nc, root, nvars, nbools, mut wl_node, mut wl_pol, mut b_val, mut ite_pick, mut l_coeffs, mut l_bh, mut l_bl, mut budget, mut sol_hi, mut sol_lo, mut eval_hi, mut eval_lo, depth + 1);
+            if r1 != 0 { ret_code = r1; done = true; }
+            else {
+                wl_node.clear(); wl_pol.clear();
+                wi = 0;
+                while wi < snap_w { wl_node.push(w_a_n[wi]); wl_pol.push(w_a_p[wi]); wi += 1; }
+                wl_node.push(nb[id]); wl_pol.push(if pol == 0 { 1 } else { 0 });
+                wl_node.push(na[id]); wl_pol.push(0);
+            }
+        } else if k == 15 {
+            // IteBool(na=cond, nb=then, nc=else)
+            let snap_w = wl_node.len();
+            let mut w_a_n: Vec<u64> = [];
+            let mut w_a_p: Vec<u64> = [];
+            let mut wi: u64 = 0;
+            while wi < snap_w { w_a_n.push(wl_node[wi]); w_a_p.push(wl_pol[wi]); wi += 1; }
+            wl_node.push(nb[id]); wl_pol.push(pol);
+            wl_node.push(na[id]); wl_pol.push(1);
+            let r1 = smt_tableau(nk, na, nb, nc, root, nvars, nbools, mut wl_node, mut wl_pol, mut b_val, mut ite_pick, mut l_coeffs, mut l_bh, mut l_bl, mut budget, mut sol_hi, mut sol_lo, mut eval_hi, mut eval_lo, depth + 1);
+            if r1 != 0 { ret_code = r1; done = true; }
+            else {
+                wl_node.clear(); wl_pol.clear();
+                wi = 0;
+                while wi < snap_w { wl_node.push(w_a_n[wi]); wl_pol.push(w_a_p[wi]); wi += 1; }
+                wl_node.push(nc[id]); wl_pol.push(pol);
+                wl_node.push(na[id]); wl_pol.push(0);
+            }
+        } else if k >= 10 && k <= 14 {
+            // Integer comparison `(a op b)` with truth polarity `pol`.
+            let mut la: Vec<u64> = [];
+            let mut lb: Vec<u64> = [];
+            let mut li: u64 = 0;
+            while li < 10 { la.push(0); lb.push(0); li += 1; }
+            let ra = smt_linearize_int(nk, na, nb, nc, na[id], ite_pick, mut la, 0);
+            let rb = if ra == 0 { smt_linearize_int(nk, na, nb, nc, nb[id], ite_pick, mut lb, 0) } else { 0 };
+            if ra == 1 || rb == 1 {
+                ret_code = 2;
+                done = true;
+            } else if ra >= 2 || rb >= 2 {
+                // Split on undecided `IteInt` node!
+                let ite_id = if ra >= 2 { ra } else { rb };
+                let snap_w = wl_node.len();
+                let mut w_a_n: Vec<u64> = [];
+                let mut w_a_p: Vec<u64> = [];
+                let mut wi: u64 = 0;
+                while wi < snap_w { w_a_n.push(wl_node[wi]); w_a_p.push(wl_pol[wi]); wi += 1; }
+                ite_pick[ite_id] = 1;
+                wl_node.push(id); wl_pol.push(pol);
+                wl_node.push(na[ite_id]); wl_pol.push(1);
+                let r1 = smt_tableau(nk, na, nb, nc, root, nvars, nbools, mut wl_node, mut wl_pol, mut b_val, mut ite_pick, mut l_coeffs, mut l_bh, mut l_bl, mut budget, mut sol_hi, mut sol_lo, mut eval_hi, mut eval_lo, depth + 1);
+                if r1 != 0 {
+                    ite_pick[ite_id] = 0;
+                    ret_code = r1;
+                    done = true;
+                } else {
+                    wl_node.clear(); wl_pol.clear();
+                    wi = 0;
+                    while wi < snap_w { wl_node.push(w_a_n[wi]); wl_pol.push(w_a_p[wi]); wi += 1; }
+                    ite_pick[ite_id] = 2;
+                    wl_node.push(id); wl_pol.push(pol);
+                    wl_node.push(na[ite_id]); wl_pol.push(0);
+                    let r2 = smt_tableau(nk, na, nb, nc, root, nvars, nbools, mut wl_node, mut wl_pol, mut b_val, mut ite_pick, mut l_coeffs, mut l_bh, mut l_bl, mut budget, mut sol_hi, mut sol_lo, mut eval_hi, mut eval_lo, depth + 1);
+                    ite_pick[ite_id] = 0;
+                    ret_code = r2;
+                    done = true;
+                }
+            } else {
+                // Both `la` and `lb` are pure linear forms! Compute `diff = la - lb` and `ndiff = lb - la`.
+                if !s128_safe_mul(la[8]) || !s128_safe_mul(lb[8]) {
+                    ret_code = 2;
+                    done = true;
+                } else {
+                    let mut diff: Vec<u64> = [];
+                    let mut ndiff: Vec<u64> = [];
+                    let mut ok_d = true;
+                    let mut j: u64 = 0;
+                    while j < 8 {
+                        let d = la[j] -% lb[j];
+                        if sc_abs(d) > 1000000000 { ok_d = false; }
+                        diff.push(d);
+                        ndiff.push(sc_neg(d));
+                        j += 1;
+                    }
+                    let dl = s128_sub_lo(la[9], lb[9]);
+                    let dh = s128_sub_hi(la[8], la[9], lb[8], lb[9]);
+                    diff.push(dh); diff.push(dl);
+                    ndiff.push(s128_neg_hi(dh, dl)); ndiff.push(s128_neg_lo(dl));
+
+                    if !ok_d {
+                        ret_code = 2;
+                        done = true;
+                    } else if k == 10 {
+                        // EqInt(a, b)
+                        if pol != 0 {
+                            if !tab_push_le_zero(mut l_coeffs, mut l_bh, mut l_bl, diff, 0)
+                                || !tab_push_le_zero(mut l_coeffs, mut l_bh, mut l_bl, ndiff, 0)
+                            {
+                                ret_code = 0;
+                                done = true;
+                            }
+                        } else {
+                            // a != b <=> (a < b) || (b < a)
+                            let snap_w = wl_node.len();
+                            let snap_lc = l_bh.len();
+                            let mut w_a_n: Vec<u64> = [];
+                            let mut w_a_p: Vec<u64> = [];
+                            let mut wi: u64 = 0;
+                            while wi < snap_w { w_a_n.push(wl_node[wi]); w_a_p.push(wl_pol[wi]); wi += 1; }
+                            let mut r1: u64 = 0;
+                            if tab_push_le_zero(mut l_coeffs, mut l_bh, mut l_bl, diff, 1) {
+                                r1 = smt_tableau(nk, na, nb, nc, root, nvars, nbools, mut wl_node, mut wl_pol, mut b_val, mut ite_pick, mut l_coeffs, mut l_bh, mut l_bl, mut budget, mut sol_hi, mut sol_lo, mut eval_hi, mut eval_lo, depth + 1);
+                            }
+                            while l_bh.len() > snap_lc {
+                                let _x1 = l_bh.pop();
+                                let _x2 = l_bl.pop();
+                                let mut kj: u64 = 0;
+                                while kj < 8 { let _x3 = l_coeffs.pop(); kj += 1; }
+                            }
+                            if r1 != 0 {
+                                ret_code = r1;
+                                done = true;
+                            } else {
+                                wl_node.clear(); wl_pol.clear();
+                                wi = 0;
+                                while wi < snap_w { wl_node.push(w_a_n[wi]); wl_pol.push(w_a_p[wi]); wi += 1; }
+                                if !tab_push_le_zero(mut l_coeffs, mut l_bh, mut l_bl, ndiff, 1) {
+                                    ret_code = 0;
+                                    done = true;
+                                }
+                            }
+                        }
+                    } else if k == 11 {
+                        // Lt: pol=1 => diff + 1 <= 0; pol=0 => ndiff <= 0
+                        let ok_p = if pol != 0 {
+                            tab_push_le_zero(mut l_coeffs, mut l_bh, mut l_bl, diff, 1)
+                        } else {
+                            tab_push_le_zero(mut l_coeffs, mut l_bh, mut l_bl, ndiff, 0)
+                        };
+                        if !ok_p { ret_code = 0; done = true; }
+                    } else if k == 12 {
+                        // Le: pol=1 => diff <= 0; pol=0 => ndiff + 1 <= 0
+                        let ok_p = if pol != 0 {
+                            tab_push_le_zero(mut l_coeffs, mut l_bh, mut l_bl, diff, 0)
+                        } else {
+                            tab_push_le_zero(mut l_coeffs, mut l_bh, mut l_bl, ndiff, 1)
+                        };
+                        if !ok_p { ret_code = 0; done = true; }
+                    } else if k == 13 {
+                        // Gt: pol=1 => ndiff + 1 <= 0; pol=0 => diff <= 0
+                        let ok_p = if pol != 0 {
+                            tab_push_le_zero(mut l_coeffs, mut l_bh, mut l_bl, ndiff, 1)
+                        } else {
+                            tab_push_le_zero(mut l_coeffs, mut l_bh, mut l_bl, diff, 0)
+                        };
+                        if !ok_p { ret_code = 0; done = true; }
+                    } else {
+                        // Ge (k == 14): pol=1 => ndiff <= 0; pol=0 => diff + 1 <= 0
+                        let ok_p = if pol != 0 {
+                            tab_push_le_zero(mut l_coeffs, mut l_bh, mut l_bl, ndiff, 0)
+                        } else {
+                            tab_push_le_zero(mut l_coeffs, mut l_bh, mut l_bl, diff, 1)
+                        };
+                        if !ok_p { ret_code = 0; done = true; }
+                    }
+                }
+            }
+        } else {
+            ret_code = 2;
+            done = true;
+        }
+    }
+
+    if !done {
+        // Leaf reached: solve the conjunction of linear integer inequalities!
+        let lia_res = smt_solve_lia_leaf(l_coeffs, l_bh, l_bl, nvars, mut sol_hi, mut sol_lo);
+        if lia_res == 0 {
+            ret_code = 0;
+        } else if lia_res == 2 {
+            ret_code = 2;
+        } else {
+            // Verify concrete integer + boolean assignment directly against the original DAG!
+            let mut bmask: u64 = 0;
+            let mut bbi: u64 = 0;
+            while bbi < nbools {
+                if b_val[bbi] == 2 { bmask |= 1 << bbi; }
+                bbi += 1;
+            }
+            if smt_eval_dag_multi(nk, na, nb, nc, root, sol_hi, sol_lo, bmask, mut eval_hi, mut eval_lo) {
+                ret_code = 1;
+            } else {
+                ret_code = 2;
+            }
+        }
+    }
+
+    // Restore mutable branch state cleanly before returning.
+    while l_bh.len() > saved_lc {
+        let _x1 = l_bh.pop();
+        let _x2 = l_bl.pop();
+        let mut kj: u64 = 0;
+        while kj < 8 { let _x3 = l_coeffs.pop(); kj += 1; }
+    }
+    bi = 0;
+    while bi < 8 { b_val[bi] = saved_b[bi]; bi += 1; }
+    while wl_node.len() > saved_wl {
+        let _p1 = wl_node.pop();
+        let _p2 = wl_pol.pop();
+    }
+    ret_code
 }
 
 // Attempts to decide an SMT-LIB2 script in pure Axiom.
@@ -800,10 +1932,10 @@ pub fn smt_try_solve(script: str) -> u64 {
     let mut env_v: Vec<u64> = [];
     let mut fn_p: Vec<u64> = [];
     let mut fn_b: Vec<u64> = [];
-    // used: [0] = (1 + int_var_id) or 0, [1] = bool_var_count, [2] = overflow/unsupported flag, [3..9] = bool var ids
+    // used: [0]=int_cnt, [1]=bool_cnt, [2]=overflow_flag, [3..11]=bool_ids, [11..19]=int_ids
     let mut used: Vec<u64> = [];
     let mut ui: u64 = 0;
-    while ui < 12 { used.push(0); ui += 1; }
+    while ui < 20 { used.push(0); ui += 1; }
     let mut cur: Vec<u64> = [];
     cur.push(0);
 
@@ -886,9 +2018,8 @@ pub fn smt_try_solve(script: str) -> u64 {
     if !saw_check { return 2; }
     if root == 0 { return 1; }
 
-    let has_int = used[0] != 0;
+    let icnt = used[0];
     let bcnt = used[1];
-    let masks: u64 = 1 << bcnt;
 
     let mut v_hi: Vec<u64> = [];
     let mut v_lo: Vec<u64> = [];
@@ -898,11 +2029,17 @@ pub fn smt_try_solve(script: str) -> u64 {
         v_lo.push(0);
         vi += 1;
     }
+    let mut xv_hi: Vec<u64> = [];
+    let mut xv_lo: Vec<u64> = [];
+    vi = 0;
+    while vi < 8 { xv_hi.push(0); xv_lo.push(0); vi += 1; }
 
-    if !has_int {
+    // Fast path 1: pure Boolean (0 Int vars, <= 6 Bool vars).
+    if icnt == 0 && bcnt <= 6 {
+        let masks: u64 = 1 << bcnt;
         let mut bm: u64 = 0;
         while bm < masks {
-            if smt_eval_dag(nk, na, nb, nc, root, 0, 0, bm, mut v_hi, mut v_lo) {
+            if smt_eval_dag_multi(nk, na, nb, nc, root, xv_hi, xv_lo, bm, mut v_hi, mut v_lo) {
                 return 1;
             }
             bm += 1;
@@ -910,55 +2047,76 @@ pub fn smt_try_solve(script: str) -> u64 {
         return 0;
     }
 
-    let mut pts_hi: Vec<u64> = [];
-    let mut pts_lo: Vec<u64> = [];
-    smt_push_pt(mut pts_hi, mut pts_lo, 0, 0);
-    if !smt_collect_breakpoints(nk, nt, na, nb, root, mut pts_hi, mut pts_lo) {
-        return 2;
-    }
-    // Add lower and upper sentinels strictly beyond all breakpoints to cover (-inf, min) and (max, +inf).
-    let mut min_h = pts_hi[0];
-    let mut min_l = pts_lo[0];
-    let mut max_h = pts_hi[0];
-    let mut max_l = pts_lo[0];
-    let mut pi: u64 = 1;
-    while pi < pts_hi.len() {
-        if s128_lt(pts_hi[pi], pts_lo[pi], min_h, min_l) {
-            min_h = pts_hi[pi];
-            min_l = pts_lo[pi];
-        }
-        if s128_lt(max_h, max_l, pts_hi[pi], pts_lo[pi]) {
-            max_h = pts_hi[pi];
-            max_l = pts_lo[pi];
-        }
-        pi += 1;
-    }
-    smt_push_pt(mut pts_hi, mut pts_lo, s128_sub_hi(min_h, min_l, 0, 2), s128_sub_lo(min_l, 2));
-    smt_push_pt(mut pts_hi, mut pts_lo, s128_add_hi(max_h, max_l, 0, 2), s128_add_lo(max_l, 2));
-
-    // Guard total work so pathological formulas gracefully defer to Z3.
-    if pts_hi.len() * masks > 16384 {
-        return 2;
-    }
-
-    pi = 0;
-    while pi < pts_hi.len() {
-        let xh = pts_hi[pi];
-        let xl = pts_lo[pi];
-        let mut bm: u64 = 0;
-        while bm < masks {
-            if smt_eval_dag(nk, na, nb, nc, root, xh, xl, bm, mut v_hi, mut v_lo) {
-                return 1;
+    // Fast path 2: 1-variable unit-slope QF_LIA (0-overhead exact sweep for compiler contracts).
+    if icnt == 1 && bcnt <= 6 {
+        let mut pts_hi: Vec<u64> = [];
+        let mut pts_lo: Vec<u64> = [];
+        smt_push_pt(mut pts_hi, mut pts_lo, 0, 0);
+        if smt_collect_breakpoints(nk, na, nb, root, mut pts_hi, mut pts_lo) {
+            let mut min_h = pts_hi[0];
+            let mut min_l = pts_lo[0];
+            let mut max_h = pts_hi[0];
+            let mut max_l = pts_lo[0];
+            let mut pi: u64 = 1;
+            while pi < pts_hi.len() {
+                if s128_lt(pts_hi[pi], pts_lo[pi], min_h, min_l) {
+                    min_h = pts_hi[pi];
+                    min_l = pts_lo[pi];
+                }
+                if s128_lt(max_h, max_l, pts_hi[pi], pts_lo[pi]) {
+                    max_h = pts_hi[pi];
+                    max_l = pts_lo[pi];
+                }
+                pi += 1;
             }
-            bm += 1;
+            smt_push_pt(mut pts_hi, mut pts_lo, s128_sub_hi(min_h, min_l, 0, 2), s128_sub_lo(min_l, 2));
+            smt_push_pt(mut pts_hi, mut pts_lo, s128_add_hi(max_h, max_l, 0, 2), s128_add_lo(max_l, 2));
+            let masks: u64 = 1 << bcnt;
+            if pts_hi.len() * masks <= 16384 {
+                pi = 0;
+                while pi < pts_hi.len() {
+                    xv_hi[0] = pts_hi[pi];
+                    xv_lo[0] = pts_lo[pi];
+                    let mut bm: u64 = 0;
+                    while bm < masks {
+                        if smt_eval_dag_multi(nk, na, nb, nc, root, xv_hi, xv_lo, bm, mut v_hi, mut v_lo) {
+                            return 1;
+                        }
+                        bm += 1;
+                    }
+                    pi += 1;
+                }
+                return 0;
+            }
         }
-        pi += 1;
     }
-    0
+
+    // General path: Multi-variable QF_LIA + Bool + ITE tableau with Fourier-Motzkin & model check!
+    let mut wl_node: Vec<u64> = [];
+    let mut wl_pol: Vec<u64> = [];
+    wl_node.push(root);
+    wl_pol.push(1);
+    let mut b_val: Vec<u64> = [];
+    vi = 0;
+    while vi < 8 { b_val.push(0); vi += 1; }
+    let mut ite_pick: Vec<u64> = [];
+    vi = 0;
+    while vi <= root { ite_pick.push(0); vi += 1; }
+    let mut l_coeffs: Vec<u64> = [];
+    let mut l_bh: Vec<u64> = [];
+    let mut l_bl: Vec<u64> = [];
+    let mut budget: Vec<u64> = [];
+    budget.push(2048);
+    smt_tableau(
+        nk, na, nb, nc, root, icnt, bcnt,
+        mut wl_node, mut wl_pol, mut b_val, mut ite_pick,
+        mut l_coeffs, mut l_bh, mut l_bl, mut budget,
+        mut xv_hi, mut xv_lo, mut v_hi, mut v_lo, 0
+    )
 }
 
-// Primary entry point for `boot_prover.ax`: decides simple/1D obligations locally in
-// pure Axiom with ZERO external `z3` calls, and falls back to `z3` for general formulas.
+// Primary entry point for `boot_prover.ax`: decides QF_LIA + Bool + ITE obligations locally in
+// pure Axiom with ZERO external `z3` calls, and falls back to `z3` for quantified/array/nonlinear formulas.
 pub fn smt_check_buf() -> u64
     uses { Io, Out }
 {

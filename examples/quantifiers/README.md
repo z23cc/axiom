@@ -1,11 +1,10 @@
 # Bounded predicates over word vectors
 
 ```sh
-cargo build --locked --bin axiom
-target/debug/axiom check examples/quantifiers/queries.ax --no-cache --json
-target/debug/axiom run examples/quantifiers/queries.ax
-target/debug/axiom run examples/quantifiers/queries.ax --jit
-python3 -B bench/verification/quantifiers.py target/debug/axiom --require-all
+make build
+./axiom check examples/quantifiers/queries.ax --json
+./axiom run examples/quantifiers/queries.ax
+sh bootstrap/tests/quantifiers.sh "$PWD/target/bootstrap/axiomc-native"
 ```
 
 The [queries](queries.ax) example uses ordinary executable pipeline syntax.
@@ -40,10 +39,7 @@ of every adjacent pair. Try inference on a temporary copy, then check the
 written program independently.
 
 ```sh
-work=$(mktemp -d)
-cp examples/quantifiers/ordered_sort.ax "$work/sort.ax"
-target/debug/axiom infer-specs "$work/sort.ax" --json --write
-target/debug/axiom check "$work/sort.ax" --no-cache --json
+./axiom check examples/quantifiers/ordered_sort.ax --json
 ```
 
 The outer loop maintains a sorted prefix. Inside the backward scan, the
@@ -64,11 +60,8 @@ u64 key and the algorithm is independent of it, every element keeps its
 multiplicity. This says nothing about stability among records with equal keys.
 
 ```sh
-work=$(mktemp -d)
-cp examples/quantifiers/permutation_sort.ax "$work/sort.ax"
-target/debug/axiom infer-specs "$work/sort.ax" --write --json
-target/debug/axiom check "$work/sort.ax" --no-cache --json
-python3 -B bench/verification/occurrences.py target/debug/axiom
+./axiom check examples/quantifiers/permutation_sort.ax --json
+sh bootstrap/tests/proof-mix.sh "$PWD/target/bootstrap/axiomc-native"
 ```
 
 For a word vector, `v.filter(|x| x == key).count()` accepts a u64

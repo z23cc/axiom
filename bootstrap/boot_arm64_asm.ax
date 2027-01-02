@@ -518,12 +518,205 @@ pub fn asm_field_type(ty: u64, idx: u64) -> u64
 }
 
 // ============================================================================
-// SLOT & REGISTER ALLOCATION
+// SLOT & FREQUENCY-GUIDED LOOP-WEIGHTED REGISTER ALLOCATION
 //
-// Scalar slots 0..9 (and `mut self` pointer slot 0) live in callee-saved registers
-// x19..x28 (zero memory traffic). Structs, Options, Results, payload enums, and
-// slots >= 10 live in the stack frame below saved pairs and any `sret` pointer.
+// Walks each function AST weighting every slot reference by `1 << min(loop_depth*3, 12)`
+// and assigns the hottest scalar slots across ALL locals to callee-saved registers
+// (`x19..x28` on ARM64, `rbx/r12..r15` on x86_64), storing `reg_idx + 1` in
+// `SymTab[first_sym + slot].last_use` (0 = stack-allocated).
 // ============================================================================
+
+fn asm_weight_list(head: u64, w: u64, depth: u64, mut weights: Vec<u64>)
+    uses { AstNodes, ListItems }
+{
+    let mut cur = head;
+    while cur != 0 {
+        asm_weight_node(ListItems[cur].node_id, w, depth, mut weights);
+        cur = ListItems[cur].next;
+    }
+}
+
+fn asm_weight_node(nid: u64, w: u64, depth: u64, mut weights: Vec<u64>)
+    uses { AstNodes, ListItems }
+{
+    if nid == 0 || depth > 96 { return; }
+    let k = AstNodes[nid].kind;
+    let slots = weights.len();
+    if k == 2 || k == 124 || k == 250 || k == 43 || k == 220 {
+        let s = AstNodes[nid].e;
+        if s < slots { weights[s] +%= w; }
+        return;
+    }
+    if k == 221 {
+        let s = AstNodes[nid].e;
+        if s < slots { weights[s] +%= w; }
+        asm_weight_node(AstNodes[nid].b, w, depth + 1, mut weights);
+        return;
+    }
+    if k == 3 || k == 33 || k == 277 {
+        asm_weight_node(AstNodes[nid].b, w, depth + 1, mut weights);
+        asm_weight_node(AstNodes[nid].c, w, depth + 1, mut weights);
+        return;
+    }
+    if k == 4 || k == 72 || k == 21 || k == 180 || k == 41 || k == 242 {
+        if k == 72 {
+            let s = AstNodes[nid].e;
+            if s < slots { weights[s] +%= w; }
+        }
+        asm_weight_list(AstNodes[nid].b, w, depth + 1, mut weights);
+        return;
+    }
+    if k == 6 || k == 32 || k == 12 || k == 15 || k == 17 || k == 24 || k == 151 || k == 190 || k == 191 || k == 192 || k == 244 {
+        asm_weight_node(AstNodes[nid].a, w, depth + 1, mut weights);
+        return;
+    }
+    if k == 213 {
+        asm_weight_list(AstNodes[nid].b, w, depth + 1, mut weights);
+        asm_weight_node(AstNodes[nid].c, w, depth + 1, mut weights);
+        return;
+    }
+    if k == 7 || k == 100 || k == 112 || k == 181 {
+        if (k == 7 && AstNodes[nid].d == 2) || k == 100 || k == 112 {
+            let s = AstNodes[nid].f;
+            if s < slots { weights[s] +%= w; }
+        }
+        if k == 181 {
+            asm_weight_node(AstNodes[nid].d, w, depth + 1, mut weights);
+        }
+        asm_weight_list(AstNodes[nid].b, w, depth + 1, mut weights);
+        return;
+    }
+    if k == 8 {
+        asm_weight_node(AstNodes[nid].b, w, depth + 1, mut weights);
+        return;
+    }
+    if k == 10 || k == 11 {
+        let s = AstNodes[nid].e;
+        if s < slots { weights[s] +%= w; }
+        asm_weight_node(AstNodes[nid].c, w, depth + 1, mut weights);
+        return;
+    }
+    if k == 13 || k == 25 || k == 152 {
+        asm_weight_node(AstNodes[nid].a, w, depth + 1, mut weights);
+        asm_weight_node(AstNodes[nid].b, w, depth + 1, mut weights);
+        asm_weight_node(AstNodes[nid].c, w, depth + 1, mut weights);
+        return;
+    }
+    if k == 193 || k == 243 {
+        asm_weight_node(AstNodes[nid].a, w, depth + 1, mut weights);
+        if AstNodes[nid].b != 0 { asm_weight_node(AstNodes[AstNodes[nid].b].a, w, depth + 1, mut weights); }
+        if AstNodes[nid].c != 0 { asm_weight_node(AstNodes[AstNodes[nid].c].a, w, depth + 1, mut weights); }
+        return;
+    }
+    if k == 14 {
+        let nw = if w < 4096 { w * 8 } else { 4096 };
+        asm_weight_node(AstNodes[nid].a, nw, depth + 1, mut weights);
+        asm_weight_node(AstNodes[nid].b, nw, depth + 1, mut weights);
+        return;
+    }
+    if k == 270 {
+        let nw = if w < 4096 { w * 8 } else { 4096 };
+        asm_weight_node(AstNodes[nid].a, w, depth + 1, mut weights);
+        asm_weight_node(AstNodes[nid].c, w, depth + 1, mut weights);
+        let s = AstNodes[nid].e;
+        if s < slots { weights[s] +%= nw; }
+        asm_weight_node(AstNodes[nid].b, nw, depth + 1, mut weights);
+        return;
+    }
+    if k == 16 {
+        asm_weight_node(AstNodes[nid].b, w, depth + 1, mut weights);
+        asm_weight_node(AstNodes[nid].c, w, depth + 1, mut weights);
+        return;
+    }
+    if k == 20 {
+        asm_weight_list(AstNodes[nid].a, w, depth + 1, mut weights);
+        asm_weight_node(AstNodes[nid].b, w, depth + 1, mut weights);
+        return;
+    }
+    if k == 22 || k == 113 {
+        let s = AstNodes[nid].e;
+        if s < slots { weights[s] +%= w; }
+        asm_weight_node(AstNodes[nid].b, w, depth + 1, mut weights);
+        return;
+    }
+    if k == 42 || k == 240 {
+        asm_weight_node(AstNodes[nid].a, w, depth + 1, mut weights);
+        return;
+    }
+    if k == 210 {
+        asm_weight_node(AstNodes[nid].a, w, depth + 1, mut weights);
+        let mut arm = AstNodes[nid].b;
+        while arm != 0 {
+            let aid = ListItems[arm].node_id;
+            asm_weight_node(AstNodes[aid].a, w, depth + 1, mut weights);
+            arm = ListItems[arm].next;
+        }
+        return;
+    }
+    if k == 110 || k == 111 {
+        asm_weight_node(AstNodes[nid].a, w, depth + 1, mut weights);
+        asm_weight_node(AstNodes[nid].b, w, depth + 1, mut weights);
+        let nw = if w < 4096 { w * 8 } else { 4096 };
+        let s = AstNodes[nid].e;
+        if s < slots { weights[s] +%= nw; }
+        asm_weight_node(AstNodes[nid].c, nw, depth + 1, mut weights);
+    }
+}
+
+pub fn asm_assign_hot_regs(fi: u64, max_regs: u64, separate_f64: bool)
+    uses { AstNodes, ListItems, Params, Fns, SymTab }
+{
+    let n = Fns[fi].slots;
+    let first = Fns[fi].first_sym;
+    let mut weights: Vec<u64> = [];
+    let mut eligible: Vec<u64> = [];
+    let mut s: u64 = 0;
+    while s < n {
+        SymTab[first + s].last_use = 0;
+        weights.push(if s < Fns[fi].param_count { 1 } else { 0 });
+        let ty = asm_unwrap_state(SymTab[first + s].ty);
+        let mut ok = asm_type_words(ty) == 1 && !is_struct_type(ty);
+        if separate_f64 && ty == 6 {
+            ok = false;
+        }
+        if Fns[fi].receiver == 2 && s == 0 {
+            ok = false;
+        }
+        eligible.push(if ok { 1 } else { 0 });
+        s += 1;
+    }
+    if n == 0 { return; }
+
+    let mut next_reg: u64 = 0;
+    if Fns[fi].receiver == 2 {
+        SymTab[first].last_use = 1;
+        next_reg = 1;
+    }
+    // Walk body & preconditions to gather loop-weighted slot access counts.
+    asm_weight_node(Fns[fi].body, 1, 0, mut weights);
+    asm_weight_list(Fns[fi].req_head, 1, 0, mut weights);
+
+    // Greedily pin up to `max_regs` hottest scalar slots to hardware registers `next_reg..max_regs-1`.
+    while next_reg < max_regs {
+        let mut best_s = n;
+        let mut best_w: u64 = 0;
+        s = 0;
+        while s < n {
+            if eligible[s] != 0 {
+                let sw = weights[s] + 1;
+                if sw > best_w {
+                    best_w = sw;
+                    best_s = s;
+                }
+            }
+            s += 1;
+        }
+        if best_s >= n { break; }
+        eligible[best_s] = 0;
+        SymTab[first + best_s].last_use = next_reg + 1;
+        next_reg += 1;
+    }
+}
 
 fn asm_slot_ty(fi: u64, slot: u64) -> u64
     uses { Fns, SymTab }
@@ -544,20 +737,24 @@ fn asm_slot_is_option(fi: u64, slot: u64) -> bool
 }
 
 fn asm_slot_in_reg(fi: u64, slot: u64) -> bool
-    uses { AstNodes, Params, Fns, SymTab }
+    uses { State, AstNodes, Params, Fns, SymTab }
 {
     if asm_slot_is_mut_self(fi, slot) {
         return true;
     }
-    if slot >= 10 {
-        return false;
+    if State[0].cur_lbl == 1 {
+        if slot >= 6 { return false; }
+        let ty = asm_unwrap_state(asm_slot_ty(fi, slot));
+        return asm_type_words(ty) == 1 && !is_struct_type(ty);
     }
-    let ty = asm_unwrap_state(asm_slot_ty(fi, slot));
-    asm_type_words(ty) == 1 && !is_struct_type(ty)
+    if asm_slot_is_f64_reg(fi, slot) {
+        return true;
+    }
+    SymTab[Fns[fi].first_sym + slot].last_use != 0
 }
 
 fn asm_slot_bytes(fi: u64, slot: u64) -> u64
-    uses { AstNodes, Params, Fns, SymTab }
+    uses { State, AstNodes, Params, Fns, SymTab }
 {
     if asm_slot_in_reg(fi, slot) {
         return 0;
@@ -591,7 +788,7 @@ fn asm_f64_slot_idx(fi: u64, slot: u64) -> u64
 fn asm_slot_is_f64_reg(fi: u64, slot: u64) -> bool
     uses { Fns, SymTab }
 {
-    !asm_slot_is_mut_self(fi, slot) && slot < 10 && asm_slot_ty(fi, slot) == 6 && asm_f64_slot_idx(fi, slot) < 8
+    !asm_slot_is_mut_self(fi, slot) && asm_slot_ty(fi, slot) == 6 && asm_f64_slot_idx(fi, slot) < 8
 }
 
 fn asm_slot_freg(fi: u64, slot: u64) -> u64
@@ -610,7 +807,7 @@ fn asm_saved_fp_pairs(fi: u64) -> u64
     let mut cnt: u64 = 0;
     let mut s: u64 = 0;
     let n = Fns[fi].slots;
-    while s < n && s < 10 {
+    while s < n {
         if asm_slot_is_f64_reg(fi, s) {
             cnt += 1;
         }
@@ -620,7 +817,7 @@ fn asm_saved_fp_pairs(fi: u64) -> u64
 }
 
 fn asm_sret_fp_off(fi: u64) -> u64
-    uses { AstNodes, Params, Fns, SymTab }
+    uses { State, AstNodes, Params, Fns, SymTab }
 {
     (asm_saved_pairs(fi) + asm_saved_fp_pairs(fi)) * 16 + 8
 }
@@ -681,14 +878,16 @@ fn asm_store_option_param(slot: u64, reg: u64)
 
 // Number of callee-saved GPR pairs (0..5) needed for function `fi`.
 fn asm_saved_pairs(fi: u64) -> u64
-    uses { AstNodes, Params, Fns, SymTab }
+    uses { Fns, SymTab }
 {
     let mut max_plus_one: u64 = 0;
     let mut s: u64 = 0;
     let n = Fns[fi].slots;
-    while s < n && s < 10 {
-        if asm_slot_in_reg(fi, s) && !asm_slot_is_f64_reg(fi, s) {
-            max_plus_one = s + 1;
+    let first = Fns[fi].first_sym;
+    while s < n {
+        let reg1 = SymTab[first + s].last_use;
+        if reg1 > max_plus_one {
+            max_plus_one = reg1;
         }
         s += 1;
     }
@@ -697,7 +896,7 @@ fn asm_saved_pairs(fi: u64) -> u64
 
 // Negative byte offset from x29 for a frame-allocated slot `slot` (ascending field layout).
 fn asm_slot_fp_off(fi: u64, slot: u64) -> u64
-    uses { AstNodes, Params, Fns, SymTab }
+    uses { State, AstNodes, Params, Fns, SymTab }
 {
     let mut off = (asm_saved_pairs(fi) + asm_saved_fp_pairs(fi)) * 16 + asm_sret_bytes(fi);
     let mut s: u64 = 0;
@@ -709,7 +908,7 @@ fn asm_slot_fp_off(fi: u64, slot: u64) -> u64
 }
 
 fn asm_temp_spill_base(fi: u64) -> u64
-    uses { AstNodes, Params, Fns, SymTab }
+    uses { State, AstNodes, Params, Fns, SymTab }
 {
     let mut off = (asm_saved_pairs(fi) + asm_saved_fp_pairs(fi)) * 16 + asm_sret_bytes(fi);
     let mut s: u64 = 0;
@@ -723,7 +922,7 @@ fn asm_temp_spill_base(fi: u64) -> u64
 
 // Total spill frame bytes (rounded up to 16) below the saved callee-saved pairs.
 fn asm_spill_bytes(fi: u64) -> u64
-    uses { AstNodes, Params, Fns, SymTab }
+    uses { State, AstNodes, Params, Fns, SymTab }
 {
     let mut bytes = asm_sret_bytes(fi) + asm_temp_spill_bytes(fi);
     let mut s: u64 = 0;
@@ -758,12 +957,12 @@ fn asm_slot_addr(slot: u64, dst_reg: u64)
 }
 
 fn asm_slot_reg(slot: u64) -> u64
-    uses { State }
+    uses { State, Fns, SymTab }
 {
     if State[0].cur_lbl == 1 {
         return 2 + slot;
     }
-    19 + slot
+    19 + (SymTab[Fns[State[0].fn_id].first_sym + slot].last_use - 1)
 }
 
 // Checks whether an AST subtree emits zero `bl`/`blr` calls and needs no stack frame.
@@ -914,7 +1113,8 @@ fn asm_fn_is_pure_leaf(fi: u64) -> bool
     let mut s: u64 = 0;
     let mut f64_cnt: u64 = 0;
     while s < Fns[fi].slots {
-        if !asm_slot_in_reg(fi, s) {
+        let ty = asm_unwrap_state(asm_slot_ty(fi, s));
+        if asm_type_words(ty) != 1 || is_struct_type(ty) {
             return false;
         }
         if asm_slot_ty(fi, s) == 6 {
@@ -1830,9 +2030,116 @@ fn asm_arith_regs(op: u64, l: u64, r: u64, signed: bool, rhs_is_lit: bool)
     }
 }
 
+// Returns k in 1..63 if v == 2^k, else 0.
+pub fn asm_pow2_shift(v: u64) -> u64 {
+    if v <= 1 || (v & (v - 1)) != 0 { return 0; }
+    let mut k: u64 = 0;
+    let mut x = v;
+    while x > 1 {
+        x >>= 1;
+        k += 1;
+    }
+    k
+}
+
+// Returns k in 1..62 if v == (1 << k) - 1 (valid ARM64 logical bitmask imm), else 0.
+pub fn asm_low_mask_bits(v: u64) -> u64 {
+    if v == 0 || v > 4611686018427387903 { return 0; }
+    if ((v + 1) & v) != 0 { return 0; }
+    let mut k: u64 = 0;
+    let mut x = v;
+    while x != 0 {
+        x >>= 1;
+        k += 1;
+    }
+    k
+}
+
 fn asm_arith_to(op: u64, lhs: u64, rhs: u64, signed: bool, dst: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
+    // 1. Constant-constant folding for safe unsigned integer literals!
+    if !signed && AstNodes[lhs].kind == 1 && AstNodes[rhs].kind == 1 {
+        let a = AstNodes[lhs].a;
+        let b = AstNodes[rhs].a;
+        if op == 72 || (op == 40 && a <= 18446744073709551615 - b) { asm_imm(dst, a +% b); return; }
+        if op == 73 || (op == 41 && a >= b) { asm_imm(dst, a -% b); return; }
+        if op == 74 { asm_imm(dst, a *% b); return; }
+        if op == 42 && (b == 0 || a <= 18446744073709551615 / b) { asm_imm(dst, a * b); return; }
+        if op == 43 && b != 0 { asm_imm(dst, a / b); return; }
+        if op == 44 && b != 0 { asm_imm(dst, a % b); return; }
+        if op == 75 { asm_imm(dst, a & b); return; }
+        if op == 47 { asm_imm(dst, a | b); return; }
+        if op == 76 { asm_imm(dst, a ^ b); return; }
+        if op == 77 && b < 64 { asm_imm(dst, a << b); return; }
+        if op == 78 && b < 64 { asm_imm(dst, a >> b); return; }
+    }
+    // 2. Identity elimination & power-of-2 strength reduction when rhs is a literal!
+    if AstNodes[rhs].kind == 1 {
+        let rv = AstNodes[rhs].a;
+        if rv == 0 && (op == 40 || op == 41 || op == 72 || op == 73 || op == 47 || op == 76 || op == 77 || op == 78) {
+            let mut l = asm_reg_of(lhs);
+            if l == 0 { asm_expr(lhs); l = 0; }
+            if dst != l { Out.str("  mov "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str("\n"); }
+            return;
+        }
+        if rv == 1 && (op == 42 || op == 74 || (!signed && op == 43)) {
+            let mut l = asm_reg_of(lhs);
+            if l == 0 { asm_expr(lhs); l = 0; }
+            if dst != l { Out.str("  mov "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str("\n"); }
+            return;
+        }
+        if !signed {
+            let sh = asm_pow2_shift(rv);
+            if sh != 0 {
+                if op == 43 {
+                    // Unsigned x / 2^k -> single 1-cycle `lsr` (replaces cbz + udiv!)
+                    let mut l = asm_reg_of(lhs);
+                    if l == 0 { asm_expr(lhs); l = 0; }
+                    Out.str("  lsr "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", #"); Out.u64(sh); Out.str("\n");
+                    return;
+                }
+                if op == 44 && sh <= 62 {
+                    // Unsigned x % 2^k -> single 1-cycle `and #((1<<k)-1)` (replaces cbz + udiv + msub!)
+                    let mut l = asm_reg_of(lhs);
+                    if l == 0 { asm_expr(lhs); l = 0; }
+                    Out.str("  and "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", #"); Out.u64(rv - 1); Out.str("\n");
+                    return;
+                }
+                if op == 74 {
+                    // Wrapping x *% 2^k -> single 1-cycle `lsl`!
+                    let mut l = asm_reg_of(lhs);
+                    if l == 0 { asm_expr(lhs); l = 0; }
+                    Out.str("  lsl "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", #"); Out.u64(sh); Out.str("\n");
+                    return;
+                }
+                if op == 42 {
+                    // Checked unsigned x * 2^k -> shift overflow check + lsl (zero mul/umulh!)
+                    let mut l = asm_reg_of(lhs);
+                    if l == 0 { asm_expr(lhs); l = 0; }
+                    Out.str("  lsr x11, "); asm_reg(l); Out.str(", #"); Out.u64(64 - sh);
+                    Out.str("\n  cbnz x11, _ax_fault_1\n  lsl "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", #"); Out.u64(sh); Out.str("\n");
+                    return;
+                }
+            }
+        }
+        // Immediate wrapping add/sub (`x +% imm12`, `x -% imm12`)
+        if (op == 72 || op == 73) && rv < 4096 {
+            let mut l = asm_reg_of(lhs);
+            if l == 0 { asm_expr(lhs); l = 0; }
+            if op == 72 { Out.str("  add "); } else { Out.str("  sub "); }
+            asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", #"); Out.u64(rv); Out.str("\n");
+            return;
+        }
+        // Immediate bitwise `and`/`orr`/`eor` for contiguous low-bit masks `(1 << k) - 1`
+        if (op == 75 || op == 47 || op == 76) && asm_low_mask_bits(rv) != 0 {
+            let mut l = asm_reg_of(lhs);
+            if l == 0 { asm_expr(lhs); l = 0; }
+            if op == 75 { Out.str("  and "); } else if op == 47 { Out.str("  orr "); } else { Out.str("  eor "); }
+            asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", #"); Out.u64(rv); Out.str("\n");
+            return;
+        }
+    }
     if (op == 40 || op == 41) && AstNodes[rhs].kind == 1 && AstNodes[rhs].a < 4096 {
         let mut l = asm_reg_of(lhs);
         if l == 0 {
@@ -3984,11 +4291,12 @@ fn asm_range_query(nid: u64)
     let all = AstNodes[nid].kind == 110;
     let slot = AstNodes[nid].e;
     let in_reg = asm_slot_in_reg(State[0].fn_id, slot);
+    let r = if in_reg { asm_slot_reg(slot) } else { 0 };
     let l_cond = asm_lbl();
     let l_fail = asm_lbl();
     let l_done = asm_lbl();
     if in_reg {
-        asm_expr_to(AstNodes[nid].a, 19 + slot);
+        asm_expr_to(AstNodes[nid].a, r);
     } else {
         asm_expr(AstNodes[nid].a);
         asm_store_slot(slot, 0);
@@ -3999,7 +4307,7 @@ fn asm_range_query(nid: u64)
     Out.str("  ldr x9, [sp]\n");
     if in_reg {
         Out.str("  cmp ");
-        asm_reg(19 + slot);
+        asm_reg(r);
         Out.str(", x9\n");
     } else {
         asm_load_slot(slot, 0);
@@ -4015,9 +4323,9 @@ fn asm_range_query(nid: u64)
     }
     if in_reg {
         Out.str("  add ");
-        asm_reg(19 + slot);
+        asm_reg(r);
         Out.str(", ");
-        asm_reg(19 + slot);
+        asm_reg(r);
         Out.str(", #1\n");
     } else {
         asm_load_slot(slot, 0);
@@ -4804,11 +5112,12 @@ fn asm_block(blk: u64, outer: u64) -> bool
         } else if k == 270 {
             let slot = AstNodes[nid].e;
             let in_reg = asm_slot_in_reg(State[0].fn_id, slot);
+            let r = if in_reg { asm_slot_reg(slot) } else { 0 };
             let l_cond = asm_lbl();
             let l_step = asm_lbl();
             let l_end = asm_lbl();
             if in_reg {
-                asm_expr_to(AstNodes[nid].a, 19 + slot);
+                asm_expr_to(AstNodes[nid].a, r);
             } else {
                 asm_expr(AstNodes[nid].a);
                 asm_store_slot(slot, 0);
@@ -4819,7 +5128,7 @@ fn asm_block(blk: u64, outer: u64) -> bool
             Out.str("  ldr x9, [sp]\n");
             if in_reg {
                 Out.str("  cmp ");
-                asm_reg(19 + slot);
+                asm_reg(r);
                 Out.str(", x9\n");
             } else {
                 asm_load_slot(slot, 0);
@@ -4841,9 +5150,9 @@ fn asm_block(blk: u64, outer: u64) -> bool
             asm_emit_label(l_step);
             if in_reg {
                 Out.str("  add ");
-                asm_reg(19 + slot);
+                asm_reg(r);
                 Out.str(", ");
-                asm_reg(19 + slot);
+                asm_reg(r);
                 Out.str(", #1\n");
             } else {
                 asm_load_slot(slot, 0);
@@ -4928,6 +5237,7 @@ fn asm_fn(fi: u64)
         State[0].cur_lbl = 1;
     } else {
         State[0].cur_lbl = 0;
+        asm_assign_hot_regs(fi, 10, true);
     }
     State[0].tmp = asm_temp_spill_base(fi);
     Out.str(".p2align 2\n");

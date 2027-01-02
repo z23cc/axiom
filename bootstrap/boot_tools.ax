@@ -647,6 +647,73 @@ fn fix_replace_all(src: str, pat: str, rep: str) -> str {
     sb.as_str()
 }
 
+fn fix_is_ident_b(c: u64) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn fix_compound_assigns(src: str) -> str {
+    let n = src.len();
+    let mut out = StrBuf.with_capacity(n + 32);
+    let mut pos: u64 = 0;
+    while pos < n {
+        let nl = src.find_byte(10, pos).unwrap_or(n);
+        let line_end = nl;
+        // Check pattern `<ws><ident> = <ident> <op> <simple_rhs>;`
+        let mut p = pos;
+        while p < line_end && (src.byte_at_or(p, 0) == 32 || src.byte_at_or(p, 0) == 9) { p += 1; }
+        let id_s = p;
+        while p < line_end && fix_is_ident_b(src.byte_at_or(p, 0)) { p += 1; }
+        let id_e = p;
+        let mut rewrote = false;
+        if id_e > id_s {
+            let id_len = id_e - id_s;
+            if p + 3 + id_len < line_end
+                && src.slice_eq(p, p + 3, " = ")
+                && src.slices_eq(id_s, id_e, p + 3, p + 3 + id_len)
+                && src.byte_at_or(p + 3 + id_len, 0) == 32
+            {
+                let op_s = p + 4 + id_len;
+                let mut op_e = op_s;
+                while op_e < line_end && src.byte_at_or(op_e, 0) != 32 { op_e += 1; }
+                let op = src.slice(op_s, op_e);
+                let is_op = op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
+                    || op == "+%" || op == "-%" || op == "*%"
+                    || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>";
+                if is_op && op_e + 2 < line_end && src.byte_at_or(op_e, 0) == 32 && src.byte_at_or(line_end - 1, 0) == 59 {
+                    let rhs_s = op_e + 1;
+                    let rhs_e = line_end - 1;
+                    // Only rewrite when rhs is a simple single-term expression (no spaces/parens confusion)
+                    let mut simple = rhs_e > rhs_s;
+                    let mut k = rhs_s;
+                    while k < rhs_e {
+                        let ch = src.byte_at_or(k, 0);
+                        if ch == 32 || ch == 59 || ch == 34 { simple = false; break; }
+                        k += 1;
+                    }
+                    if simple {
+                        out.push_slice(src, pos, id_e);
+                        out.push_str(" ");
+                        out.push_str(op);
+                        out.push_str("= ");
+                        out.push_slice(src, rhs_s, line_end);
+                        rewrote = true;
+                    }
+                }
+            }
+        }
+        if !rewrote {
+            out.push_slice(src, pos, line_end);
+        }
+        if nl < n {
+            out.push_byte(10);
+            pos = nl + 1;
+        } else {
+            pos = n;
+        }
+    }
+    out.as_str()
+}
+
 pub fn tool_fix_syntax(path: str, write_back: bool, json_mode: bool) -> str
     uses { Io, Ffi }
 {
@@ -670,6 +737,13 @@ pub fn tool_fix_syntax(path: str, write_back: bool, json_mode: bool) -> str
                 let mut cur = fix_replace_all(orig, "Vec<u64>.new()", "[]");
                 cur = fix_replace_all(cur, "Vec<u8>.new()", "[]");
                 cur = fix_replace_all(cur, "Vec.new()", "[]");
+                cur = fix_replace_all(cur, " -> unit {", " {");
+                cur = fix_replace_all(cur, "priv fn ", "fn ");
+                cur = fix_replace_all(cur, "priv struct ", "struct ");
+                cur = fix_replace_all(cur, "priv table ", "table ");
+                cur = fix_replace_all(cur, "priv trait ", "trait ");
+                cur = fix_replace_all(cur, "priv extern ", "extern ");
+                cur = fix_compound_assigns(cur);
                 if cur != orig {
                     if write_back {
                         let _ok = sys_write_file(fp, cur);
@@ -851,6 +925,135 @@ fn parse_first_u64_after(text: str, marker: str) -> u64 {
     0
 }
 
+fn diag_has_substr(s: str, pat: str) -> bool {
+    let sl = s.len();
+    let pl = pat.len();
+    if pl == 0 { return true; }
+    if pl > sl { return false; }
+    let mut i: u64 = 0;
+    while i + pl <= sl {
+        if s.slice_eq(i, i + pl, pat) { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn diag_extract_bracket_code(msg: str) -> str {
+    let n = msg.len();
+    let mut i: u64 = 0;
+    while i < n {
+        if msg.byte_at_or(i, 0) == 91 {
+            let mut j = i + 1;
+            let mut ok = j < n;
+            while j < n && msg.byte_at_or(j, 0) != 93 {
+                let c = msg.byte_at_or(j, 0);
+                let valid = (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
+                if !valid { ok = false; break; }
+                j += 1;
+            }
+            if ok && j > i + 2 && j < n && msg.byte_at_or(j, 0) == 93 {
+                return msg.slice(i + 1, j);
+            }
+        }
+        i += 1;
+    }
+    ""
+}
+
+fn diag_classify_code(rc: u64, msg: str) -> str {
+    let br = diag_extract_bracket_code(msg);
+    if br.len() > 0 { return br; }
+    if diag_has_substr(msg, "Proof FAILED") { return "Z3_PROOF_FAILED"; }
+    if diag_has_substr(msg, "UNPROVEN") { return "UNPROVEN"; }
+    if diag_has_substr(msg, "needs an effect") || diag_has_substr(msg, "undeclared effect") { return "UNDECLARED_EFFECT"; }
+    if diag_has_substr(msg, "use of moved variable") { return "AFFINE_USE_AFTER_MOVE"; }
+    if diag_has_substr(msg, "still uses") || diag_has_substr(msg, "cannot change or move") { return "MVS_ALIASING_VIOLATION"; }
+    if diag_has_substr(msg, "SIGN_MISMATCH") { return "SIGN_MISMATCH"; }
+    if diag_has_substr(msg, "Tainted") || diag_has_substr(msg, "Secret") || diag_has_substr(msg, "declassify") { return "INFO_FLOW_ERROR"; }
+    if diag_has_substr(msg, "private symbol") { return "VISIBILITY_ERROR"; }
+    if diag_has_substr(msg, "expected ") && diag_has_substr(msg, "found ") { return "TYPE_MISMATCH"; }
+    if diag_has_substr(msg, "unknown ") || diag_has_substr(msg, "cannot find") { return "UNDEFINED_SYMBOL"; }
+    if rc == 2 { return "PARSE_ERROR"; }
+    if rc == 1 { return "MODULE_ERROR"; }
+    "CHECK_ERROR"
+}
+
+fn diag_is_auto_fixable(code: str) -> bool {
+    code.len() >= 7 && code.slice_eq(0, 7, "SYNTAX_")
+}
+
+fn diag_hint_for(code: str) -> str {
+    if diag_is_auto_fixable(code) {
+        return "Run `axiom fix <path> --syntax --write` to rewrite into canonical Axiom syntax.";
+    }
+    if code == "TYPED_HOLE" {
+        return "Run `axiom holes <path> --json` for expected type and in-scope bindings, then fill via `axiom patch`.";
+    }
+    if code == "Z3_PROOF_FAILED" {
+        return "Run `axiom sim <path> --json` to get a minimal concrete counterexample, then tighten `requires` or fix the body.";
+    }
+    if code == "UNPROVEN" {
+        return "Add loop `invariant` / `decreases` clauses or run `axiom infer-specs <path> --write --json`.";
+    }
+    if code == "UNDECLARED_EFFECT" {
+        return "Add the missing capability to the function signature's `uses { ... }` clause.";
+    }
+    if code == "AFFINE_USE_AFTER_MOVE" {
+        return "Clone before moving (`.clone()`), borrow via `self`, or avoid reading the binding after `take`.";
+    }
+    if code == "MVS_ALIASING_VIOLATION" {
+        return "Bind intermediate reads before mutating or declare mutable bindings with `let mut`.";
+    }
+    if code == "SIGN_MISMATCH" {
+        return "Convert explicitly with `U64.from_bits(x)` or `I64.from_bits(x)` instead of mixing signed/unsigned.";
+    }
+    if code == "INFO_FLOW_ERROR" {
+        return "Sanitize foreign inputs with `sanitize(...)` or release secrets explicitly via `audit declassify(...)`.";
+    }
+    if code == "VISIBILITY_ERROR" {
+        return "Mark the referenced function, struct field, or method with `pub` in its defining module.";
+    }
+    if code == "TYPE_MISMATCH" {
+        return "Align the expression type with the declared parameter, field, or return type.";
+    }
+    if code == "UNDEFINED_SYMBOL" {
+        return "Check symbol spelling, add `import <module>;`, or inspect declarations with `axiom repo-map`.";
+    }
+    if code == "PARSE_ERROR" {
+        return "Check delimiters, semicolons, and canonical Axiom syntax (`axiom primer`).";
+    }
+    "Run `axiom explain <CODE>` or `axiom primer` for detailed guidance."
+}
+
+fn diag_read_source_line(path: str, target_line: u64) -> str
+    uses { Io }
+{
+    if target_line == 0 { return ""; }
+    let src = Io.read_file(path).unwrap_or("");
+    let n = src.len();
+    let mut cur_line: u64 = 1;
+    let mut start: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        if src.byte_at_or(i, 0) == 10 {
+            if cur_line == target_line {
+                let mut end = i;
+                if end > start && src.byte_at_or(end - 1, 0) == 13 { end -= 1; }
+                return src.slice(start, end);
+            }
+            cur_line += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if cur_line == target_line && start <= n {
+        let mut end = n;
+        if end > start && src.byte_at_or(end - 1, 0) == 13 { end -= 1; }
+        return src.slice(start, end);
+    }
+    ""
+}
+
 pub fn tool_check_json(path: str) -> str
     uses { Io, Ffi }
 {
@@ -875,7 +1078,7 @@ pub fn tool_check_json(path: str) -> str
     let toks = parse_first_u64_after(log_txt, "tokens:");
     let fns_n = parse_first_u64_after(log_txt, "fns:");
 
-    let mut sb = StrBuf.with_capacity(log_txt.len() + 256);
+    let mut sb = StrBuf.with_capacity(log_txt.len() + 512);
     if rc == 0 {
         sb.push_str("{\"status\":\"ok\",\"exit_code\":0,\"modules\":");
         sb.push_u64(mods);
@@ -885,11 +1088,12 @@ pub fn tool_check_json(path: str) -> str
         sb.push_u64(fns_n);
         sb.push_str(",\"proven\":");
         sb.push_u64(proven);
-        sb.push_str("}\n");
+        sb.push_str(",\"diagnostics\":[]}\n");
         return sb.as_str();
     }
 
-    // Parse first diagnostic line `[axiomc-self] error: file:line:col: msg`
+    // Parse first diagnostic line `[axiomc-self] error: mod:line:col: msg`
+    let mut diag_mod = "";
     let mut diag_line: u64 = 1;
     let mut diag_col: u64 = 1;
     let mut diag_msg = log_txt;
@@ -903,6 +1107,7 @@ pub fn tool_check_json(path: str) -> str
             if c2 < rest.len() {
                 let c3 = rest.find_byte(58, c2 + 1).unwrap_or(rest.len());
                 if c3 < rest.len() {
+                    diag_mod = rest.slice(0, c1);
                     diag_line = rest.slice(c1 + 1, c2).parse_u64().unwrap_or(1);
                     diag_col = rest.slice(c2 + 1, c3).parse_u64().unwrap_or(1);
                     let mut ms = c3 + 1;
@@ -921,17 +1126,53 @@ pub fn tool_check_json(path: str) -> str
         diag_msg = first_line;
     }
 
+    let code = diag_classify_code(rc, diag_msg);
+    let hint = diag_hint_for(code);
+    let auto_fix = diag_is_auto_fixable(code);
+    let src_line = diag_read_source_line(path, diag_line);
+    let esc_mod = json_escape(diag_mod);
+    let esc_code = json_escape(code);
+    let esc_msg = json_escape(diag_msg);
+    let esc_hint = json_escape(hint);
+    let esc_src = json_escape(src_line);
+
     sb.push_str("{\"status\":\"error\",\"exit_code\":");
     sb.push_u64(rc);
     sb.push_str(",\"proven\":");
     sb.push_u64(proven);
-    sb.push_str(",\"line\":");
+    sb.push_str(",\"code\":\"");
+    sb.push_str(esc_code);
+    sb.push_str("\",\"severity\":\"error\",\"module\":\"");
+    sb.push_str(esc_mod);
+    sb.push_str("\",\"line\":");
     sb.push_u64(diag_line);
     sb.push_str(",\"col\":");
     sb.push_u64(diag_col);
     sb.push_str(",\"message\":\"");
-    sb.push_str(json_escape(diag_msg));
-    sb.push_str("\"}\n");
+    sb.push_str(esc_msg);
+    sb.push_str("\",\"source_line\":\"");
+    sb.push_str(esc_src);
+    sb.push_str("\",\"hint\":\"");
+    sb.push_str(esc_hint);
+    sb.push_str("\",\"auto_fixable\":");
+    if auto_fix { sb.push_str("true"); } else { sb.push_str("false"); }
+    sb.push_str(",\"diagnostics\":[{\"code\":\"");
+    sb.push_str(esc_code);
+    sb.push_str("\",\"severity\":\"error\",\"module\":\"");
+    sb.push_str(esc_mod);
+    sb.push_str("\",\"line\":");
+    sb.push_u64(diag_line);
+    sb.push_str(",\"col\":");
+    sb.push_u64(diag_col);
+    sb.push_str(",\"message\":\"");
+    sb.push_str(esc_msg);
+    sb.push_str("\",\"source_line\":\"");
+    sb.push_str(esc_src);
+    sb.push_str("\",\"hint\":\"");
+    sb.push_str(esc_hint);
+    sb.push_str("\",\"auto_fixable\":");
+    if auto_fix { sb.push_str("true"); } else { sb.push_str("false"); }
+    sb.push_str("}]}\n");
     sb.as_str()
 }
 
@@ -1135,7 +1376,7 @@ pub fn tool_patch(path: str, fn_name: str, new_body: str, write_back: bool, json
     let mod_path = LoadedMods[mi].path;
     let mod_start = LoadedMods[mi].start;
     let orig = Io.read_file(mod_path).unwrap_or("");
-    let mut t = Fns[fi].name_tok;
+    let mut t = if Fns[fi].body != 0 { AstNodes[Fns[fi].body].tok } else { Fns[fi].name_tok };
     let mut open_pos: u64 = 0;
     let mut close_pos: u64 = 0;
     let mut depth: u64 = 0;
@@ -1512,10 +1753,34 @@ pub fn tool_explain(code: str, json_mode: bool) -> str {
         title = "Legacy container constructor syntax";
         detail = "Axiom uses canonical literals for empty vectors and ranges, and explicit type arguments for maps.";
         fix = "Use `let mut v: Vec<u64> = [];`, `Map<str, u64>.new()`, and `(a..b)`.";
-    } else if code == "COMPOUND_ASSIGN" || code == "TAIL_RETURN" || code == "BOOL_COMPARE" || code == "TEXT_METHOD" || code == "PRIV" {
+    } else if code == "COMPOUND_ASSIGN" || code == "TAIL_RETURN" || code == "BOOL_COMPARE" || code == "TEXT_METHOD" || code == "PRIV" || diag_is_auto_fixable(code) {
         title = "Non-canonical Axiom syntax";
         detail = "Axiom enforces a single canonical spelling so AI agents and humans read uniform code.";
-        fix = "Use `x += y`, omit trailing `return`, write `b`/`!b` instead of `b == true`, use `s.len()` method calls, and omit `priv`.";
+        fix = "Run `axiom fix <path> --syntax --write` (use `x += y`, omit trailing `return`, write `b`/`!b`, use `s.len()`, omit `priv`).";
+    } else if code == "TYPED_HOLE" {
+        title = "Unfilled typed hole `?name`";
+        detail = "Typed holes mark unfinished expressions whose expected type and in-scope bindings are tracked by the checker.";
+        fix = "Run `axiom holes <path> --json` to inspect context, then fill with `axiom patch`.";
+    } else if code == "AFFINE_USE_AFTER_MOVE" {
+        title = "Use of moved owned value";
+        detail = "Owned containers, resources, and typestates move on `take` or field initialization and cannot be read again until reassigned.";
+        fix = "Call `.clone()` before moving, borrow via `self`/`mut self`, or avoid reading after `take`.";
+    } else if code == "INFO_FLOW_ERROR" {
+        title = "Tainted or Secret information-flow violation";
+        detail = "Foreign FFI results are `Tainted<T>` until sanitized, and `Secret<label, T>` values cannot leak without an audited declassification.";
+        fix = "Wrap FFI results in `sanitize(...)` or release secrets with `audit declassify(...)`.";
+    } else if code == "TYPE_MISMATCH" {
+        title = "Expression type does not match expected type";
+        detail = "Axiom performs strict static type checking with no implicit coercions.";
+        fix = "Align the expression type with the declared parameter, field, or return type.";
+    } else if code == "VISIBILITY_ERROR" {
+        title = "Reference to private item in another module";
+        detail = "Items, struct fields, and methods without `pub` are private to their defining module.";
+        fix = "Add `pub` to the item/field/method in its defining module.";
+    } else if code == "UNDEFINED_SYMBOL" {
+        title = "Unresolved variable, function, or module name";
+        detail = "The identifier is not declared in scope or imported from another module.";
+        fix = "Check spelling, add `import <mod>;`, or run `axiom repo-map` to locate the declaration.";
     }
     let mut sb = StrBuf.with_capacity(512);
     if json_mode {
@@ -3461,7 +3726,7 @@ pub fn tool_mcp_serve()
             sb.push_str("{\"name\":\"axiom_context_pack\",\"description\":\"Extract focused function source and caller/callee neighborhood\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"focus\":{\"type\":\"string\"}},\"required\":[\"path\",\"focus\"]}},");
             sb.push_str("{\"name\":\"axiom_slice\",\"description\":\"Extract transitive dependency slice for a function\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"}},\"required\":[\"path\",\"symbol\"]}},");
             sb.push_str("{\"name\":\"axiom_impact\",\"description\":\"Compute transitive caller blast radius for a symbol\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"}},\"required\":[\"path\",\"symbol\"]}},");
-            sb.push_str("{\"name\":\"axiom_patch\",\"description\":\"AST-anchored verified function body patch\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}},\"required\":[\"path\",\"fn\",\"body\"]}},");
+            sb.push_str("{\"name\":\"axiom_patch\",\"description\":\"AST-anchored verified function body patch (pass write:true to apply after verification)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},\"write\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"fn\",\"body\"]}},");
             sb.push_str("{\"name\":\"axiom_diff_verify\",\"description\":\"Compare signatures and Z3 proof counts across two revisions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}},\"required\":[\"old\",\"new\"]}},");
             sb.push_str("{\"name\":\"axiom_fmt\",\"description\":\"Format an Axiom source file canonically\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
             sb.push_str("{\"name\":\"axiom_doc\",\"description\":\"Extract API documentation and doc comments\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
@@ -3489,7 +3754,8 @@ pub fn tool_mcp_serve()
             } else if tname == "axiom_impact" {
                 mcp_send_text_result(id_raw, tool_impact(tpath, json_get_str(line, "symbol"), true));
             } else if tname == "axiom_patch" {
-                mcp_send_text_result(id_raw, tool_patch(tpath, json_get_str(line, "fn"), json_get_str(line, "body"), false, true));
+                let do_write = diag_has_substr(line, "\"write\":true") || diag_has_substr(line, "\"write\": true");
+                mcp_send_text_result(id_raw, tool_patch(tpath, json_get_str(line, "fn"), json_get_str(line, "body"), do_write, true));
             } else if tname == "axiom_diff_verify" {
                 mcp_send_text_result(id_raw, tool_diff_verify(json_get_str(line, "old"), json_get_str(line, "new"), true));
             } else if tname == "axiom_fmt" {

@@ -65,12 +65,15 @@ that every state field stays unchanged and no event is emitted.
 The contract on `replay` uses these results across three calls to `apply`
 to prove success with balances 42 and 18 and last ID 3.
 
-## Check bounded command sequences
+## Check ledger contracts and replay
 
-Run from the repository root with Cargo.
+Run from the repository root with the self-hosted compiler:
 
 ```sh
-cargo test --test verification -- ledger_sequences::
+make build
+./axiom check examples/ledger/ledger.ax --json
+./axiom run examples/ledger/edge.ax
+sh bootstrap/tests/ledger-proof.sh "$PWD/target/bootstrap/axiomc-native"
 ```
 
 The [sequence test](../../tests/ledger_sequences.rs) calls this module's

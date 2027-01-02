@@ -778,9 +778,20 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
     // `and`, `orr`, `eor`
     if (b0 == 97 && b1 == 110) || b0 == 111 || b0 == 101 {
         if s.byte_at_or(p, 0) == 35 {
-            let mut base: u64 = 2453667840; // 0x92400000 and #1
-            if b0 == 101 { base = 3527409664; } // 0xd2400000 eor #1
-            obj_emit_word(base | (rn << 5) | rd);
+            let imm = obj_parse_imm(s, p, t2) / 2;
+            let mut k: u64 = 1;
+            if imm > 1 {
+                let mut m = imm;
+                k = 0;
+                while (m & 1) != 0 {
+                    k += 1;
+                    m >>= 1;
+                }
+            }
+            let mut base: u64 = 2453667840; // 0x92400000 and (sf=1, N=1, immr=0)
+            if b0 == 111 { base = 2990538752; } // 0xb2400000 orr
+            else if b0 == 101 { base = 3527409664; } // 0xd2400000 eor
+            obj_emit_word(base | (((k - 1) & 63) << 10) | (rn << 5) | rd);
             return;
         }
         let rm = obj_parse_reg(s, p, t2) & 31;
@@ -864,7 +875,7 @@ fn obj_resolve_num_lbl(digit: u64, forward: bool, cur_w: u64, num_digits: Vec<u6
     cur_w
 }
 
-fn emit_arm64_obj_inner(is_tests: bool, is_exe: bool) -> u64
+fn emit_arm64_obj_inner(is_tests: bool, is_exe: bool, strict_exe: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
     if is_tests {
@@ -1130,6 +1141,9 @@ fn emit_arm64_obj_inner(is_tests: bool, is_exe: bool) -> u64
             let sid = rel_sym[ri];
             let sec = sym_sec[sid];
             if sec == 0 {
+                if !strict_exe {
+                    return 0;
+                }
                 let mut ubuf = StrBuf.with_capacity(64);
                 ubuf.push_slice(s, sym_name_s[sid], sym_name_s[sid] + sym_name_l[sid]);
                 Console.print("error: --exe-arm64 unresolved symbol:", ubuf.as_str());
@@ -1500,17 +1514,29 @@ fn emit_arm64_obj_inner(is_tests: bool, is_exe: bool) -> u64
 pub fn emit_arm64_obj_module() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
-    emit_arm64_obj_inner(false, false)
+    emit_arm64_obj_inner(false, false, true)
 }
 
 pub fn emit_arm64_obj_tests() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
-    emit_arm64_obj_inner(true, false)
+    emit_arm64_obj_inner(true, false, true)
 }
 
 pub fn emit_arm64_exe_module() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
-    emit_arm64_obj_inner(false, true)
+    emit_arm64_obj_inner(false, true, true)
+}
+
+pub fn emit_arm64_exe_tests() -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+{
+    emit_arm64_obj_inner(true, true, true)
+}
+
+pub fn emit_arm64_exe_try(is_tests: bool) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+{
+    emit_arm64_obj_inner(is_tests, true, false)
 }

@@ -12,12 +12,9 @@ postconditions and three termination measures. Inference supplies the loop
 invariants. Use a fresh copy to inspect the edits.
 
 ```sh
-cargo build --locked --bin axiom
-work=$(mktemp -d)
-cp examples/stable_indices/argsort.ax "$work/sort.ax"
-target/debug/axiom infer-specs "$work/sort.ax" --write --json
-target/debug/axiom check "$work/sort.ax" --json --no-cache
-cargo test --locked --test optimization -- stable_indices::
+make build
+./axiom check examples/stable_indices/argsort.ax --json
+sh bootstrap/tests/proof-mix.sh "$PWD/target/bootstrap/axiomc-native"
 ```
 
 ## What the contracts mean
@@ -51,4 +48,4 @@ Starting at 1 also permits `v[ids[k - 1]]`. A preceding bound such as
 for every position. Each gather has a separate safety check, including
 in a premise. Guards inside the predicate and an earlier false result
 can prevent a read. Indirect `any` remains outside this rule.
-See the [independent benchmark](../../bench/verification/gather.md).
+See `bootstrap/tests/proof-mix.sh` and `bootstrap/tests/vecmove.sh` for the active self-hosted checks.

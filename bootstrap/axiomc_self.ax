@@ -47,11 +47,22 @@ import boot_lsp;
 //   axiomc mcp
 // ============================================================================
 
+fn reset_compiler_tables()
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem }
+{
+    State.clear(); Words.clear(); Symbols.clear(); Types.clear(); Methods.clear();
+    Constructs.clear(); LoadedMods.clear(); Imports.clear(); Tokens.clear(); LibraryItems.clear();
+    AstNodes.clear(); ListItems.clear(); Params.clear(); Fns.clear(); Tables.clear();
+    Traits.clear(); TraitFns.clear(); Impls.clear(); SymTab.clear(); Guards.clear(); Conts.clear();
+    CallTmps.clear(); StrPool.clear(); CodeBytes.clear(); A64Words.clear(); FnOffsets.clear();
+    CallSites.clear(); ObjFixups.clear(); X64Mem.clear();
+}
+
 fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
     uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
 {
     cache_init(use_cache);
-    State.clear();
+    reset_compiler_tables();
     let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0);
     build_words();
     build_symbols();
@@ -60,6 +71,13 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
     build_constructs();
 
     load_workspace(in_path);
+    let is_exe_mode = is_mode(mode, "--exe-arm64")
+        || is_mode(mode, "--exe-x86_64")
+        || is_mode(mode, "--test-exe-arm64")
+        || is_mode(mode, "--test-exe-x86_64");
+    if is_exe_mode {
+        let _rt_ok = link_boot_rt();
+    }
 
     // Tier-1 Unison-inspired workspace object cache: instant < 5 ms hit when sources are unchanged!
     let is_obj_mode = is_mode(mode, "--obj-arm64")
@@ -226,6 +244,24 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
         Console.print("[axiomc-self] X86_64 TEST OBJ OK | modules:", LoadedMods.len(), "| code_bytes:", CodeBytes.len(), "| obj_bytes:", bytes);
         return;
     }
+    if is_mode(mode, "--test-exe-arm64") {
+        check_backend_tests(0);
+        let bytes = emit_arm64_exe_tests();
+        if !Out.write_exec_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] ARM64 TEST EXE OK | modules:", LoadedMods.len(), "| insns:", State[0].tmp, "| exe_bytes:", bytes);
+        return;
+    }
+    if is_mode(mode, "--test-exe-x86_64") {
+        check_backend_tests(0);
+        let bytes = emit_x86_64_exe_tests();
+        if !Out.write_exec_file(out_path) {
+            output_failed(out_path);
+        }
+        Console.print("[axiomc-self] X86_64 TEST EXE OK | modules:", LoadedMods.len(), "| code_bytes:", CodeBytes.len(), "| exe_bytes:", bytes);
+        return;
+    }
     if is_mode(mode, "--x86_64") || is_mode(mode, "--x86_64-cert") {
         check_backend(3);
         let bytes = emit_x86_64_elf();
@@ -355,9 +391,72 @@ fn cli_native_obj_mode(is_tests: bool) -> str
     "--asm-x86_64-darwin"
 }
 
+fn cli_try_direct_exe(src: str, out_bin: str, is_tests: bool) -> bool
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+{
+    let host = sys_host();
+    if host != "darwin-arm64" && host != "linux-x86_64" {
+        return false;
+    }
+    if boot_rt_file().len() == 0 {
+        return false;
+    }
+    cache_init(false);
+    reset_compiler_tables();
+    let _s = State.insert("", 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0);
+    build_words();
+    build_symbols();
+    build_types();
+    build_methods();
+    build_constructs();
+    load_workspace(src);
+    if !link_boot_rt() {
+        return false;
+    }
+    State[0].code = 2;
+    let _tokens = lex_source();
+    parse_all();
+    State[0].code = 3;
+    check_all();
+    let mut hnid: u64 = 1;
+    while hnid < AstNodes.len() {
+        if AstNodes[hnid].kind == 283 {
+            let mut hmsg = StrBuf.with_capacity(96);
+            hmsg.push_str("[TYPED_HOLE] unfilled typed hole `?` expects `");
+            hmsg.push_str(type_name(AstNodes[hnid].ty));
+            hmsg.push_str("` — run `axiomc holes` for completion context");
+            refuse(AstNodes[hnid].tok, hmsg.as_str());
+        }
+        hnid += 1;
+    }
+    State[0].code = 5;
+    let proven = prove_all();
+    report_proofs(proven, false);
+    if is_tests {
+        check_backend_tests(0);
+    } else {
+        check_backend(0);
+    }
+    let bytes = if host == "darwin-arm64" {
+        emit_arm64_exe_try(is_tests)
+    } else {
+        emit_x86_64_exe_try(is_tests)
+    };
+    if bytes == 0 {
+        return false;
+    }
+    if !Out.write_exec_file(out_bin) {
+        output_failed(out_bin);
+    }
+    true
+}
+
 fn cli_build_native_bin(src: str, out_bin: str, is_tests: bool, use_cache: bool) -> bool
     uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
 {
+    if cli_try_direct_exe(src, out_bin, is_tests) {
+        return true;
+    }
     let host = sys_host();
     let mode = cli_native_obj_mode(is_tests);
     let mut obj_p = StrBuf.with_capacity(64);
@@ -485,9 +584,11 @@ fn is_low_level_flag(flag: str) -> bool {
         || is_mode(flag, "--exe-x86_64")
         || is_mode(flag, "--test-asm-arm64")
         || is_mode(flag, "--test-obj-arm64")
+        || is_mode(flag, "--test-exe-arm64")
         || is_mode(flag, "--test-asm-x86_64")
         || is_mode(flag, "--test-asm-x86_64-darwin")
         || is_mode(flag, "--test-obj-x86_64")
+        || is_mode(flag, "--test-exe-x86_64")
         || is_mode(flag, "--x86_64")
         || is_mode(flag, "--x86_64-cert")
 }

@@ -19,16 +19,10 @@ before the rule was introduced. Conditional comparisons do not qualify.
 Use a fresh directory so inference leaves the original programs unchanged.
 
 ```sh
-cargo build --locked --bin axiom
-a=target/debug/axiom
-d=$(mktemp -d)
-cp examples/stable_indices/argsort.ax examples/index_lookup/search.ax "$d/"
-cp examples/index_lookup/demo.ax.in "$d/main.ax"
-"$a" infer-specs "$d/argsort.ax" --write --json
-"$a" infer-specs "$d/search.ax" --write --json
-"$a" check "$d/main.ax" --json --no-cache
-"$a" run "$d/main.ax"
-"$a" run "$d/main.ax" --jit
+make build
+./axiom check examples/index_lookup/search.ax --json
+./axiom check examples/index_lookup/transitive.ax --json
+sh bootstrap/tests/loops.sh "$PWD/target/bootstrap/axiomc-native"
 ```
 
 Both executions should return 42. The example rebuilds the index per call.

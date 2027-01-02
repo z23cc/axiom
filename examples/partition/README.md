@@ -4,13 +4,10 @@ Run from the repository root. Use a temporary copy so the example stays
 unannotated for the next inference run.
 
 ```sh
-cargo build --locked --bin axiom
-work=$(mktemp -d)
-cp examples/partition/*.ax "$work/"
-target/debug/axiom infer-specs "$work/search.ax" --write
-target/debug/axiom check "$work/range.ax" --no-cache --json
-target/debug/axiom run "$work/demo.ax"
-target/debug/axiom run "$work/demo.ax" --jit
+make build
+./axiom check examples/partition/search.ax --json
+./axiom check examples/partition/range.ax --json
+./axiom run examples/partition/demo.ax
 ```
 
 The demo returns 42 on both engines with a supported JIT. It checks
@@ -49,6 +46,5 @@ assumed at the call sites are themselves proved. The descending
 searches have local contracts and execution tests only.
 
 ```sh
-cargo test --locked --test verification -- partition_inference:: partition_execution:: range_certificate::
-python3 -B bench/verification/partition.py target/debug/axiom --require-all
+sh bootstrap/tests/loops.sh "$PWD/target/bootstrap/axiomc-native"
 ```

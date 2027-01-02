@@ -219,6 +219,39 @@ fn stdlib_file(name: str) -> str
     local
 }
 
+pub fn boot_rt_file() -> str
+    uses { Ffi, Out }
+{
+    if sys_exists("bootstrap/boot_rt.ax") {
+        return "bootstrap/boot_rt.ax";
+    }
+    if sys_exists("stdlib/boot_rt.ax") {
+        return "stdlib/boot_rt.ax";
+    }
+    let exe = sys_exe();
+    let mut slash = exe.len();
+    while slash > 0 && exe.byte_at_or(slash - 1, 0) != 47 {
+        slash -= 1;
+    }
+    if slash > 0 {
+        Out.reset();
+        Out.slice(exe, 0, slash);
+        Out.str("../stdlib/boot_rt.ax");
+        let p1 = Out.snapshot();
+        if sys_exists(p1) {
+            return p1;
+        }
+        Out.reset();
+        Out.slice(exe, 0, slash);
+        Out.str("../../bootstrap/boot_rt.ax");
+        let p2 = Out.snapshot();
+        if sys_exists(p2) {
+            return p2;
+        }
+    }
+    ""
+}
+
 // Keep this list in sync with the modules in stdlib/. Only these names
 // may fall back to the checkout's sources, relative to the working directory.
 fn builtin_module(name: str) -> bool {
@@ -779,6 +812,23 @@ fn link_http()
         refuse_at(0, "cannot read stdlib/std_http.ax, which this program uses");
     }
     mark_import(0, http - 1);
+}
+
+pub fn link_boot_rt() -> bool
+    uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
+{
+    let mut i: u64 = 0;
+    while i < LoadedMods.len() {
+        if State[0].text.slice_eq(LoadedMods[i].name_start, LoadedMods[i].name_start + LoadedMods[i].name_len, "boot_rt") {
+            return true;
+        }
+        i += 1;
+    }
+    let path = boot_rt_file();
+    if path.len() == 0 {
+        return false;
+    }
+    try_module(path, 0) != 0
 }
 
 pub fn load_workspace(entry_path: str)

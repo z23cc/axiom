@@ -44,19 +44,30 @@ files (`--obj-arm64` / `--obj-x86_64`) on **both** Apple Silicon and Linux x86_6
 **zero Rust, zero LLVM, zero C runtime linked into the compiler, zero `cc`/`as`/`ld`,
 and zero external `z3`** on Stage 1–3:
 
-- **Pure-Axiom Runtime (`boot_rt.ax`) + Minimal Portable Shim (`runtime/ax_sys_shim.c`)**:
-  All 80 compiler runtime primitives—direct kernel `mmap` chunk allocator, O(1) length-headed
-  strings, `Vec<u64>`, `Vec<u8>`, `Map<u64, u64>`, `Map<str, u64>`, `StrBuf`, `Out`,
-  FIPS 180-4 SHA-256, Apple Silicon Mach-O ad-hoc CodeDirectory signing, decimal-to-IEEE-754
-  `f64` parsing, buffered stdout, directory traversal, `realpath`, `fork`/`execve`/`wait4`,
-  and Z3 fallback pipes—are written in 100% pure Axiom using `RawMem` intrinsics (`svc #0x80`
-  on Darwin arm64 / `syscall` on Linux x86_64). A minimal ~110-line portable C POSIX shim
-  (`runtime/ax_sys_shim.c`) is also provided for C-hosted ports.
-- **Built-in Pure-Axiom SMT Solver (`boot_smt.ax`)**:
-  Sound and complete decision procedure for quantifier-free Boolean + 1-variable linear
-  integer arithmetic with exact 128-bit signed arithmetic and inline `define-fun` expansion.
-  Proves all 8 compiler contracts in < 1 ms with zero external `z3` process, falling back
-  seamlessly to external `z3` for quantified, array, or multi-variable obligations.
+- **Pure-Axiom Runtime (`boot_rt.ax`) + Zero-`cc` User Executables + Minimal Portable Shim (`runtime/ax_sys_shim.c`)**:
+  All compiler and standard user-program runtime primitives—direct kernel `mmap` chunk
+  allocator, O(1) length-headed strings (`trim`/`replace`/`split`/`to_lower`/`to_upper`/concat),
+  `Vec<u64>`, `Vec<u8>`, `Map<u64, u64>`, `Map<str, u64>` (with tombstone removal & clone),
+  `StrBuf`, `Out`, FIPS 180-4 SHA-256, Apple Silicon Mach-O ad-hoc CodeDirectory signing,
+  IEEE-754 `f64` parser & formatter, buffered stdout, directory traversal, `realpath`,
+  `fork`/`execve`/`wait4`, and Z3 fallback pipes—are written in 100% pure Axiom using
+  `RawMem` intrinsics (`svc #0x80` on Darwin arm64 / `syscall` on Linux x86_64). `./axiom build`,
+  `run`, and `test` auto-link `boot_rt.ax` to emit standalone zero-C executables directly
+  (~32 ms build, automatic C-runtime fallback only for FFI/`Net`/`Tensor`/`Channel`).
+- **Built-in Pure-Axiom Multi-Variable SMT Solver (`boot_smt.ax`)**:
+  Sound decision procedure for quantifier-free Boolean + multi-variable linear integer
+  arithmetic (up to 8 Int vars, 8 Bool vars, `ite`, constant multiplication, `Option<Int>`,
+  and `define-fun` expansion) using exact 128-bit signed arithmetic, Boolean constant folding,
+  unit-equality substitution, Fourier-Motzkin elimination with GCD floor tightening, early
+  conflict pruning, and AST-verified concrete integer model extraction. Proves all 8 compiler
+  contracts, `examples/pure_core.ax`, `examples/typestate/ticket.ax`, and >80% of
+  `stdlib/std_math.ax` queries with zero external `z3` process, falling back seamlessly to
+  external `z3` for quantified, array, or nonlinear obligations.
+- **Loop-Weighted Register Allocation & Strength Reduction (`boot_arm64_asm.ax`, `boot_x86_64_asm.ax`)**:
+  Assigns the hottest loop-weighted scalar locals to callee-saved registers (`x19..x28` +
+  independent `d8..d15` for `f64` on ARM64; `rbx, r12..r15` on x86_64), folds constant-constant
+  expressions, eliminates identity ops, and strength-reduces power-of-2 unsigned `/`, `%`, `*`,
+  `*%`, and contiguous bitmask ops to single-cycle shifts and masks.
 - **Apple Silicon (`Darwin-arm64`) — `--exe-arm64` & `--obj-arm64` (`boot_arm64_obj.ax`)**:
   Pure-Axiom two-pass in-memory AArch64 assembler, streaming machine-code peephole
   optimizer, and both Mach-O `MH_EXECUTE` (ad-hoc SHA-256 signed, ~825 KB standalone

@@ -3,19 +3,10 @@
 Run from the repository root with Z3 available.
 
 ```sh
-cargo build --locked --bin axiom --example insertion_check
-target/debug/examples/insertion_check examples/insertion_check/sort.ax > proof.json
-python3 - <<'PY'
-import json, pathlib, tempfile, subprocess
-report = json.load(open("proof.json"))
-assert report["status"] == "proven"
-with tempfile.TemporaryDirectory() as tmp:
-    for part in ("annotated_source", "induction_source"):
-        path = pathlib.Path(tmp, part + ".ax")
-        path.write_text(report[part])
-        subprocess.run(["target/debug/axiom", "check", str(path),
-                        "--no-cache", "--json"], check=True)
-PY
+make build
+./axiom check examples/insertion_check/sort.ax --json
+./axiom check examples/insertion_check/stability.ax --json
+./axiom check examples/insertion_check/argsort.ax --json
 ```
 
 The example checks one source pattern for arbitrary vector lengths.
@@ -93,5 +84,4 @@ uses the induction argument above and trusts the template recognizer
 and specialization. The template correspondence is not a machine-checked metatheorem.
 No claim covers general record sorts, resource limits or compiled machine code.
 
-See the [benchmark](../../bench/verification/insertion.md) for the
-accepted patterns, rejection controls and interpreter comparisons.
+See `bootstrap/tests/proof-mix.sh` and `bootstrap/tests/vecmove.sh` for the active self-hosted verification tests.
