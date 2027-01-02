@@ -245,17 +245,51 @@ fn cli_ensure_runtime() -> bool
     true
 }
 
+fn cli_prebuilt_rt_archive() -> str
+    uses { Ffi }
+{
+    let exe = sys_exe();
+    let mut slash = exe.len();
+    while slash > 0 && exe.byte_at_or(slash - 1, 0) != 47 {
+        slash -= 1;
+    }
+    if slash == 0 {
+        return "";
+    }
+    let bin_dir = exe.slice(0, slash);
+    let mut p1 = StrBuf.with_capacity(bin_dir.len() + 32);
+    p1.push_str(bin_dir);
+    p1.push_str("../lib/libaxiom_rt.a");
+    if sys_exists(p1.as_str()) {
+        return p1.as_str();
+    }
+    let mut p2 = StrBuf.with_capacity(bin_dir.len() + 32);
+    p2.push_str(bin_dir);
+    p2.push_str("libaxiom_rt.a");
+    if sys_exists(p2.as_str()) {
+        return p2.as_str();
+    }
+    ""
+}
+
 fn cli_link_obj(obj_path: str, out_bin: str) -> bool
     uses { Ffi, Console }
 {
-    if !cli_ensure_runtime() {
+    let rt_a = cli_prebuilt_rt_archive();
+    if rt_a.len() == 0 && !cli_ensure_runtime() {
         return false;
     }
     let host = sys_host();
-    let mut cmd = StrBuf.with_capacity(256);
+    let mut cmd = StrBuf.with_capacity(320);
     cmd.push_str("cc ");
     cmd.push_str(obj_path);
-    cmd.push_str(" target/bootstrap/runtime/axiom_core.o target/bootstrap/runtime/ax_bytes_hw.o ");
+    if rt_a.len() > 0 {
+        cmd.push_str(" ");
+        cmd.push_str(rt_a);
+        cmd.push_str(" ");
+    } else {
+        cmd.push_str(" target/bootstrap/runtime/axiom_core.o target/bootstrap/runtime/ax_bytes_hw.o ");
+    }
     if host == "darwin-arm64" || host == "darwin-x86_64" {
         cmd.push_str("-Wl,-dead_strip -o ");
     } else {
@@ -723,6 +757,35 @@ fn main() -> u64
         Io.exit(0);
         return 0;
     }
+    if args >= 2 && is_mode(first, "primer") {
+        let json_m = args >= 3 && is_mode(Io.arg(2).unwrap_or(""), "--json");
+        sys_stdout(tool_primer(json_m));
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 3 && is_mode(first, "explain") {
+        let json_m = args >= 4 && is_mode(Io.arg(3).unwrap_or(""), "--json");
+        sys_stdout(tool_explain(Io.arg(2).unwrap_or(""), json_m));
+        Io.exit(0);
+        return 0;
+    }
+    if args >= 5 && is_mode(first, "rename") {
+        let path = Io.arg(2).unwrap_or("");
+        let old_n = Io.arg(3).unwrap_or("");
+        let new_n = Io.arg(4).unwrap_or("");
+        let mut write_m = false;
+        let mut json_m = false;
+        let mut ai: u64 = 5;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "--write") { write_m = true; }
+            if is_mode(a, "--json") { json_m = true; }
+            ai += 1;
+        }
+        sys_stdout(tool_rename(path, old_n, new_n, write_m, json_m));
+        Io.exit(0);
+        return 0;
+    }
 
     // Low-level deterministic compiler flags (backward-compatible with Stage-1/2/3 & check.sh)
     if args == 3 && is_mode(first, "--verify-only") {
@@ -745,7 +808,7 @@ fn main() -> u64
         compile(first, Io.arg(2).unwrap_or(""), Io.arg(3).unwrap_or(""), false);
         return 0;
     }
-    Console.print("Usage: axiomc <check|build|run|test|self-host|repo-map|context-pack|slice|fmt|fix|mcp> ... | [--cache] [--llvm|--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|--asm-x86_64|--obj-x86_64|--test-obj-arm64|--test-obj-x86_64|--x86_64[-cert]] <in.ax> <out>");
+    Console.print("Usage: axiomc <check|build|run|test|self-host|repo-map|context-pack|slice|impact|patch|diff-verify|rename|primer|explain|init|pkg|doc|fmt|fix|lsp|mcp> ... | [--cache] [--llvm|--wasm|--arm64[-cert]|--asm-arm64|--obj-arm64|--asm-x86_64|--obj-x86_64|--test-obj-arm64|--test-obj-x86_64|--x86_64[-cert]] <in.ax> <out>");
     Io.exit(1);
     1
 }

@@ -60,6 +60,24 @@ fn expect(k: u64, what: str) -> u64
     bump()
 }
 
+// Consumes `>`, splitting a `>>` token (kind 78) in place for nested generic types like `Option<Vec<u64>>`.
+fn expect_gt() -> u64
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    if peek_k() == 64 {
+        return bump();
+    }
+    if peek_k() == 78 {
+        let p = State[0].pos;
+        Tokens[p].kind = 64;
+        Tokens[p].start += 1;
+        Tokens[p].len = 1;
+        return p;
+    }
+    refuse_expected("`>`");
+    0
+}
+
 // The parser and the checker count levels, so no later walk of the tree runs out of stack.
 pub fn enter(tok: u64)
     uses { State, LoadedMods, Tokens, Io, Out, Console }
@@ -158,6 +176,22 @@ fn parse_struct_literal() -> u64
     if (tok_is(name, "Result") || tok_is(name, "Option")) && peek_k() == 62 {
         refuse_old_value(name);
     }
+    let mut targs: u64 = 0;
+    let mut ttail: u64 = 0;
+    if eat(62) {
+        while true {
+            let t = expect(20, "a type argument");
+            ttail = append_item(ttail, t);
+            if targs == 0 {
+                targs = ttail;
+            }
+            if peek_k() == 64 || peek_k() == 78 {
+                let _gt = expect_gt();
+                break;
+            }
+            let _cm = expect(34, "`,` or `>`");
+        }
+    }
     let mut state: u64 = 0;
     if eat(38) {
         state = expect(20, "a state name");
@@ -188,7 +222,7 @@ fn parse_struct_literal() -> u64
     if state != 0 {
         return new_node(122, name, state, head, 0);
     }
-    new_node(41, name, 0, head, 0)
+    new_node(41, name, targs, head, 0)
 }
 
 // The query after `(from..to)`, whose tokens are read.
@@ -219,15 +253,26 @@ fn parse_option_payload() -> u64
 {
     let _lt = expect(62, "`<T>` after `Option`");
     let name = expect(20, "a payload type");
-    let _gt = expect(64, "`>`");
+    let _gt = expect_gt();
     name
 }
 
-// StrBuf or `Vec` or `Map` with its parameters, after the name.
+// StrBuf or `Vec`, `Map`, `Channel` with its parameters, after the name.
 fn container_start(name: u64) -> bool
     uses { State, Tokens }
 {
-    tok_is(name, "StrBuf") || (peek_k() == 62 && (tok_is(name, "Vec") || tok_is(name, "Map")))
+    tok_is(name, "StrBuf") || (peek_k() == 62 && (tok_is(name, "Vec") || tok_is(name, "Map") || tok_is(name, "Channel")))
+}
+
+fn parse_container_scalar(tok: u64) -> u64
+    uses { State, Tokens }
+{
+    if tok_is(tok, "u64") { return 2; }
+    if tok_is(tok, "bool") { return 3; }
+    if tok_is(tok, "str") { return 4; }
+    if tok_is(tok, "f64") { return 6; }
+    if tok_is(tok, "i64") { return 7; }
+    0
 }
 
 fn parse_container(name: u64) -> u64
@@ -241,21 +286,30 @@ fn parse_container(name: u64) -> u64
     let mut ty: u64 = 0;
     if tok_is(name, "Map") {
         let _comma = expect(34, "`,`");
-        let value = expect(20, "`u64`");
-        if tok_is(value, "u64") && tok_is(elem, "str") {
-            ty = 14;
-        } else if tok_is(value, "u64") && tok_is(elem, "u64") {
-            ty = 16;
+        let value = expect(20, "a value type");
+        let vty = parse_container_scalar(value);
+        if vty != 0 && tok_is(elem, "str") {
+            ty = map_str_type(vty);
+        } else if vty != 0 && tok_is(elem, "u64") {
+            ty = map_u64_type(vty);
+        }
+    } else if tok_is(name, "Channel") {
+        let ety = parse_container_scalar(elem);
+        if ety != 0 {
+            ty = chan_type(ety);
         }
     } else if tok_is(elem, "u8") {
         ty = 10;
-    } else if tok_is(elem, "u64") {
-        ty = 5;
+    } else {
+        let ety = parse_container_scalar(elem);
+        if ety != 0 {
+            ty = vec_type(ety);
+        }
     }
     if ty == 0 {
-        refuse(elem, "only Vec<u8>, Vec<u64>, Map<str, u64> and Map<u64, u64> are supported as containers with a type parameter");
+        refuse(elem, "only Vec<u8|u64|i64|f64|bool|str> and Map<u64|str, u64|i64|f64|bool|str> are supported as containers");
     }
-    let _gt = expect(64, "`>`");
+    let _gt = expect_gt();
     ty
 }
 
@@ -344,7 +398,7 @@ fn parse_name_expr() -> u64
         let ty = parse_container(name);
         let _dot = expect(38, "`.` after the container type");
         let constructor = expect(20, "the name of a constructor");
-        if (ty == 5 || ty == 10) && tok_is(constructor, "new") {
+        if (ty == 5 || ty == 10 || is_poly_vec(ty)) && tok_is(constructor, "new") {
             refuse_old_list(name);
         }
         let _lp = expect(30, "`(`");
@@ -380,6 +434,10 @@ fn parse_name_expr() -> u64
         return parse_struct_literal();
     }
     if eat(38) {
+        if peek_k() == 21 {
+            let idx_tok = bump();
+            return new_node(43, name, idx_tok, 0, 0);
+        }
         let meth = expect(20, "the name of a method or field");
         // Stage-0 resolves these as literals before field and enum lookup.
         if tok_is(name, "U64") {
@@ -568,6 +626,107 @@ fn parse_format() -> u64
     new_node(242, tok, 0, head, 0)
 }
 
+fn parse_closure() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let tok = State[0].pos;
+    let first_node = AstNodes.len();
+    let mut phead: u64 = 0;
+    let mut ptail: u64 = 0;
+    let mut pcount: u64 = 0;
+    if !eat(71) {
+        let _open = expect(47, "`|`");
+        while peek_k() != 47 {
+            let pname = expect(20, "a closure parameter name");
+            let mut pty: u64 = 0;
+            if eat(35) {
+                pty = expect(20, "a closure parameter type");
+            }
+            let e0 = ListItems.len();
+            let _i0 = ListItems.insert(pname, 0);
+            let _i1 = ListItems.insert(pty, 0);
+            if phead == 0 {
+                phead = e0;
+            } else {
+                ListItems[ptail].next = e0;
+            }
+            ptail = e0;
+            pcount += 1;
+            if pcount > 4 {
+                refuse(pname, "closures support up to 4 parameters");
+            }
+            if peek_k() != 47 {
+                let _cm = expect(34, "`,` or `|`");
+            }
+        }
+        let _close = bump();
+    }
+    let mut ret_tok: u64 = 0;
+    if eat(37) {
+        ret_tok = expect(20, "a closure return type");
+    }
+    let mut body_expr: u64 = 0;
+    let mut body_tok: u64 = 0;
+    if peek_k() == 32 {
+        body_tok = State[0].pos;
+        let _lb = bump();
+        let mut depth: u64 = 1;
+        while depth > 0 && peek_k() != 99 {
+            let bk = bump();
+            if Tokens[bk].kind == 32 { depth += 1; }
+            else if Tokens[bk].kind == 33 { depth -= 1; }
+        }
+    } else {
+        body_expr = parse_expr();
+    }
+    let nid = new_node(278, tok, phead, body_expr, pcount);
+    AstNodes[nid].d = ret_tok;
+    AstNodes[nid].e = body_tok;
+    AstNodes[nid].f = first_node;
+    nid
+}
+
+fn parse_handle() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let tok = bump();
+    let body = parse_expr();
+    let _wk = expect(282, "`with`");
+    let eff_tok = expect(20, "an effect name");
+    let _lb = expect(32, "`{`");
+    let mut arms_head: u64 = 0;
+    let mut arms_tail: u64 = 0;
+    while peek_k() != 33 {
+        let op_tok = expect(20, "an effect operation name");
+        let _lp = expect(30, "`(`");
+        let mut phead: u64 = 0;
+        let mut ptail: u64 = 0;
+        let mut pcount: u64 = 0;
+        while peek_k() != 31 {
+            let pname = expect(20, "an effect handler parameter name");
+            ptail = append_item(ptail, pname);
+            if phead == 0 { phead = ptail; }
+            pcount += 1;
+            if peek_k() != 31 {
+                let _cm = expect(34, "`,` or `)`");
+            }
+        }
+        let _rp = bump();
+        let _arr = expect(48, "`=>`");
+        let first_node = AstNodes.len();
+        let arm_expr = parse_expr();
+        let arm = new_node(211, op_tok, arm_expr, phead, pcount);
+        AstNodes[arm].d = first_node;
+        arms_tail = append_item(arms_tail, arm);
+        if arms_head == 0 { arms_head = arms_tail; }
+        if peek_k() != 33 {
+            let _cm = expect(34, "`,` or `}`");
+        }
+    }
+    let _rb = bump();
+    new_node(281, tok, body, eff_tok, arms_head)
+}
+
 fn parse_primary() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
@@ -615,6 +774,12 @@ fn parse_primary() -> u64
         }
         return new_node(25, tok, cond, yes, no);
     }
+    if k == 47 || k == 71 {
+        return parse_closure();
+    }
+    if k == 281 {
+        return parse_handle();
+    }
     if k != 9 && k != 10 && k != 19 && k != 21 && k != 22 && k != 23 && k != 30 && k != 39 {
         refuse_expected("an expression");
     }
@@ -645,6 +810,23 @@ fn parse_primary() -> u64
         return new_node(21, tok, 0, items, list_len(items));
     }
     let inner = parse_expr();
+    if eat(34) {
+        let mut head = append_item(0, inner);
+        let mut tail = head;
+        let mut cnt: u64 = 1;
+        while peek_k() != 31 {
+            tail = append_item(tail, parse_expr());
+            cnt += 1;
+            if cnt > 4 {
+                refuse(tok, "tuples support up to 4 elements");
+            }
+            if peek_k() != 31 {
+                let _cm = expect(34, "`,` or `)`");
+            }
+        }
+        let _rp = bump();
+        return new_node(276, tok, cnt, head, 0);
+    }
     if eat(271) {
         let to = parse_expr();
         let _end = expect(31, "`)`");
@@ -698,6 +880,10 @@ fn parse_postfix(value: u64) -> u64
     let tok = bump();
     if Tokens[tok].kind == 185 {
         return new_node(192, tok, value, 0, 0);
+    }
+    if peek_k() == 21 {
+        let idx_tok = bump();
+        return new_node(195, idx_tok, value, 0, 0);
     }
     let name = expect(20, "the name of a field or method");
     if eat(30) {
@@ -816,7 +1002,7 @@ fn exported_name(pub_tok: u64) -> u64
         i += 1;
     }
     let k = Tokens[i].kind;
-    if k == 2 || k == 12 || k == 16 || k == 29 || k == 80 || k == 92 {
+    if k == 2 || k == 12 || k == 16 || k == 29 || k == 80 || k == 92 || k == 274 || k == 280 {
         return i + 1;
     }
     0
@@ -881,7 +1067,7 @@ fn item_keyword(tok: u64) -> u64
         i += 1;
     }
     let k = Tokens[i].kind;
-    if k == 2 || k == 12 || k == 16 || k == 17 || k == 29 || k == 80 || k == 92 {
+    if k == 2 || k == 12 || k == 16 || k == 17 || k == 29 || k == 80 || k == 92 || k == 274 || k == 280 {
         return i;
     }
     0
@@ -1053,6 +1239,19 @@ pub fn type_code(tok: u64) -> u64
     if decl == 0 || !is_type_item(decl) {
         return 0;
     }
+    if item_kind(decl) == 29 && Tokens[decl + 1].kind == 62 {
+        return 0;
+    }
+    Tokens[decl].item
+}
+
+pub fn generic_struct_def(tok: u64) -> u64
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let decl = find_item(tok, 1);
+    if decl == 0 || item_kind(decl) != 29 || Tokens[decl + 1].kind != 62 {
+        return 0;
+    }
     Tokens[decl].item
 }
 
@@ -1060,24 +1259,33 @@ fn is_type_item(decl: u64) -> bool
     uses { Tokens }
 {
     let kind = item_kind(decl);
-    kind == 29 || kind == 80 || kind == 92
+    kind == 29 || kind == 80 || kind == 92 || kind == 274
 }
 
 // The rows of Types for the declared types have names only for diagnostics.
 pub fn builtin_type(tok: u64) -> u64
     uses { State, Tokens, Types }
 {
-    let mut i: u64 = 0;
-    while i < Types.len() {
-        let ty = Types[i].ty;
-        if is_enum_type(ty) || is_struct_type(ty) || is_state_type(ty) {
-            return 0;
-        }
-        if tok_is(tok, Types[i].name) {
-            return ty;
-        }
-        i += 1;
+    let len = Tokens[tok].len;
+    if len != 3 && len != 4 && len != 11 {
+        return 0;
     }
+    let b0 = State[0].text.byte_at_or(Tokens[tok].start, 0);
+    if len == 3 {
+        if b0 == 117 && tok_is(tok, "u64") { return 2; }
+        if b0 == 102 && tok_is(tok, "f64") { return 6; }
+        if b0 == 105 && tok_is(tok, "i64") { return 7; }
+        if b0 == 115 && tok_is(tok, "str") { return 4; }
+        if b0 == 86 && tok_is(tok, "Vec") { return 5; }
+        if b0 == 77 && tok_is(tok, "Map") { return 16; }
+        if b0 == 80 && tok_is(tok, "Ptr") { return 17; }
+        return 0;
+    }
+    if len == 4 {
+        if b0 == 98 && tok_is(tok, "bool") { return 3; }
+        return 0;
+    }
+    if b0 == 72 && tok_is(tok, "HttpHandler") { return 1152921504606846976; }
     0
 }
 
@@ -1121,6 +1329,21 @@ pub fn type_name(ty: u64) -> str
     if is_secret_type(ty) {
         return "a Secret parameter";
     }
+    if is_poly_vec(ty) {
+        return "Vec";
+    }
+    if is_poly_map_u64(ty) {
+        return "Map";
+    }
+    if is_poly_map_str(ty) {
+        return "Map<str, u64>";
+    }
+    if is_chan_type(ty) {
+        return "Channel";
+    }
+    if is_closure_type(ty) {
+        return "closure";
+    }
     if ty >= 100 {
         return "the key of a table";
     }
@@ -1140,7 +1363,154 @@ pub fn secret_type(label: u64) -> u64 {
 }
 
 pub fn is_secret_type(ty: u64) -> bool {
-    ty >= secret_type(0) && ty < handler_type()
+    ty >= secret_type(0) && ty < 17179869184
+}
+
+pub fn vec_type(elem: u64) -> u64 {
+    if elem == 2 { return 5; }
+    17179869184 + elem
+}
+
+pub fn is_poly_vec(ty: u64) -> bool {
+    ty >= 17179869184 && ty < 34359738368
+}
+
+pub fn poly_vec_elem(ty: u64) -> u64 {
+    ty - 17179869184
+}
+
+pub fn map_u64_type(val: u64) -> u64 {
+    if val == 2 { return 16; }
+    34359738368 + val
+}
+
+pub fn is_poly_map_u64(ty: u64) -> bool {
+    ty >= 34359738368 && ty < 68719476736
+}
+
+pub fn poly_map_u64_val(ty: u64) -> u64 {
+    ty - 34359738368
+}
+
+pub fn map_str_type(val: u64) -> u64 {
+    if val == 2 { return 14; }
+    68719476736 + val
+}
+
+pub fn is_poly_map_str(ty: u64) -> bool {
+    ty >= 68719476736 && ty < 137438953472
+}
+
+pub fn poly_map_str_val(ty: u64) -> u64 {
+    ty - 68719476736
+}
+
+pub fn chan_type(elem: u64) -> u64 {
+    137438953472 + elem
+}
+
+pub fn is_chan_type(ty: u64) -> bool {
+    ty >= 137438953472 && ty < 274877906944
+}
+
+pub fn chan_elem(ty: u64) -> u64 {
+    ty - 137438953472
+}
+
+pub fn is_poly_container(ty: u64) -> bool {
+    is_poly_vec(ty) || is_poly_map_u64(ty) || is_poly_map_str(ty) || is_chan_type(ty)
+}
+
+pub fn container_base_ty(ty: u64) -> u64 {
+    if is_poly_vec(ty) { return 5; }
+    if is_poly_map_u64(ty) { return 16; }
+    if is_poly_map_str(ty) { return 14; }
+    if is_chan_type(ty) { return 137438953474; }
+    ty
+}
+
+pub fn container_val_ty(ty: u64) -> u64 {
+    if is_poly_vec(ty) { return poly_vec_elem(ty); }
+    if is_poly_map_u64(ty) { return poly_map_u64_val(ty); }
+    if is_poly_map_str(ty) { return poly_map_str_val(ty); }
+    if is_chan_type(ty) { return chan_elem(ty); }
+    2
+}
+
+pub fn closure_type(fi: u64) -> u64 {
+    274877906944 + fi
+}
+
+pub fn is_closure_type(ty: u64) -> bool {
+    ty >= 274877906944 && ty < 549755813888
+}
+
+pub fn closure_fn(ty: u64) -> u64 {
+    ty - 274877906944
+}
+
+pub fn intern_tuple_struct(packed: u64, arity: u64) -> u64
+    uses { Types, AstNodes, ListItems, Params }
+{
+    let key = arity + packed * 8;
+    let mut cur = AstNodes[0].c;
+    while cur != 0 {
+        if ListItems[cur].node_id == key {
+            return struct_type(ListItems[cur + 1].node_id);
+        }
+        cur = ListItems[cur].next;
+    }
+    let head = Params.len();
+    let mut i: u64 = 0;
+    let mut rem = packed;
+    while i < arity {
+        let fty = rem % 256;
+        rem /= 256;
+        let pid = Params.len();
+        let _p = Params.insert(0, false, fty, 0);
+        if i > 0 {
+            Params[pid - 1].next = pid;
+        }
+        i += 1;
+    }
+    let concrete = new_node(40, 0, head, arity, 0);
+    let ty = struct_type(concrete);
+    let _t = Types.insert("Tuple", ty, false);
+    let entry = ListItems.len();
+    let _e0 = ListItems.insert(key, AstNodes[0].c);
+    let _e1 = ListItems.insert(concrete, 0);
+    AstNodes[0].c = entry;
+    ty
+}
+
+fn parse_tuple_type() -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
+{
+    let lp = expect(30, "`(`");
+    let mut packed: u64 = 0;
+    let mut mult: u64 = 1;
+    let mut arity: u64 = 0;
+    while peek_k() != 31 {
+        let etok = expect(20, "a tuple element type");
+        let ety = type_code(etok);
+        if ety != 2 && ety != 3 && ety != 4 && ety != 6 && ety != 7 {
+            refuse(etok, "tuple elements support scalar types (u64, i64, f64, bool, str)");
+        }
+        packed += ety * mult;
+        mult *= 256;
+        arity += 1;
+        if arity > 4 {
+            refuse(lp, "tuples support up to 4 elements");
+        }
+        if peek_k() != 31 {
+            let _cm = expect(34, "`,` or `)`");
+        }
+    }
+    let _rp = bump();
+    if arity < 2 {
+        refuse(lp, "a tuple type requires at least 2 elements");
+    }
+    intern_tuple_struct(packed, arity)
 }
 
 pub fn handler_type() -> u64 {
@@ -1267,7 +1637,7 @@ fn parse_result_payloads() -> u64
     let ok = expect(20, "a success type");
     let _comma = expect(34, "`,`");
     let _err = expect(20, "an error type");
-    let _gt = expect(64, "`>`");
+    let _gt = expect_gt();
     ok
 }
 
@@ -1277,10 +1647,10 @@ pub fn resolve_result(name: u64) -> u64
     let ok = type_code(name);
     let err = type_code(name + 2);
     let records = is_struct_type(ok) && is_struct_type(err);
-    let enum_error = is_enum_type(err) && (is_struct_type(ok) || ok == 2 || ok == 3 || ok == 4);
-    let text = ok == 4 && is_struct_type(err);
-    if !records && !enum_error && !text {
-        refuse(name, "Result requires two structs or a struct, u64, bool or str with an enum error");
+    let scalar_ok = (ok == 2 || ok == 3 || ok == 4 || ok == 6 || ok == 7) && (is_struct_type(err) || is_enum_type(err));
+    let enum_error = is_enum_type(err) && is_struct_type(ok);
+    if !records && !scalar_ok && !enum_error {
+        refuse(name, "Result requires two structs or a struct, u64, i64, f64, bool or str with a struct or enum error");
     }
     4611686018427387904 + ok * 2147483648 + err
 }
@@ -1339,7 +1709,7 @@ fn parse_state_type(name: u64) -> u64
 {
     let _lt = expect(62, "`<State>` after a typestate name");
     let state = expect(20, "a state name");
-    let _gt = expect(64, "`>`");
+    let _gt = expect_gt();
     resolve_state(name, state)
 }
 
@@ -1348,7 +1718,7 @@ fn parse_key_type() -> u64
 {
     let _lt = expect(62, "`<Table>` after `Key`");
     let name = expect(20, "the name of a table");
-    let _gt = expect(64, "`>`");
+    let _gt = expect_gt();
     let table1 = item_of(name, 12);
     if table1 == 0 {
         refuse_name(name, "undefined table ", "");
@@ -1364,7 +1734,7 @@ fn parse_secret_column() -> u64
     let label = expect(20, "the label `owner`");
     let _comma = expect(34, "`,`");
     let inner = expect(20, "`str`");
-    let _gt = expect(64, "`>`");
+    let _gt = expect_gt();
     if !tok_is(label, "owner") || !tok_is(inner, "str") {
         refuse(label, "only Secret<owner, str> columns are in the self-hosted subset");
     }
@@ -1380,13 +1750,86 @@ fn parse_tainted_type() -> u64
     if !is_foreign_type(ty) {
         refuse(inner, "only Tainted<u64>, i64, bool, str and Ptr are in the self-hosted subset");
     }
-    let _gt = expect(64, "`>`");
+    let _gt = expect_gt();
     tainted_type(ty)
 }
 
-fn parse_signature_type(free_fn: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
+pub fn specialize_struct(def: u64, packed: u64) -> u64
+    uses { State, Tokens, Types, AstNodes, ListItems, Params, Out }
 {
+    let mut cur = AstNodes[def].d;
+    while cur != 0 {
+        if ListItems[cur].node_id == packed {
+            return struct_type(ListItems[cur + 1].node_id);
+        }
+        cur = ListItems[cur].next;
+    }
+    let head = Params.len();
+    let count = AstNodes[def].b;
+    let src = AstNodes[def].c;
+    let mut i: u64 = 0;
+    while i < count {
+        let mut fty = Params[src + i].ty;
+        if is_generic_param(fty) {
+            let idx = generic_param_index(fty);
+            if idx == 0 { fty = packed % 256; }
+            else if idx == 1 { fty = (packed / 256) % 256; }
+            else if idx == 2 { fty = (packed / 65536) % 256; }
+            else { fty = (packed / 16777216) % 256; }
+        }
+        let pid = Params.len();
+        let _p = Params.insert(Params[src + i].name_tok, Params[src + i].is_private, fty, 0);
+        if i > 0 {
+            Params[pid - 1].next = pid;
+        }
+        i += 1;
+    }
+    let concrete = new_node(40, AstNodes[def].tok, head, count, 0);
+    let ty = struct_type(concrete);
+    Out.reset();
+    Out.slice(State[0].text, Tokens[AstNodes[def].tok].start, Tokens[AstNodes[def].tok].len);
+    let _t = Types.insert(Out.snapshot(), ty, false);
+    let entry = ListItems.len();
+    let _e0 = ListItems.insert(packed, AstNodes[def].d);
+    let _e1 = ListItems.insert(concrete, 0);
+    AstNodes[def].d = entry;
+    ty
+}
+
+fn parse_generic_struct_type(tok: u64, def: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
+{
+    let _lt = expect(62, "`<...>` after generic struct");
+    let mut packed: u64 = 0;
+    let mut mult: u64 = 1;
+    let mut count: u64 = 0;
+    while true {
+        let atok = expect(20, "a type argument");
+        let aty = type_code(atok);
+        if aty != 2 && aty != 3 && aty != 4 && aty != 6 && aty != 7 {
+            refuse(atok, "generic struct arguments support scalar types (u64, i64, f64, bool, str)");
+        }
+        packed += aty * mult;
+        mult *= 256;
+        count += 1;
+        if peek_k() == 64 || peek_k() == 78 {
+            let _gt = expect_gt();
+            break;
+        }
+        let _cm = expect(34, "`,` or `>`");
+    }
+    if count != list_len(AstNodes[def].a) {
+        refuse_name(tok, "wrong number of type arguments for ", "");
+    }
+    specialize_struct(def, packed)
+}
+
+fn parse_signature_type(free_fn: bool) -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
+{
+    if free_fn && peek_k() == 30 {
+        return parse_tuple_type();
+    }
     let tok = expect(20, "a type");
     if free_fn && tok_is(tok, "Tainted") {
         return parse_tainted_type();
@@ -1399,6 +1842,12 @@ fn parse_signature_type(free_fn: bool) -> u64
     }
     if free_fn && tok_is(tok, "Option") && peek_k() == 62 {
         return resolve_option(parse_option_payload());
+    }
+    if free_fn && peek_k() == 62 {
+        let gdef = generic_struct_def(tok);
+        if gdef != 0 {
+            return parse_generic_struct_type(tok, gdef);
+        }
     }
     let ty = type_code(tok);
     if ty == 0 {
@@ -1415,7 +1864,7 @@ fn parse_signature_type(free_fn: bool) -> u64
 }
 
 fn parse_if() -> u64
-    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     enter(State[0].pos);
     let tok = expect(5, "`if`");
@@ -1450,33 +1899,76 @@ fn parse_new_value() -> u64
 }
 
 fn parse_let() -> u64
-    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     let _lk = bump();
     let mut is_mut: u64 = 0;
     if eat(4) {
         is_mut = 1;
     }
+    if is_mut == 0 && peek_k() == 30 {
+        let lp = bump();
+        let mut names: u64 = 0;
+        let mut ntail: u64 = 0;
+        let mut cnt: u64 = 0;
+        while peek_k() != 31 {
+            let mut btok: u64 = 0;
+            if peek_k() == 27 {
+                btok = bump();
+            } else {
+                btok = expect(20, "a name or `_`");
+            }
+            ntail = append_item(ntail, btok);
+            if names == 0 {
+                names = ntail;
+            }
+            cnt += 1;
+            if cnt > 4 {
+                refuse(lp, "tuple destructuring supports up to 4 bindings");
+            }
+            if peek_k() != 31 {
+                let _cm = expect(34, "`,` or `)`");
+            }
+        }
+        let _rp = bump();
+        let mut ann: u64 = 0;
+        if eat(35) {
+            ann = parse_tuple_type();
+        }
+        let _eq = expect(50, "`=`");
+        let value = parse_expr();
+        let _sc = expect(36, "`;`");
+        let nid = new_node(277, lp, names, ann, value);
+        AstNodes[nid].d = cnt;
+        return nid;
+    }
     let name = expect(20, "a name");
     let mut ty: u64 = 0;
     let mut container: u64 = 0;
     if eat(35) {
-        // Resolve local annotations after all struct declarations have been read.
-        ty = expect(20, "a type");
-        if container_start(ty) {
-            container = parse_container(ty);
-        } else if tok_is(ty, "Tainted") {
-            // A small code would look like a token, which check_let reads again.
-            let tainted = parse_tainted_type();
-            if tainted != 19 {
-                ty = tainted;
+        if peek_k() == 30 {
+            container = parse_tuple_type();
+            ty = 1;
+        } else {
+            // Resolve local annotations after all struct declarations have been read.
+            ty = expect(20, "a type");
+            if container_start(ty) {
+                container = parse_container(ty);
+            } else if peek_k() == 62 && generic_struct_def(ty) != 0 {
+                container = parse_generic_struct_type(ty, generic_struct_def(ty));
+            } else if tok_is(ty, "Tainted") {
+                // A small code would look like a token, which check_let reads again.
+                let tainted = parse_tainted_type();
+                if tainted != 19 {
+                    ty = tainted;
+                }
+            } else if tok_is(ty, "Result") && peek_k() == 62 {
+                ty = resolve_result(parse_result_payloads());
+            } else if tok_is(ty, "Option") && peek_k() == 62 {
+                ty = resolve_option(parse_option_payload());
+            } else if is_state_type(type_code(ty)) {
+                ty = parse_state_type(ty);
             }
-        } else if tok_is(ty, "Result") && peek_k() == 62 {
-            ty = resolve_result(parse_result_payloads());
-        } else if tok_is(ty, "Option") && peek_k() == 62 {
-            ty = resolve_option(parse_option_payload());
-        } else if is_state_type(type_code(ty)) {
-            ty = parse_state_type(ty);
         }
     }
     let _eq = expect(50, "`=`");
@@ -1490,7 +1982,7 @@ fn parse_let() -> u64
 // The body comes after the bounds, as for `while`. Only half-open ranges have
 // a `for` in Stage-0.
 fn parse_for() -> u64
-    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     let _fk = bump();
     let name = expect(20, "the name of a loop variable");
@@ -1935,7 +2427,7 @@ fn return_arm_value(blk: u64)
 // The clauses come in any order. The body starts after all of them, so its
 // first node separates its variables from those of the clauses.
 fn parse_while(tok: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     let cond = parse_expr();
     let mut inv: u64 = 0;
@@ -1980,7 +2472,7 @@ fn parse_while(tok: u64) -> u64
 
 // fn_ret is zero for nested blocks and tests, otherwise the function result type.
 pub fn parse_block(fn_ret: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     enter(State[0].pos);
     let lb = expect(32, "`{`");
@@ -2030,6 +2522,17 @@ pub fn parse_block(fn_ret: u64) -> u64
         } else if k == 25 {
             let _ak = bump();
             stmt = new_node(17, tok, parse_block(0), 0, 0);
+        } else if k == 279 {
+            let _sk = bump();
+            let body_tok = State[0].pos;
+            let _lb = expect(32, "`{` after `spawn`");
+            let mut depth: u64 = 1;
+            while depth > 0 && peek_k() != 99 {
+                let bk = bump();
+                if Tokens[bk].kind == 32 { depth += 1; }
+                else if Tokens[bk].kind == 33 { depth -= 1; }
+            }
+            stmt = new_node(279, tok, body_tok, 0, 0);
         } else {
             let e = parse_expr();
             let nk = peek_k();
@@ -2086,6 +2589,10 @@ fn register_nominal_types(keyword: u64)
                 if !is_enum_type(ty) {
                     refuse(name, "at most 80 enums are in the self-hosted subset");
                 }
+            } else if Tokens[name + 1].kind == 62 {
+                // Generic struct template: registered in `register_generic_structs`.
+                i += 1;
+                continue;
             } else {
                 ty = struct_type(new_node(40, name, 0, 0, 0));
             }
@@ -2098,6 +2605,132 @@ fn register_nominal_types(keyword: u64)
     }
 }
 
+fn register_generic_structs()
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
+{
+    let start = State[0].pos;
+    while peek_k() != 99 {
+        if peek_k() == 29 && State[0].pos + 2 < Tokens.len()
+            && Tokens[State[0].pos + 1].kind == 20 && Tokens[State[0].pos + 2].kind == 62
+        {
+            let _sk = bump();
+            let name = bump();
+            check_type_free(name);
+            let _lt = bump();
+            let mut binders: u64 = 0;
+            let mut btail: u64 = 0;
+            let mut bcount: u64 = 0;
+            while true {
+                let b = expect(20, "a type parameter");
+                if find_binder_ty(binders, b) != 0 {
+                    refuse_name(b, "duplicate type parameter ", "");
+                }
+                bcount += 1;
+                if bcount > 4 {
+                    refuse(b, "generic structs support up to 4 type parameters");
+                }
+                btail = append_item(btail, b);
+                if binders == 0 {
+                    binders = btail;
+                }
+                if peek_k() == 64 || peek_k() == 78 {
+                    let _gt = expect_gt();
+                    break;
+                }
+                let _cm = expect(34, "`,` or `>`");
+            }
+            let _lb = expect(32, "`{`");
+            let head = Params.len();
+            let mut count: u64 = 0;
+            while peek_k() != 33 {
+                let private_field = !eat_pub();
+                let col = expect(20, "the name of a field");
+                let _cl = expect(35, "`:`");
+                let ftok = expect(20, "a field type");
+                let mut fty = find_binder_ty(binders, ftok);
+                if fty == 0 {
+                    if tok_is(ftok, "Option") && peek_k() == 62 {
+                        fty = resolve_option(parse_option_payload());
+                    } else {
+                        fty = type_code(ftok);
+                    }
+                }
+                if fty == 0 {
+                    refuse_name(ftok, "type ", " is not in the self-hosted subset");
+                }
+                add_param(col, fty, count);
+                Params[Params.len() - 1].is_private = private_field;
+                count += 1;
+                if peek_k() != 33 {
+                    let _c = expect(34, "`,` or `}`");
+                }
+            }
+            let _rb = bump();
+            let def = new_node(275, name, binders, count, head);
+            AstNodes[def].e = State[0].pos;
+            Tokens[name].item = def;
+        } else {
+            let _skip = bump();
+        }
+    }
+    State[0].pos = start;
+}
+
+fn skip_type_alias()
+    uses { State, Tokens }
+{
+    while peek_k() != 99 && peek_k() != 36 {
+        let _b = bump();
+    }
+    if peek_k() == 36 {
+        let _sc = bump();
+    }
+}
+
+fn register_type_aliases()
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
+{
+    let start = State[0].pos;
+    let mut depth: u64 = 0;
+    while peek_k() != 99 {
+        let k = peek_k();
+        if k == 32 {
+            depth += 1;
+            let _b = bump();
+        } else if k == 33 && depth > 0 {
+            depth -= 1;
+            let _b = bump();
+        } else if depth == 0 && k == 274 {
+            let _tk = bump();
+            let name = expect(20, "the name of a type alias");
+            let _eq = expect(50, "`=` after type alias name");
+            let target = expect(20, "a target type");
+            let mut ty: u64 = 0;
+            if container_start(target) {
+                ty = parse_container(target);
+            } else if peek_k() == 62 && generic_struct_def(target) != 0 {
+                ty = parse_generic_struct_type(target, generic_struct_def(target));
+            } else if tok_is(target, "Option") && peek_k() == 62 {
+                ty = resolve_option(parse_option_payload());
+            } else if tok_is(target, "Result") && peek_k() == 62 {
+                ty = resolve_result(parse_result_payloads());
+            } else if tok_is(target, "Tainted") && peek_k() == 62 {
+                ty = parse_tainted_type();
+            } else {
+                ty = type_code(target);
+            }
+            if ty == 0 {
+                refuse_name(target, "type ", " is not in the self-hosted subset");
+            }
+            Tokens[name].item = ty;
+            skip_type_alias();
+        } else {
+            let _skip = bump();
+        }
+    }
+    State[0].pos = start;
+}
+
 // What a state holds without a struct. A str has no meaning for the prover beyond its copies.
 pub fn is_state_scalar(ty: u64) -> bool {
     ty == 2 || ty == 4 || is_key_type(ty)
@@ -2106,7 +2739,7 @@ pub fn is_state_scalar(ty: u64) -> bool {
 // Parse these declarations ahead of signatures so later families are visible too.
 // A family's states occupy consecutive nodes. Only concrete states are value types.
 fn register_typestates()
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     let start = State[0].pos;
     while peek_k() != 99 {
@@ -2170,7 +2803,7 @@ fn register_typestates()
 }
 
 fn parse_enum()
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     let _ek = bump();
     let name = expect(20, "the name of an enum");
@@ -2216,7 +2849,7 @@ fn skip_braces()
 
 // The variants have consecutive rows in Params, so the fields get their rows after all of them.
 fn parse_variant_fields(def: u64)
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     let mut i = AstNodes[def].a;
     while i < AstNodes[def].a + AstNodes[def].b {
@@ -2253,7 +2886,7 @@ pub fn variant_fields(ty: u64, tag: u64) -> u64
 }
 
 fn parse_fields(is_struct: bool, visibility: bool) -> u64
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     let _lb = expect(32, "`{`");
     let mut count: u64 = 0;
@@ -2267,6 +2900,8 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
             let mut ty = type_code(tok);
             if tok_is(tok, "Option") && peek_k() == 62 {
                 ty = resolve_option(parse_option_payload());
+            } else if peek_k() == 62 && generic_struct_def(tok) != 0 {
+                ty = parse_generic_struct_type(tok, generic_struct_def(tok));
             } else if !visibility && tok_is(tok, "Key") && peek_k() == 62 {
                 ty = parse_key_type();
             } else if visibility && container_start(tok) {
@@ -2295,7 +2930,7 @@ fn parse_fields(is_struct: bool, visibility: bool) -> u64
 }
 
 fn parse_record(is_durable: bool)
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Tables, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Tables, Io, Out, Console }
 {
     let tk = bump();
     let is_struct = Tokens[tk].kind == 29;
@@ -2345,20 +2980,20 @@ pub fn add_param(name: u64, ty: u64, count: u64)
 
 // Only free functions may accept Secret or borrowed vector parameters.
 fn parse_value_type(self_ty: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     let mut free_fn = self_ty == 0;
     if is_struct_type(self_ty) && peek_k() == 20 {
         let tok = State[0].pos;
         let ty = type_code(tok);
         free_fn = is_struct_type(ty) || is_enum_type(ty) || ty == 17 || ty == handler_type() || tok_is(tok, "Tainted")
-            || tok_is(tok, "Option") || tok_is(tok, "Result");
+            || tok_is(tok, "Option") || tok_is(tok, "Result") || generic_struct_def(tok) != 0;
     }
     parse_signature_type(free_fn)
 }
 
 fn parse_param_type(self_ty: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     if self_ty == 0 && eat(2) {
         let signature = "a pure callback of type fn(u64) -> u64";
@@ -2382,10 +3017,17 @@ fn parse_param_type(self_ty: u64) -> u64
         if !tok_is(inner, "u64") {
             refuse(inner, "only Secret<label, u64> parameters are in the self-hosted subset");
         }
-        let _gt = expect(64, "`>`");
+        let _gt = expect_gt();
         return secret_type(label);
     }
-    if self_ty != 0 || peek_k() != 20 || !tok_is(State[0].pos, "Vec") {
+    if self_ty == 0 && peek_k() == 20 && tok_is(State[0].pos, "Channel") {
+        let ch_tok = bump();
+        if peek_k() == 62 {
+            return parse_container(ch_tok);
+        }
+        return chan_type(2);
+    }
+    if (self_ty != 0 && !is_struct_type(self_ty)) || peek_k() != 20 || !tok_is(State[0].pos, "Vec") {
         return parse_value_type(self_ty);
     }
     parse_vector_type()
@@ -2395,17 +3037,18 @@ fn parse_vector_type() -> u64
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
     let _vec = bump();
-    let _lt = expect(62, "`<u64>` after `Vec`");
+    let _lt = expect(62, "`<T>` after `Vec`");
     let elem = expect(20, "`u64` in `Vec<u64>`");
     if tok_is(elem, "u8") && library_module(Tokens[elem].module_id) {
-        let _end = expect(64, "`>`");
+        let _end = expect_gt();
         return 10;
     }
-    if !tok_is(elem, "u64") {
-        refuse(elem, "only Vec<u64> parameters and results are in the self-hosted subset");
+    let ety = parse_container_scalar(elem);
+    if ety == 0 {
+        refuse(elem, "only Vec<u64|i64|f64|bool|str> parameters and results are in the self-hosted subset");
     }
-    let _gt = expect(64, "`>`");
-    5
+    let _gt = expect_gt();
+    vec_type(ety)
 }
 
 // 93 for a Vec<u64> that `take` passes to the function, 4 for one that `mut` lends to it, else 0.
@@ -2578,7 +3221,7 @@ fn parse_params(self_ty: u64, binders: u64) -> u64
 }
 
 fn parse_result(self_ty: u64, binders: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     if eat(37) {
         if peek_k() == 20 && tok_is(State[0].pos, "unit") {
@@ -2594,7 +3237,7 @@ fn parse_result(self_ty: u64, binders: u64) -> u64
         if is_struct_type(self_ty) && peek_k() == 20 && tok_is(State[0].pos, "Result") {
             return parse_signature_type(true);
         }
-        if self_ty == 0 && peek_k() == 20 && tok_is(State[0].pos, "Vec") {
+        if (self_ty == 0 || is_struct_type(self_ty)) && peek_k() == 20 && tok_is(State[0].pos, "Vec") {
             return parse_vector_type();
         }
         let result = State[0].pos;
@@ -2668,7 +3311,8 @@ fn parse_generic(mi: u64, name: u64)
         if binders == 0 {
             binders = btail;
         }
-        if eat(64) {
+        if peek_k() == 64 || peek_k() == 78 {
+            let _gt = expect_gt();
             break;
         }
         if !eat(34) {
@@ -2810,7 +3454,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
 }
 
 fn parse_test(mi: u64)
-    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
     let tk = bump();
     let name = State[0].pos;
@@ -2908,7 +3552,11 @@ fn parse_impl(mi: u64)
         return;
     }
     if eat(18) {
-        ty = parse_signature_type(false);
+        let target_tok = State[0].pos;
+        ty = parse_signature_type(true);
+        if is_enum_type(ty) {
+            refuse_name(target_tok, "", " may not be the type of a trait impl in the self-hosted subset");
+        }
         let _i = Impls.insert(name, ty);
         impl_id = Impls.len();
     } else if !is_struct_type(ty) {
@@ -3004,6 +3652,37 @@ fn parse_extern(mi: u64)
     AstNodes[0].b = def;
 }
 
+fn parse_effect()
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
+{
+    let _ek = bump();
+    let name = expect(20, "the name of an effect");
+    let _lb = expect(32, "`{`");
+    let mut ops_head: u64 = 0;
+    let mut ops_tail: u64 = 0;
+    let mut op_cnt: u64 = 0;
+    while peek_k() != 33 {
+        let _fk = expect(2, "`fn`");
+        let op_name = expect(20, "the name of an effect operation");
+        let pcount = parse_params(0, 0);
+        let phead = first_param(pcount);
+        let ret = parse_result(0, 0);
+        let _sc = expect(36, "`;`");
+        let op = new_node(282, op_name, phead, pcount, 0);
+        AstNodes[op].ty = ret;
+        AstNodes[op].e = op_cnt;
+        ops_tail = append_item(ops_tail, op);
+        if ops_head == 0 { ops_head = ops_tail; }
+        op_cnt += 1;
+    }
+    let _rb = bump();
+    if op_cnt == 0 {
+        refuse(name, "an effect without operations is not supported");
+    }
+    let edef = new_node(280, name, ops_head, op_cnt, 0);
+    Tokens[name].item = edef;
+}
+
 pub fn parse_all()
     uses { State, LoadedMods, Tokens, Imports, LibraryItems, Types, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, Io, Out, Console }
 {
@@ -3027,7 +3706,9 @@ pub fn parse_all()
     index_names();
     register_nominal_types(80);
     register_nominal_types(29);
+    register_generic_structs();
     register_typestates();
+    register_type_aliases();
     let mut mi: u64 = 0;
     while peek_k() != 99 {
         refuse_priv();
@@ -3066,10 +3747,18 @@ pub fn parse_all()
         } else if k == 92 {
             let family = state_def(Tokens[State[0].pos + 1].item);
             State[0].pos = AstNodes[family].c;
+        } else if k == 274 {
+            skip_type_alias();
+        } else if k == 280 {
+            parse_effect();
         } else if k == 80 {
             parse_enum();
         } else if k == 12 || k == 29 {
-            parse_record(false);
+            if k == 29 && State[0].pos + 2 < Tokens.len() && Tokens[State[0].pos + 2].kind == 62 {
+                State[0].pos = AstNodes[Tokens[State[0].pos + 1].item].e;
+            } else {
+                parse_record(false);
+            }
         } else if k == 16 {
             parse_trait();
         } else if k == 17 {

@@ -1549,7 +1549,10 @@ fn main() -> u64 uses { Acc, Console } {
         .map(|l| serde_json::from_str(l).expect("valid mcp json"))
         .collect();
     assert_eq!(mcp_lines.len(), 2);
-    assert_eq!(mcp_lines[1]["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(
+        mcp_lines[1]["result"]["tools"].as_array().unwrap().len(),
+        12
+    );
 
     // 4. Pure-Axiom LSP 3.17 stdio server (Content-Length framing)
     let mut lsp = Command::new(&stage1_bin)
@@ -1588,6 +1591,287 @@ fn main() -> u64 uses { Acc, Console } {
             && lsp_text.contains("publishDiagnostics")
             && lsp_text.contains("compare"),
         "unexpected LSP stdout:\n{lsp_text}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v35_self_hosted_tuples_closures_concurrency_effects_and_tooling() {
+    use std::process::{Command, Stdio};
+
+    let tmp_dir = temp_folder();
+    let stage1_bin = tmp_dir.join("axiomc_v35_s1");
+    let prog_ax = tmp_dir.join("v35_full.ax");
+
+    let self_path = Path::new("bootstrap/axiomc_self.ax");
+    let ws = load_workspace(self_path).expect("load axiomc_self.ax");
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&ws.merged, &stage1_bin)
+        .expect("compile stage1 fast-linked arm64");
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    axiom::backend::codegen_llvm::compile_to_native(&ws.merged, &stage1_bin, false)
+        .expect("compile stage1 llvm");
+
+    let prog_src = r#"module v35_full
+
+import std_collections;
+import std_compact;
+import std_tokenizer;
+
+type Score = f64;
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+trait Area {
+    fn area(self) -> u64;
+}
+
+struct Rect {
+    w: u64,
+    h: u64,
+}
+
+impl Area for Rect {
+    fn area(self) -> u64 {
+        self.w * self.h
+    }
+}
+
+effect KeyValue {
+    fn get(k: u64) -> u64;
+    fn put(k: u64, v: u64) -> u64;
+}
+
+fn bump_key(k: u64) -> u64
+    uses { KeyValue }
+{
+    let cur = KeyValue.get(k);
+    KeyValue.put(k, cur + 1)
+}
+
+fn swap(p: (u64, f64)) -> (f64, u64) {
+    (p.1, p.0)
+}
+
+fn apply(f: fn(u64) -> u64, x: u64) -> u64 {
+    f(x)
+}
+
+fn opt_chain(x: Option<u64>) -> Option<u64> {
+    let v = x?;
+    Some(v + 5)
+}
+
+fn main() -> u64
+    uses { Console, Task }
+{
+    let pair = new Pair<u64, f64> { first: 10, second: 2.5 };
+    let sc: Score = pair.second * 2.0;
+    let rect = new Rect { w: 6, h: 7 };
+
+    let mut heap = MinHeap.new();
+    heap.push(30);
+    heap.push(10);
+    heap.push(20);
+    let hmin = heap.pop().unwrap_or(0);
+
+    let mut vf: Vec<f64> = [];
+    vf.push(1.25);
+    vf.push(2.75);
+    let mut mf = Map<str, f64>.new();
+    mf["pi"] = 3.5;
+
+    let mut tok = Tokenizer.new();
+    let _tid = tok.add_token("sun");
+    let _tid2 = tok.add_token("rise");
+    let ids = tok.encode("sunrisesun");
+    let decoded = tok.decode(ids);
+
+    let (a, b) = swap((7, 3.5));
+    let k = 10;
+    let shift = |x| x + k;
+    let dbl = |x| x * 2;
+    let cb = apply(|x| x * 2 + 1, 20) + apply(dbl, 5);
+
+    let eff = handle bump_key(7) with KeyValue {
+        get(key) => key * 10,
+        put(key, val) => val + 1,
+    };
+
+    let ch_u = Channel.new();
+    let ch_f = Channel<f64>.new();
+    spawn {
+        ch_u.send(15);
+        ch_u.send(25);
+    }
+    spawn {
+        ch_f.send(1.5);
+        ch_f.send(2.5);
+    }
+    Task.join_all();
+    let csum = ch_u.recv() + ch_u.recv();
+    let fsum = ch_f.recv() + ch_f.recv();
+
+    let o = opt_chain(Some(37)).unwrap_or(0);
+    let s = "  Axiom  ".trim().to_lower();
+    Console.print(f"{sc} {rect.area()} {hmin} {vf[0] + vf[1]} {mf[\"pi\"]} {decoded} {a} {b} {shift(32)} {cb} {eff} {csum} {fsum} {o} {s}");
+    rect.area() + hmin + eff + csum + o
+}
+"#;
+    std::fs::write(&prog_ax, prog_src).expect("write v35_full.ax");
+
+    // 1. Direct ARM64 Mach-O .o + execution on Apple Silicon
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let obj_p = tmp_dir.join("v35_arm64.o");
+        let bin_p = tmp_dir.join("v35_arm64_bin");
+        let out_c = Command::new(&stage1_bin)
+            .args([
+                "--obj-arm64",
+                prog_ax.to_str().unwrap(),
+                obj_p.to_str().unwrap(),
+            ])
+            .output()
+            .expect("compile v35 --obj-arm64");
+        assert!(
+            out_c.status.success(),
+            "v35 --obj-arm64 failed:\n{}{}",
+            String::from_utf8_lossy(&out_c.stdout),
+            String::from_utf8_lossy(&out_c.stderr)
+        );
+        let rt_archive = axiom_rt::archive::cached_runtime_archive_path().expect("rt archive");
+        let lk = Command::new("cc")
+            .args([
+                obj_p.to_str().unwrap(),
+                rt_archive.to_str().unwrap(),
+                "-Wl,-dead_strip",
+                "-o",
+                bin_p.to_str().unwrap(),
+            ])
+            .output()
+            .expect("link v35 arm64");
+        assert!(
+            lk.status.success(),
+            "link v35 arm64 failed:\n{}",
+            String::from_utf8_lossy(&lk.stderr)
+        );
+        let ex = Command::new(&bin_p).output().expect("exec v35 arm64");
+        assert!(ex.status.success());
+        let out = String::from_utf8_lossy(&ex.stdout);
+        assert!(
+            out.contains("5 42 10 4 3.5 sunrisesun 3.5 7 42 51 72 40 4 42 axiom")
+                && out.contains("[Axiom Stage-1 Native] 206"),
+            "unexpected ARM64 v35 output:\n{out}"
+        );
+    }
+
+    // 2. Direct x86_64 ELF64 .o emission check
+    {
+        let x64_o = tmp_dir.join("v35_x64.o");
+        let out_c = Command::new(&stage1_bin)
+            .args([
+                "--obj-x86_64",
+                prog_ax.to_str().unwrap(),
+                x64_o.to_str().unwrap(),
+            ])
+            .output()
+            .expect("compile v35 --obj-x86_64");
+        assert!(
+            out_c.status.success(),
+            "v35 --obj-x86_64 failed:\n{}{}",
+            String::from_utf8_lossy(&out_c.stdout),
+            String::from_utf8_lossy(&out_c.stderr)
+        );
+        let bytes = std::fs::read(&x64_o).expect("read x64 o");
+        assert_eq!(&bytes[0..4], b"\x7fELF");
+    }
+
+    // 3. Pure-Axiom primer, explain, verified rename & LSP completion
+    let pr = Command::new(&stage1_bin)
+        .args(["primer", "--json"])
+        .output()
+        .expect("axiomc primer");
+    assert!(pr.status.success());
+    let pr_json: serde_json::Value = serde_json::from_slice(&pr.stdout).expect("primer json");
+    assert!(
+        pr_json["primer"]
+            .as_str()
+            .unwrap()
+            .contains("Axiom Language Primer")
+    );
+
+    let ex = Command::new(&stage1_bin)
+        .args(["explain", "SIGN_MISMATCH", "--json"])
+        .output()
+        .expect("axiomc explain");
+    assert!(ex.status.success());
+    let ex_json: serde_json::Value = serde_json::from_slice(&ex.stdout).expect("explain json");
+    assert_eq!(ex_json["code"], "SIGN_MISMATCH");
+
+    let ren_ax = tmp_dir.join("ren_demo.ax");
+    std::fs::write(
+        &ren_ax,
+        "module ren_demo\n// keep calc_v in comment\nfn calc_v(x: u64) -> u64 { x + 1 }\nfn main() -> u64 { calc_v(41) }\n",
+    )
+    .expect("write ren_demo.ax");
+    let ren = Command::new(&stage1_bin)
+        .args([
+            "rename",
+            ren_ax.to_str().unwrap(),
+            "calc_v",
+            "compute_v",
+            "--write",
+            "--json",
+        ])
+        .output()
+        .expect("axiomc rename");
+    assert!(ren.status.success());
+    let ren_json: serde_json::Value = serde_json::from_slice(&ren.stdout).expect("rename json");
+    assert_eq!(ren_json["verified"], true);
+    assert_eq!(ren_json["written"], true);
+    assert_eq!(ren_json["occurrences"], 2);
+    let ren_after = std::fs::read_to_string(&ren_ax).expect("read renamed");
+    assert!(ren_after.contains("// keep calc_v in comment"));
+    assert!(ren_after.contains("fn compute_v(x: u64)"));
+
+    // 4. LSP 3.17 completionProvider + textDocument/completion
+    let mut lsp = Command::new(&stage1_bin)
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn axiomc lsp");
+    {
+        use std::io::Write;
+        let stdin = lsp.stdin.as_mut().unwrap();
+        let uri = format!("file://{}", ren_ax.display());
+        let frames = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#
+                .to_string(),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":3,"character":22}}}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":2,"character":20}},"context":{{"triggerCharacter":"."}}}}}}"#
+            ),
+            r#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#.to_string(),
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#.to_string(),
+        ];
+        for body in frames {
+            write!(stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        }
+    }
+    let lsp_out = lsp.wait_with_output().expect("lsp completion output");
+    assert!(lsp_out.status.success());
+    let lsp_text = String::from_utf8_lossy(&lsp_out.stdout);
+    assert!(
+        lsp_text.contains("completionProvider")
+            && lsp_text.contains("compute_v")
+            && lsp_text.contains("\"label\":\"push\""),
+        "unexpected LSP completion stdout:\n{lsp_text}"
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

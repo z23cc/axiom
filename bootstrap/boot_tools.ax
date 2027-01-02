@@ -1439,7 +1439,388 @@ pub fn tool_doc(path: str, json_mode: bool) -> str
 }
 
 // ============================================================================
-// 8. MCP STDIO SERVER (`axiomc mcp` — 9 Pure-Axiom JSON-RPC 2.0 Tools)
+// 8. PURE-AXIOM PRIMER, EXPLAIN & VERIFIED TOKEN-AWARE RENAME
+// ============================================================================
+
+pub fn tool_primer(json_mode: bool) -> str {
+    let mut t = StrBuf.with_capacity(2048);
+    t.push_str("# Axiom Language Primer (Self-Hosted Native Compiler)\n\n");
+    t.push_str("## Structure\n");
+    t.push_str("- Every file starts with `module <name>` (no `;`), followed by `import <mod>;`.\n");
+    t.push_str("- Items are private by default; prefix with `pub` to export.\n");
+    t.push_str("- Functions end with a tail expression (omit trailing `return`).\n\n");
+    t.push_str("## Types & Collections\n");
+    t.push_str("- Scalars: `u64`, `i64`, `f64`, `bool`, `str` (no implicit u64<->i64; use `I64.from_bits(x)` / `U64.from_bits(x)`).\n");
+    t.push_str("- Containers: `Vec<T>` (empty literal `[]`), `Map<K, V>.new()`, `StrBuf.new()`, `Channel<T>.new()`.\n");
+    t.push_str("- Algebraic & generic types: `Option<T>` (`Some(v)`/`None`/`?`), `Result<T, E>` (`Ok(v)`/`Err(e)`/`?`),\n");
+    t.push_str("  tuples `(T0, T1)` + `let (a, b) = p;`, `type Alias = ...;`, `struct Box<T> { ... }`, `enum`, `table`, `typestate`.\n");
+    t.push_str("- Closures: `|x| x * 2`, `|a: f64, b: f64| -> f64 { ... }` (captures outer scalars, passes to `fn(u64) -> u64`).\n\n");
+    t.push_str("## Safety, Effects & Concurrency\n");
+    t.push_str("- MVS immutability: `let x = 1;` is immutable; use `let mut x = 1;` and `x += 1;`.\n");
+    t.push_str("- Effects must be declared: `fn f() -> u64 uses { Console, Clock, Task, MyTable, MyEffect }`.\n");
+    t.push_str("- Algebraic effects: `effect E { fn op(x: u64) -> u64; }` + `handle expr with E { op(x) => ... }`.\n");
+    t.push_str("- Structured concurrency: `let ch = Channel<u64>.new(); spawn { ch.send(42); } Task.join_all();`.\n");
+    t.push_str("- Formal verification: `requires { ... }`, `ensures |r| { ... }`, `invariant { ... }`, `decreases { ... }` (Z3-proven).\n\n");
+    t.push_str("## CLI & Agent Tools (Zero Rust, Zero LLVM)\n");
+    t.push_str("- `axiomc check <file.ax> [--json]`, `axiomc build`, `axiomc run`, `axiomc test`, `axiomc self-host`\n");
+    t.push_str("- `axiomc repo-map`, `axiomc context-pack`, `axiomc slice`, `axiomc impact`, `axiomc patch`, `axiomc rename`\n");
+    t.push_str("- `axiomc explain <CODE>`, `axiomc primer`, `axiomc fmt`, `axiomc fix --syntax`, `axiomc lsp`, `axiomc mcp`\n");
+    let text = t.as_str();
+    if json_mode {
+        let mut sb = StrBuf.with_capacity(text.len() + 64);
+        sb.push_str("{\"primer\":\"");
+        sb.push_str(json_escape(text));
+        sb.push_str("\"}\n");
+        return sb.as_str();
+    }
+    text
+}
+
+pub fn tool_explain(code: str, json_mode: bool) -> str {
+    let mut title = "Unknown diagnostic code";
+    let mut detail = "Known codes: SIGN_MISMATCH, MVS_ALIASING_VIOLATION, UNDECLARED_EFFECT, Z3_PROOF_FAILED, NO_TEXT, SHIFT_RANGE, BYTE_RANGE, LIST_NEW, MAP_NEW, RANGE_NEW, COMPOUND_ASSIGN, TAIL_RETURN, BOOL_COMPARE, TEXT_METHOD, PRIV";
+    let mut fix = "Run `axiomc explain SIGN_MISMATCH` or `axiomc primer` for language rules.";
+    if code == "SIGN_MISMATCH" {
+        title = "Implicit conversion between u64 and i64 is forbidden";
+        detail = "Axiom keeps unsigned u64 and signed i64 distinct so overflow and sign bugs cannot hide.";
+        fix = "Use `I64.from_bits(x)` or `U64.from_bits(x)` to convert explicitly.";
+    } else if code == "MVS_ALIASING_VIOLATION" {
+        title = "Mutable value semantics (MVS) immutability or aliasing violation";
+        detail = "Bindings are immutable unless declared `let mut`, and a variable cannot be mutated while borrowed by an enclosing call or loop.";
+        fix = "Add `mut` to the binding, or bind intermediate reads (`let n = v.len(); v.push(n);`) before mutating.";
+    } else if code == "UNDECLARED_EFFECT" {
+        title = "Effectful operation called without declaring it in `uses { ... }`";
+        detail = "Every I/O, clock, network, table, or algebraic effect must appear in the enclosing function's `uses { ... }` clause (or be handled with `handle ... with Effect`).";
+        fix = "Add the missing effect name to `fn foo(...) -> T uses { Console, ... }`.";
+    } else if code == "Z3_PROOF_FAILED" || code == "UNPROVEN" {
+        title = "Z3 SMT prover could not prove a contract or arithmetic bound";
+        detail = "The function's `requires` and loop `invariant` clauses do not logically imply `ensures` or overflow-free arithmetic.";
+        fix = "Strengthen `requires { ... }` on parameters or add a loop `invariant { ... }` (or use `+%`/`-%`/`*%` for intentional wrapping).";
+    } else if code == "NO_TEXT" {
+        title = "Type cannot be formatted directly in an f-string";
+        detail = "Only scalars (`u64`, `i64`, `f64`, `bool`, `str`) format inside `f\"...\"`.";
+        fix = "Unwrap with `.unwrap_or(default)` or extract scalar fields / match variants first.";
+    } else if code == "SHIFT_RANGE" {
+        title = "Bit shift count out of range (must be 0..63)";
+        detail = "Shifting a 64-bit integer by >= 64 or a negative count is rejected statically.";
+        fix = "Clamp or mask shift counts to `0..63` (e.g. `s & 63`).";
+    } else if code == "BYTE_RANGE" {
+        title = "Byte literal outside 0..255";
+        detail = "`Vec<u8>` elements and `find_byte` targets must fit in a single unsigned byte.";
+        fix = "Pass a value in `0..255` (e.g. `x & 255`).";
+    } else if code == "LIST_NEW" || code == "MAP_NEW" || code == "RANGE_NEW" {
+        title = "Legacy container constructor syntax";
+        detail = "Axiom uses canonical literals for empty vectors and ranges, and explicit type arguments for maps.";
+        fix = "Use `let mut v: Vec<u64> = [];`, `Map<str, u64>.new()`, and `(a..b)`.";
+    } else if code == "COMPOUND_ASSIGN" || code == "TAIL_RETURN" || code == "BOOL_COMPARE" || code == "TEXT_METHOD" || code == "PRIV" {
+        title = "Non-canonical Axiom syntax";
+        detail = "Axiom enforces a single canonical spelling so AI agents and humans read uniform code.";
+        fix = "Use `x += y`, omit trailing `return`, write `b`/`!b` instead of `b == true`, use `s.len()` method calls, and omit `priv`.";
+    }
+    let mut sb = StrBuf.with_capacity(512);
+    if json_mode {
+        sb.push_str("{\"code\":\"");
+        sb.push_str(json_escape(code));
+        sb.push_str("\",\"title\":\"");
+        sb.push_str(json_escape(title));
+        sb.push_str("\",\"detail\":\"");
+        sb.push_str(json_escape(detail));
+        sb.push_str("\",\"fix\":\"");
+        sb.push_str(json_escape(fix));
+        sb.push_str("\"}\n");
+    } else {
+        sb.push_str("[");
+        sb.push_str(code);
+        sb.push_str("] ");
+        sb.push_str(title);
+        sb.push_str("\n  Why: ");
+        sb.push_str(detail);
+        sb.push_str("\n  Fix: ");
+        sb.push_str(fix);
+        sb.push_str("\n");
+    }
+    sb.as_str()
+}
+
+fn is_ren_ident_char(b: u64) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+fn is_ren_ident_start(b: u64) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95
+}
+
+fn rename_tokens_in_src(src: str, old_name: str, new_name: str, mut count_out: Vec<u64>) -> str {
+    let n = src.len();
+    let ol = old_name.len();
+    let mut out = StrBuf.with_capacity(n + 64);
+    let mut i: u64 = 0;
+    let mut hits: u64 = 0;
+    while i < n {
+        let b = src.byte_at_or(i, 0);
+        // Line comment `// ...` -> copy verbatim
+        if b == 47 && i + 1 < n && src.byte_at_or(i + 1, 0) == 47 {
+            let nl = src.find_byte(10, i).unwrap_or(n);
+            out.push_slice(src, i, nl);
+            i = nl;
+            continue;
+        }
+        // String literal `"..."` -> copy verbatim (handling escapes)
+        if b == 34 {
+            let s0 = i;
+            i += 1;
+            while i < n {
+                let sb = src.byte_at_or(i, 0);
+                if sb == 92 && i + 1 < n {
+                    i += 2;
+                } else if sb == 34 {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_slice(src, s0, i);
+            continue;
+        }
+        // Identifier token
+        if is_ren_ident_start(b) {
+            let s0 = i;
+            i += 1;
+            while i < n && is_ren_ident_char(src.byte_at_or(i, 0)) {
+                i += 1;
+            }
+            if i - s0 == ol && src.slice_eq(s0, i, old_name) {
+                out.push_str(new_name);
+                hits += 1;
+            } else {
+                out.push_slice(src, s0, i);
+            }
+            continue;
+        }
+        out.push_byte(b);
+        i += 1;
+    }
+    count_out.push(hits);
+    out.as_str()
+}
+
+pub fn tool_rename(path: str, old_name: str, new_name: str, write_back: bool, json_mode: bool) -> str
+    uses { Io, Ffi }
+{
+    if old_name.len() == 0 || new_name.len() == 0 || !is_ren_ident_start(new_name.byte_at_or(0, 0)) {
+        if json_mode {
+            return "{\"error\":\"invalid identifier for rename\"}\n";
+        }
+        return "[axiomc rename] error: invalid identifier\n";
+    }
+    let listing = sys_list_ax(path);
+    let total = listing.len();
+    let mut pos: u64 = 0;
+    let mut files_scanned: u64 = 0;
+    let mut files_changed: u64 = 0;
+    let mut total_hits: u64 = 0;
+    let mut verified = true;
+    let mut written = false;
+    let mut diag = "";
+    let mut single_file = "";
+    let mut single_new = "";
+
+    // Count files first so single-file rename can verify before writing.
+    while pos < total {
+        let nl = listing.find_byte(10, pos).unwrap_or(total);
+        if nl > pos {
+            files_scanned += 1;
+            if files_scanned == 1 {
+                single_file = listing.slice(pos, nl);
+            }
+        }
+        pos = nl + 1;
+    }
+
+    pos = 0;
+    while pos < total {
+        let nl = listing.find_byte(10, pos).unwrap_or(total);
+        if nl > pos {
+            let fp = listing.slice(pos, nl);
+            let orig_opt = Io.read_file(fp);
+            if orig_opt.is_some() {
+                let orig = orig_opt.unwrap_or("");
+                let mut cnt_v: Vec<u64> = [];
+                let updated = rename_tokens_in_src(orig, old_name, new_name, mut cnt_v);
+                let hits = cnt_v[0];
+                if hits > 0 {
+                    files_changed += 1;
+                    total_hits += hits;
+                    if files_scanned == 1 {
+                        single_new = updated;
+                    } else if write_back {
+                        let _ok = sys_write_file(fp, updated);
+                        written = true;
+                    }
+                }
+            }
+        }
+        pos = nl + 1;
+    }
+
+    if files_scanned == 1 && total_hits > 0 {
+        let mut tmp_p = StrBuf.with_capacity(64);
+        tmp_p.push_str("/tmp/ax_ren_");
+        tmp_p.push_u64(sys_pid());
+        tmp_p.push_str(".ax");
+        let tp = tmp_p.as_str();
+        let _w = sys_write_file(tp, single_new);
+        let chk = tool_check_json(tp);
+        sys_remove(tp);
+        verified = tool_json_get_str(chk, "status") == "ok";
+        if !verified {
+            diag = tool_json_get_str(chk, "message");
+        } else if write_back {
+            let _ok = sys_write_file(single_file, single_new);
+            written = true;
+        }
+    }
+
+    let mut sb = StrBuf.with_capacity(256);
+    if json_mode {
+        sb.push_str("{\"path\":\"");
+        sb.push_str(json_escape(path));
+        sb.push_str("\",\"old\":\"");
+        sb.push_str(json_escape(old_name));
+        sb.push_str("\",\"new\":\"");
+        sb.push_str(json_escape(new_name));
+        sb.push_str("\",\"files_scanned\":");
+        sb.push_u64(files_scanned);
+        sb.push_str(",\"files_changed\":");
+        sb.push_u64(files_changed);
+        sb.push_str(",\"occurrences\":");
+        sb.push_u64(total_hits);
+        sb.push_str(",\"verified\":");
+        if verified { sb.push_str("true"); } else { sb.push_str("false"); }
+        sb.push_str(",\"written\":");
+        if written { sb.push_str("true"); } else { sb.push_str("false"); }
+        if diag.len() > 0 {
+            sb.push_str(",\"message\":\"");
+            sb.push_str(json_escape(diag));
+            sb.push_str("\"");
+        }
+        sb.push_str("}\n");
+    } else {
+        sb.push_str("[axiomc rename] ");
+        sb.push_str(old_name);
+        sb.push_str(" -> ");
+        sb.push_str(new_name);
+        sb.push_str(" | occurrences=");
+        sb.push_u64(total_hits);
+        sb.push_str(" files=");
+        sb.push_u64(files_changed);
+        if verified { sb.push_str(" verified=OK"); } else { sb.push_str(" verified=FAILED"); }
+        if written { sb.push_str(" (written)\n"); } else { sb.push_str(" (dry-run)\n"); }
+    }
+    sb.as_str()
+}
+
+fn comp_matches(label: str, prefix: str) -> bool {
+    if prefix.len() == 0 {
+        return true;
+    }
+    label.len() >= prefix.len() && label.slice_eq(0, prefix.len(), prefix)
+}
+
+pub fn tool_completions_lsp(path: str, prefix: str, member_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, Io, Ffi, Out, Console }
+{
+    let mut sb = StrBuf.with_capacity(2048);
+    sb.push_str("[");
+    let mut first = true;
+    if member_mode {
+        if Methods.len() == 0 {
+            build_methods();
+        }
+        let mut seen = Map<str, u64>.new();
+        let mut i: u64 = 0;
+        while i < Methods.len() {
+            let mn = Methods[i].name;
+            if mn.len() > 0 && mn.byte_at_or(0, 0) != 91 && mn.byte_at_or(0, 0) != 95 && !seen.has(mn) && comp_matches(mn, prefix) {
+                seen[mn] = 1;
+                if !first { sb.push_str(","); }
+                first = false;
+                sb.push_str("{\"label\":\"");
+                sb.push_str(json_escape(mn));
+                sb.push_str("\",\"kind\":2,\"detail\":\"");
+                sb.push_str(json_escape(Methods[i].recv));
+                sb.push_str(".");
+                sb.push_str(json_escape(mn));
+                sb.push_str("\"}");
+            }
+            i += 1;
+        }
+        sb.push_str("]");
+        return sb.as_str();
+    }
+    if path.len() > 0 && sys_exists(path) {
+        load_and_parse(path);
+        let cc = concrete_count();
+        let mut fi: u64 = 0;
+        while fi < cc {
+            if Tokens[Fns[fi].name_tok].kind == 20 {
+                let nm = tok_text(Fns[fi].name_tok);
+                if comp_matches(nm, prefix) {
+                    if !first { sb.push_str(","); }
+                    first = false;
+                    sb.push_str("{\"label\":\"");
+                    sb.push_str(json_escape(nm));
+                    sb.push_str("\",\"kind\":3,\"detail\":\"");
+                    sb.push_str(json_escape(fn_sig_str(fi)));
+                    sb.push_str("\"}");
+                }
+            }
+            fi += 1;
+        }
+        let mut ti: u64 = 0;
+        while ti < Tables.len() {
+            let tn = tok_text(Tables[ti].name_tok);
+            if comp_matches(tn, prefix) {
+                if !first { sb.push_str(","); }
+                first = false;
+                sb.push_str("{\"label\":\"");
+                sb.push_str(json_escape(tn));
+                sb.push_str("\",\"kind\":7,\"detail\":\"table\"}");
+            }
+            ti += 1;
+        }
+        let mut tyi: u64 = 0;
+        while tyi < Types.len() {
+            let tyn = Types[tyi].name;
+            if comp_matches(tyn, prefix) {
+                if !first { sb.push_str(","); }
+                first = false;
+                sb.push_str("{\"label\":\"");
+                sb.push_str(json_escape(tyn));
+                sb.push_str("\",\"kind\":22,\"detail\":\"type\"}");
+            }
+            tyi += 1;
+        }
+    }
+    let mut wi: u64 = 0;
+    while wi < Words.len() {
+        let wn = Words[wi].text;
+        if Words[wi].kind != 98 && comp_matches(wn, prefix) {
+            if !first { sb.push_str(","); }
+            first = false;
+            sb.push_str("{\"label\":\"");
+            sb.push_str(json_escape(wn));
+            sb.push_str("\",\"kind\":14,\"detail\":\"keyword\"}");
+        }
+        wi += 1;
+    }
+    sb.push_str("]");
+    sb.as_str()
+}
+
+// ============================================================================
+// 9. MCP STDIO SERVER (`axiomc mcp` — 12 Pure-Axiom JSON-RPC 2.0 Tools)
 // ============================================================================
 
 pub fn tool_mcp_serve()
@@ -1458,12 +1839,12 @@ pub fn tool_mcp_serve()
             let mut sb = StrBuf.with_capacity(256);
             sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
             sb.push_str(id_raw);
-            sb.push_str(",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"axiomc-self\",\"version\":\"0.2.0\"}}}\n");
+            sb.push_str(",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"axiomc-self\",\"version\":\"0.3.0\"}}}\n");
             sys_stdout(sb.as_str());
         } else if method == "notifications/initialized" {
             // Notification requires no response.
         } else if method == "tools/list" {
-            let mut sb = StrBuf.with_capacity(1024);
+            let mut sb = StrBuf.with_capacity(2048);
             sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
             sb.push_str(id_raw);
             sb.push_str(",\"result\":{\"tools\":[");
@@ -1475,7 +1856,10 @@ pub fn tool_mcp_serve()
             sb.push_str("{\"name\":\"axiom_patch\",\"description\":\"AST-anchored verified function body patch\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}},\"required\":[\"path\",\"fn\",\"body\"]}},");
             sb.push_str("{\"name\":\"axiom_diff_verify\",\"description\":\"Compare signatures and Z3 proof counts across two revisions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}},\"required\":[\"old\",\"new\"]}},");
             sb.push_str("{\"name\":\"axiom_fmt\",\"description\":\"Format an Axiom source file canonically\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-            sb.push_str("{\"name\":\"axiom_doc\",\"description\":\"Extract API documentation and doc comments\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}");
+            sb.push_str("{\"name\":\"axiom_doc\",\"description\":\"Extract API documentation and doc comments\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
+            sb.push_str("{\"name\":\"axiom_primer\",\"description\":\"Return the concise Axiom language and tooling primer for AI agents\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},");
+            sb.push_str("{\"name\":\"axiom_explain\",\"description\":\"Explain an Axiom diagnostic code with root cause and canonical fix\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},");
+            sb.push_str("{\"name\":\"axiom_rename\",\"description\":\"Token-aware verified symbol rename across an Axiom file or workspace\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}},\"required\":[\"path\",\"old\",\"new\"]}}");
             sb.push_str("]}}\n");
             sys_stdout(sb.as_str());
         } else if method == "tools/call" {
@@ -1500,6 +1884,12 @@ pub fn tool_mcp_serve()
                 mcp_send_text_result(id_raw, tool_fmt_str(src));
             } else if tname == "axiom_doc" {
                 mcp_send_text_result(id_raw, tool_doc(tpath, true));
+            } else if tname == "axiom_primer" {
+                mcp_send_text_result(id_raw, tool_primer(false));
+            } else if tname == "axiom_explain" {
+                mcp_send_text_result(id_raw, tool_explain(json_get_str(line, "code"), true));
+            } else if tname == "axiom_rename" {
+                mcp_send_text_result(id_raw, tool_rename(tpath, json_get_str(line, "old"), json_get_str(line, "new"), false, true));
             } else {
                 mcp_send_text_result(id_raw, "{\"error\":\"unknown tool\"}");
             }

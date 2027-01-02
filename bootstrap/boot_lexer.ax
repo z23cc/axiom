@@ -9,12 +9,13 @@ import boot_sys;
 // SECTION 4: Z3-PROVEN LEXER
 // ============================================================================
 
-fn find_symbol(text: str, start: u64) -> u64
+fn find_symbol(text: str, start: u64, b0: u64, sym_b0: Vec<u64>) -> u64
     uses { Symbols }
 {
+    let n = Symbols.len();
     let mut i: u64 = 0;
-    while i < Symbols.len() {
-        if text.slice_eq(start, start + Symbols[i].len, Symbols[i].text) {
+    while i < n {
+        if sym_b0[i] == b0 && text.slice_eq(start, start + Symbols[i].len, Symbols[i].text) {
             return i;
         }
         i += 1;
@@ -244,13 +245,32 @@ pub fn lex_source() -> u64
     uses { State, LoadedMods, Tokens, Words, Symbols, Io, Ffi, Out, Console }
 {
     Tokens.clear();
+    let mut sym_b0: Vec<u64> = [];
+    let mut fast_sym: Vec<u64> = [];
+    let mut fi_s: u64 = 0;
+    while fi_s < 128 {
+        fast_sym.push(0);
+        fi_s += 1;
+    }
+    let mut si: u64 = 0;
+    while si < Symbols.len() {
+        let sb = Symbols[si].text.byte_at_or(0, 0);
+        sym_b0.push(sb);
+        if Symbols[si].len == 1 && (sb == 40 || sb == 41 || sb == 123 || sb == 125 || sb == 44 || sb == 59 || sb == 91 || sb == 93 || sb == 63) {
+            fast_sym[sb] = Symbols[si].kind;
+        }
+        si += 1;
+    }
     let text = State[0].text;
     let total = text.len();
     let mut i = skip_space(text, 0);
     let mut hole = false;
     while i < total {
         let b = text.byte_at_or(i, 0);
-        if b == 34 {
+        if b < 128 && fast_sym[b] != 0 && !(b == 125 && hole) {
+            add_token(fast_sym[b], i, i + 1, 0);
+            i += 1;
+        } else if b == 34 {
             i = lex_string(text, i);
         } else if b == 102 && text.byte_at_or(i + 1, 0) == 34 {
             add_token(242, i, i + 2, 0);
@@ -286,7 +306,7 @@ pub fn lex_source() -> u64
         } else if b == 45 && text.byte_at_or(i + 1, 0) == 45 {
             refuse_at(i, "no `--` operator: use `x -= 1` to decrement, `-(-x)` for double negation or `a - (-b)` for subtraction");
         } else {
-            let s = find_symbol(text, i);
+            let s = find_symbol(text, i, b, sym_b0);
             if s == Symbols.len() {
                 refuse_at(i, "unknown character");
             }

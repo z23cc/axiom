@@ -22,21 +22,26 @@ sh bootstrap/check.sh "$PWD/target/bootstrap/axiomc"
 
 ### Native Self-Hosting Backends (`--obj-arm64`, `--obj-x86_64`) — Zero Rust, Zero LLVM, Zero `as`
 
-The self-hosting compiler (`axiomc_self.ax`, 23 modules, 1,050 functions) compiles
-the full LLVM subset—including **native IEEE-754 `f64` floating-point** and
+The self-hosting compiler (`axiomc_self.ax`, 23 modules, 1,109 functions) compiles
+the full LLVM subset—including **native IEEE-754 `f64` floating-point**,
 **multi-type-parameter generics (`<T, U, ...>`, up to 4 parameters across `u64`,
-`i64`, `f64`, `bool`, `str`)**—directly into relocatable object files on **both**
+`i64`, `f64`, `bool`, `str`)**, **`type` aliases & generic structs**,
+**`Option?` & polymorphic `Vec<T>` / `Map<K, V>`**, **tuples & destructuring**,
+**capturing & callback closures**, **real OS multi-threaded `Channel<T>` / `spawn` / `Task.join_all()`**,
+and **algebraic `effect` / `handle ... with ...`** (covering 8/14 stdlib modules
+plus native built-in tuples)—directly into relocatable object files on **both**
 Apple Silicon and Linux x86_64 with **zero Rust, zero LLVM, and zero `/usr/bin/as`**
 on Stage-2 and Stage-3:
 
 - **Apple Silicon (`Darwin-arm64`) — `--obj-arm64` (`boot_arm64_obj.ax`)**:
-  Pure-Axiom two-pass in-memory AArch64 assembler (with native AArch64 FP
-  `fmov`/`fadd`/`fsub`/`fmul`/`fdiv`/`fcmp`/`ucvtf`/`scvtf`), tiny pure-leaf
-  function inlining, streaming machine-code peephole optimizer (eliminating
-  self-moves, push/pop stack pairs, frame store-reload stalls, and fallthrough
-  jumps), and Mach-O `MH_OBJECT` (`.o`) writer. Compiles the full 1,050-function
-  compiler in **`~290 ms`** cold (with Z3 proofs) or **`~20 ms`** warm via the
-  SHA-256 content-addressed cache (`boot_cache.ax`), converging bit-for-bit
+  Pure-Axiom two-pass in-memory AArch64 assembler (with **callee-saved FP register
+  residency `d8..d15`**, direct FP expression evaluation with zero GPR↔FPR
+  round-trips, 8-bit `fmov dD, #imm` immediates, inline `f64` param aliasing reaching
+  **`1.07×` of `clang -O2`** on 10M `f64` compute), tiny pure-leaf function inlining,
+  streaming machine-code peephole optimizer, and Mach-O `MH_OBJECT` (`.o`) writer.
+  Compiles the full 1,109-function compiler in **`~261 ms`** cold (with Z3 proofs;
+  `boot_arm64_obj.ax` alone takes **`~23 ms`** for 149K instructions) or **`~23 ms`**
+  warm via the SHA-256 content-addressed cache (`boot_cache.ax`), converging bit-for-bit
   (`stage2.o == stage3.o`).
 - **Linux x86_64 (`Linux-x86_64`) — `--obj-x86_64` (`boot_x86_64_obj.ax`)**:
   Pure-Axiom two-pass in-memory System V AMD64 assembler (with native SSE2
@@ -50,13 +55,15 @@ on Stage-2 and Stage-3:
 - **Native Test Runner (`--test-obj-arm64` / `--test-obj-x86_64`)**:
   Compiles and runs every `test "..." { ... }` block natively with per-test
   table isolation.
-- **Single-Binary Native CLI, LSP 3.17 & 9-Tool MCP (`target/bootstrap/axiomc-native`, `~764 KB`)**:
+- **Single-Binary Native CLI, LSP 3.17, 12-Tool MCP & Standalone Bundle (`target/bootstrap/axiomc-native`)**:
   Built-in `check [--json]`, `build`, `run`, `test`, `self-host`, `init`,
-  `pkg check`, `doc`, `lsp` (pure-Axiom LSP 3.17 over stdio with live
-  diagnostics, hover, go-to-definition, document symbols, and formatting), plus
-  pure-Axiom AI agent & developer tools (`repo-map`, `context-pack`, `slice`,
-  `impact`, `patch`, `diff-verify`, `fmt`, `fix --syntax`, and a 9-tool
-  JSON-RPC 2.0 stdio `mcp` server).
+  `pkg check`, `doc`, `primer`, `explain <CODE>`, `rename`, `lsp` (pure-Axiom
+  LSP 3.17 over stdio with live diagnostics, hover, go-to-definition, document
+  symbols, formatting, and `textDocument/completion`), plus pure-Axiom AI agent
+  tools (`repo-map`, `context-pack`, `slice`, `impact`, `patch`, `diff-verify`,
+  `fmt`, `fix --syntax`, and a **12-tool** JSON-RPC 2.0 stdio `mcp` server).
+  Run `sh scripts/package-axiomc.sh` to build a self-contained ~391 KB
+  zero-Rust tarball (`bin/axiomc` + `lib/libaxiom_rt.a` + `stdlib/*.ax`).
 
 ```sh
 # Rust-free seed rebuild -> native zero-as fixed point + check.sh -> target/bootstrap/axiomc-native
@@ -76,11 +83,15 @@ bootstrap/axiomc context-pack examples/bootstrap/bootstrap_target.ax --focus mai
 bootstrap/axiomc slice        examples/bootstrap/bootstrap_target.ax main --json
 bootstrap/axiomc impact       examples/bootstrap/bootstrap_target.ax main --json
 bootstrap/axiomc patch        my_file.ax --fn main --body "{ 42 }" --write --json
+bootstrap/axiomc rename       my_file.ax old_fn new_fn --write --json
 bootstrap/axiomc diff-verify  --json
+bootstrap/axiomc primer       [--json]
+bootstrap/axiomc explain      SIGN_MISMATCH [--json]
 bootstrap/axiomc fmt          my_file.ax --write
 bootstrap/axiomc fix          my_dir --syntax --write
 bootstrap/axiomc lsp
 bootstrap/axiomc mcp
+sh scripts/package-axiomc.sh
 
 # Rust CLI fixed-point verification (LLVM IR, native assembly, or direct .o on arm64 & x86_64)
 axiom bootstrap
@@ -104,8 +115,9 @@ Wasm, ARM64 (`boot_arm64` / `boot_arm64_asm` / `boot_arm64_obj`) or x86_64
 (`boot_x86_64` / `boot_x86_64_asm` / `boot_x86_64_obj`) backend runs.
 `boot_sys`, `boot_cache`, `boot_tools`, and `boot_lsp` implement the standalone
 OS helpers, SHA-256 content-addressed cache, pure-Axiom dev/AI tools (`check --json`,
-`repo-map`, `context-pack`, `slice`, `impact`, `patch`, `diff-verify`, `fmt`,
-`fix`, `init`, `pkg`, `doc`, 9-tool `mcp`), and the stdio LSP 3.17 server (`lsp`). The direct binary emitters share
+`repo-map`, `context-pack`, `slice`, `impact`, `patch`, `diff-verify`, `rename`,
+`primer`, `explain`, `fmt`, `fix`, `init`, `pkg`, `doc`, 12-tool `mcp`), and
+the stdio LSP 3.17 server (`lsp` with `textDocument/completion`). The direct binary emitters share
 `boot_binary`. Errors go through `boot_diagnostics`.
 
 Tokens, nodes and types have numbers written by hand. `build_words`,

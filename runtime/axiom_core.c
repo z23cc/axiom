@@ -3476,6 +3476,15 @@ int8_t axiom_str_eq_slice(const char* src, uint64_t start, uint64_t len, const c
     if (!lit) lit = "";
     size_t slen = ax_strlen_fast(src);
     if (!ax_range_in_bounds(slen, start, len)) return 0;
+    if (!tl_borrows && !ax_nul_texts()) {
+        if (len == 0) return lit[0] == '\0' ? 1 : 0;
+        const char* p = src + start;
+        if (p[0] != lit[0]) return 0;
+        for (size_t i = 1; i < (size_t)len; i++) {
+            if (p[i] != lit[i]) return 0;
+        }
+        return lit[len] == '\0' ? 1 : 0;
+    }
     size_t llen = ax_str_size(lit);
     if (len != llen) return 0;
     return memcmp(src + start, lit, (size_t)len) == 0 ? 1 : 0;
@@ -3524,6 +3533,8 @@ static void out_append_locked(const char* src, size_t n) {
     g_out_buf[g_out_len] = '\0';
 }
 
+static int g_ax_multithreaded = 0;
+
 static void out_byte_locked(uint64_t b) {
     out_ensure_locked(1);
     g_out_buf[g_out_len++] = (char)(uint8_t)(b & 0xFF);
@@ -3531,22 +3542,50 @@ static void out_byte_locked(uint64_t b) {
 }
 
 void axiom_out_reset(void) {
-    pthread_mutex_lock(&g_out_mu);
+    int mt = g_ax_multithreaded;
+    if (mt) pthread_mutex_lock(&g_out_mu);
     g_out_len = 0;
     if (g_out_buf) g_out_buf[0] = '\0';
-    pthread_mutex_unlock(&g_out_mu);
+    if (mt) pthread_mutex_unlock(&g_out_mu);
 }
 
 void axiom_out_str(const char* s) {
-    if (!s) return;
+    if (!s || !*s) return;
+    if (!g_ax_multithreaded && !tl_borrows && !ax_nul_texts()) {
+        size_t n = strlen(s);
+        if (g_out_len + n + 1 > g_out_cap) out_ensure_locked(n);
+        memcpy(g_out_buf + g_out_len, s, n);
+        g_out_len += n;
+        g_out_buf[g_out_len] = '\0';
+        return;
+    }
     size_t n = ax_str_size(s);
     if (n == 0) return;
-    pthread_mutex_lock(&g_out_mu);
+    int mt = g_ax_multithreaded;
+    if (mt) pthread_mutex_lock(&g_out_mu);
     out_append_locked(s, n);
-    pthread_mutex_unlock(&g_out_mu);
+    if (mt) pthread_mutex_unlock(&g_out_mu);
 }
 
 void axiom_out_u64(uint64_t v) {
+    if (!g_ax_multithreaded && g_out_len + 25 <= g_out_cap) {
+        if (v < 10) {
+            g_out_buf[g_out_len++] = (char)('0' + v);
+            g_out_buf[g_out_len] = '\0';
+            return;
+        }
+        char tmp[24];
+        int pos = 24;
+        do {
+            tmp[--pos] = (char)('0' + (v % 10));
+            v /= 10;
+        } while (v != 0);
+        size_t n = (size_t)(24 - pos);
+        memcpy(g_out_buf + g_out_len, tmp + pos, n);
+        g_out_len += n;
+        g_out_buf[g_out_len] = '\0';
+        return;
+    }
     char tmp[24];
     int pos = 24;
     do {
@@ -3554,9 +3593,10 @@ void axiom_out_u64(uint64_t v) {
         v /= 10;
     } while (v != 0);
     size_t n = (size_t)(24 - pos);
-    pthread_mutex_lock(&g_out_mu);
+    int mt = g_ax_multithreaded;
+    if (mt) pthread_mutex_lock(&g_out_mu);
     out_append_locked(tmp + pos, n);
-    pthread_mutex_unlock(&g_out_mu);
+    if (mt) pthread_mutex_unlock(&g_out_mu);
 }
 
 void axiom_out_slice(const char* src, uint64_t start, uint64_t len) {
@@ -3565,15 +3605,17 @@ void axiom_out_slice(const char* src, uint64_t start, uint64_t len) {
     if (start >= slen) return;
     uint64_t avail = (uint64_t)(slen - (size_t)start);
     if (len > avail) len = avail;
-    pthread_mutex_lock(&g_out_mu);
+    int mt = g_ax_multithreaded;
+    if (mt) pthread_mutex_lock(&g_out_mu);
     out_append_locked(src + start, (size_t)len);
-    pthread_mutex_unlock(&g_out_mu);
+    if (mt) pthread_mutex_unlock(&g_out_mu);
 }
 
 uint64_t axiom_out_len(void) {
-    pthread_mutex_lock(&g_out_mu);
+    int mt = g_ax_multithreaded;
+    if (mt) pthread_mutex_lock(&g_out_mu);
     uint64_t len = (uint64_t)g_out_len;
-    pthread_mutex_unlock(&g_out_mu);
+    if (mt) pthread_mutex_unlock(&g_out_mu);
     return len;
 }
 
@@ -3594,9 +3636,10 @@ int8_t axiom_out_write_file(const char* path) {
 }
 
 void axiom_out_byte(uint64_t b) {
-    pthread_mutex_lock(&g_out_mu);
+    int mt = g_ax_multithreaded;
+    if (mt) pthread_mutex_lock(&g_out_mu);
     out_byte_locked(b);
-    pthread_mutex_unlock(&g_out_mu);
+    if (mt) pthread_mutex_unlock(&g_out_mu);
 }
 
 const char* axiom_out_snapshot(void) {
@@ -5421,6 +5464,7 @@ void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs
 
 static void ax_spawn(AxWsTask t) {
     if (!t.task_fn) return;
+    g_ax_multithreaded = 1;
     ax_str_len_forget_all();
     ax_ws_ensure_init();
     t.scope = ax_cur_mem_scope();

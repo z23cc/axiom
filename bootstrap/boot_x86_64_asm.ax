@@ -87,6 +87,11 @@ fn x64a_fn_sym(fi: u64)
     uses { State, Tokens, Types, Fns, Out }
 {
     x64a_pfx();
+    if Tokens[Fns[fi].name_tok].kind != 20 {
+        Out.str("s1_closure_");
+        Out.u64(fi);
+        return;
+    }
     if Fns[fi].generic_def != 0 && Fns[fi].type_arg == 8 {
         Out.str("s1_test_");
         Out.u64(fi);
@@ -511,9 +516,10 @@ fn x64a_emit_drop_call(ty: u64)
     Out.str("  call ");
     x64a_pfx();
     if ty == 10 { Out.str("axiom_vec_u8_drop\n"); }
-    else if ty == 14 { Out.str("axiom_smap_drop\n"); }
+    else if ty == 14 || is_poly_map_str(ty) { Out.str("axiom_smap_drop\n"); }
     else if ty == 15 { Out.str("axiom_strbuf_drop\n"); }
-    else if ty == 16 { Out.str("axiom_map_drop\n"); }
+    else if ty == 16 || is_poly_map_u64(ty) { Out.str("axiom_map_drop\n"); }
+    else if is_chan_type(ty) { Out.str("axiom_chan_drop\n"); }
     else { Out.str("axiom_vec_drop\n"); }
 }
 
@@ -1030,6 +1036,14 @@ fn x64a_emit_call_insn(call_kind: u64, target: u64)
         x64a_pfx();
         x64a_tok(AstNodes[target].tok);
         Out.str("\n");
+    } else if call_kind == 5 {
+        Out.str("  mov r11, [rip + ");
+        x64a_pfx();
+        Out.str("ax_eff_");
+        Out.u64(AstNodes[target].d);
+        Out.str("_");
+        Out.u64(AstNodes[target].e);
+        Out.str("]\n  call r11\n");
     } else {
         Out.str("  call ");
         x64a_table_sym(target, "_insert\n");
@@ -1674,6 +1688,67 @@ fn x64a_try(nid: u64)
     let ret_ty = AstNodes[nid].b;
     let ok_ty = AstNodes[nid].ty;
     let ok_ind = asm_is_indirect(ok_ty);
+    if is_option_type(in_ty) {
+        let l_ok = x64a_lbl();
+        if asm_is_option_pair(in_ty) {
+            x64a_expr(input);
+            Out.str("  test rax, rax\n  jnz .L");
+            Out.u64(l_ok);
+            Out.str("\n");
+            x64a_emit_cleanup(CallTmps[0].next, 0, 0);
+            if asm_is_option_pair(ret_ty) {
+                Out.str("  xor eax, eax\n  xor edx, edx\n");
+            } else {
+                Out.str("  mov r11, [rbp - ");
+                Out.u64(x64a_sret_off(fi));
+                Out.str("]\n");
+                x64a_zero("r11", asm_type_words(ret_ty));
+            }
+            x64a_epilogue(fi);
+            x64a_emit_lbl(l_ok);
+            Out.str("  mov rax, rdx\n");
+            return;
+        }
+        let in_bytes = x64a_align16(asm_type_words(in_ty) * 8);
+        if ok_ind {
+            Out.str("  sub rsp, 16\n  mov [rsp], r10\n");
+        }
+        Out.str("  sub rsp, ");
+        Out.u64(in_bytes);
+        Out.str("\n  mov r10, rsp\n");
+        x64a_expr_into(input);
+        Out.str("  cmp qword ptr [rsp], 0\n  jne .L");
+        Out.u64(l_ok);
+        Out.str("\n  add rsp, ");
+        Out.u64(in_bytes);
+        Out.str("\n");
+        if ok_ind { Out.str("  add rsp, 16\n"); }
+        x64a_emit_cleanup(CallTmps[0].next, 0, 0);
+        if asm_is_option_pair(ret_ty) {
+            Out.str("  xor eax, eax\n  xor edx, edx\n");
+        } else {
+            Out.str("  mov r11, [rbp - ");
+            Out.u64(x64a_sret_off(fi));
+            Out.str("]\n");
+            x64a_zero("r11", asm_type_words(ret_ty));
+        }
+        x64a_epilogue(fi);
+        x64a_emit_lbl(l_ok);
+        if ok_ind {
+            Out.str("  mov r10, [rsp + ");
+            Out.u64(in_bytes);
+            Out.str("]\n  lea rsi, [rsp + 8]\n");
+            x64a_memcpy("r10", "rsi", asm_type_words(ok_ty));
+            Out.str("  add rsp, ");
+            Out.u64(in_bytes);
+            Out.str("\n  mov r10, [rsp]\n  add rsp, 16\n");
+        } else {
+            Out.str("  mov rax, [rsp + 8]\n  add rsp, ");
+            Out.u64(in_bytes);
+            Out.str("\n");
+        }
+        return;
+    }
     let in_bytes = x64a_align16(asm_type_words(in_ty) * 8);
     if ok_ind {
         Out.str("  sub rsp, 16\n  mov [rsp], r10\n");
@@ -2227,6 +2302,60 @@ fn x64a_expr_into(nid: u64)
     if k == 210 { x64a_match(nid); return; }
     if k == 4 { x64a_invoke_call(0, AstNodes[nid].e, 0, 0, 0, AstNodes[nid].b, ty, true, 0); return; }
     if k == 72 { x64a_invoke_call(2, AstNodes[nid].e, 0, 0, 0, AstNodes[nid].b, ty, true, 0); return; }
+    if k == 282 { x64a_invoke_call(5, nid, 0, 0, 0, AstNodes[nid].b, ty, true, 0); return; }
+    if k == 281 {
+        let edef = AstNodes[nid].d;
+        let op_cnt = AstNodes[edef].b;
+        let save_bytes = x64a_align16(op_cnt * 8);
+        Out.str("  sub rsp, ");
+        Out.u64(save_bytes);
+        Out.str("\n");
+        let mut oi: u64 = 0;
+        while oi < op_cnt {
+            Out.str("  mov r11, [rip + ");
+            x64a_pfx();
+            Out.str("ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(oi);
+            Out.str("]\n  mov [rsp + ");
+            Out.u64(oi * 8);
+            Out.str("], r11\n");
+            oi += 1;
+        }
+        let mut acur = AstNodes[nid].c;
+        while acur != 0 {
+            let arm = ListItems[acur].node_id;
+            Out.str("  lea r11, [rip + ");
+            x64a_fn_sym(AstNodes[arm].e);
+            Out.str("]\n  mov [rip + ");
+            x64a_pfx();
+            Out.str("ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(AstNodes[arm].f);
+            Out.str("], r11\n");
+            acur = ListItems[acur].next;
+        }
+        x64a_expr_into(AstNodes[nid].a);
+        oi = 0;
+        while oi < op_cnt {
+            Out.str("  mov r11, [rsp + ");
+            Out.u64(oi * 8);
+            Out.str("]\n  mov [rip + ");
+            x64a_pfx();
+            Out.str("ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(oi);
+            Out.str("], r11\n");
+            oi += 1;
+        }
+        Out.str("  add rsp, ");
+        Out.u64(save_bytes);
+        Out.str("\n");
+        return;
+    }
     if k == 7 || k == 100 || k == 112 || k == 253 || k == 254 { x64a_method_call(nid); return; }
     refuse_node(nid);
 }
@@ -2339,6 +2468,60 @@ fn x64a_expr(nid: u64)
         return;
     }
     if k == 72 { x64a_invoke_call(2, AstNodes[nid].e, 0, 0, 0, AstNodes[nid].b, ty, true, 0); return; }
+    if k == 282 { x64a_invoke_call(5, nid, 0, 0, 0, AstNodes[nid].b, ty, true, 0); return; }
+    if k == 281 {
+        let edef = AstNodes[nid].d;
+        let op_cnt = AstNodes[edef].b;
+        let save_bytes = x64a_align16(op_cnt * 8);
+        Out.str("  sub rsp, ");
+        Out.u64(save_bytes);
+        Out.str("\n");
+        let mut oi: u64 = 0;
+        while oi < op_cnt {
+            Out.str("  mov r11, [rip + ");
+            x64a_pfx();
+            Out.str("ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(oi);
+            Out.str("]\n  mov [rsp + ");
+            Out.u64(oi * 8);
+            Out.str("], r11\n");
+            oi += 1;
+        }
+        let mut acur = AstNodes[nid].c;
+        while acur != 0 {
+            let arm = ListItems[acur].node_id;
+            Out.str("  lea r11, [rip + ");
+            x64a_fn_sym(AstNodes[arm].e);
+            Out.str("]\n  mov [rip + ");
+            x64a_pfx();
+            Out.str("ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(AstNodes[arm].f);
+            Out.str("], r11\n");
+            acur = ListItems[acur].next;
+        }
+        x64a_expr(AstNodes[nid].a);
+        oi = 0;
+        while oi < op_cnt {
+            Out.str("  mov r11, [rsp + ");
+            Out.u64(oi * 8);
+            Out.str("]\n  mov [rip + ");
+            x64a_pfx();
+            Out.str("ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(oi);
+            Out.str("], r11\n");
+            oi += 1;
+        }
+        Out.str("  add rsp, ");
+        Out.u64(save_bytes);
+        Out.str("\n");
+        return;
+    }
     if k == 7 || k == 100 || k == 112 || k == 253 || k == 254 { x64a_method_call(nid); return; }
     if k == 180 {
         let row = AstNodes[nid].e;
@@ -2644,6 +2827,57 @@ fn x64a_block(blk: u64, outer: u64) -> bool
             }
             if k == 10 && owner { live = x64a_push_cleanup(2, slot, rty, live); }
             if k == 10 && owns_resource(rty) { live = x64a_push_cleanup(3, slot, rty, live); }
+        } else if k == 277 {
+            let tup_slot = AstNodes[nid].e;
+            x64a_slot_addr(tup_slot, "r10");
+            x64a_expr_into(AstNodes[nid].c);
+            let mut fcur = AstNodes[nid].f;
+            let mut idx: u64 = 0;
+            while fcur != 0 {
+                let s1 = ListItems[fcur].node_id;
+                if s1 != 0 {
+                    x64a_slot_addr(tup_slot, "r11");
+                    Out.str("  mov rax, [r11 + ");
+                    Out.u64(idx * 8);
+                    Out.str("]\n");
+                    x64a_store_slot(s1 - 1, "rax");
+                }
+                idx += 1;
+                fcur = ListItems[fcur].next;
+            }
+        } else if k == 279 {
+            let mut ccur = AstNodes[nid].b;
+            while ccur != 0 {
+                let cslot = ListItems[ccur].node_id;
+                let cty = ListItems[ccur + 1].node_id;
+                if is_chan_type(cty) {
+                    x64a_load_slot(cslot, "rdi");
+                    Out.str("  call ");
+                    x64a_pfx();
+                    Out.str("axiom_chan_retain\n");
+                }
+                ccur = ListItems[ccur].next;
+            }
+            Out.str("  lea rdi, [rip + ");
+            x64a_fn_sym(AstNodes[nid].e);
+            Out.str("]\n");
+            ccur = AstNodes[nid].b;
+            let mut wi: u64 = 0;
+            while wi < 4 {
+                let reg = x64a_arg_reg(1 + wi);
+                if ccur != 0 {
+                    x64a_load_slot(ListItems[ccur].node_id, reg);
+                    ccur = ListItems[ccur].next;
+                } else {
+                    Out.str("  mov ");
+                    Out.str(reg);
+                    Out.str(", 0\n");
+                }
+                wi += 1;
+            }
+            Out.str("  call ");
+            x64a_pfx();
+            Out.str("axiom_spawn_task_inline\n");
         } else if k == 12 {
             x64a_ret(AstNodes[nid].a, live);
             return true;
@@ -2798,61 +3032,73 @@ fn x64a_fn(fi: u64)
     }
     // Save incoming System V AMD64 params (`rdi, rsi, rdx, rcx, r8, r9`, then `[rbp + 16 + ...]`).
     let pc = Fns[fi].param_count;
-    let mut reg: u64 = 0;
+    let is_spawn = Tokens[Fns[fi].name_tok].kind == 279;
     i = 0;
-    while i < pc {
-        let ty = x64a_slot_ty(fi, i);
-        if x64a_slot_is_mut_self(fi, i) {
-            Out.str("  mov rbx, rdi\n");
-            reg += 1;
-        } else if asm_is_option_pair(ty) {
-            if reg < 6 { Out.str("  mov rax, "); Out.str(x64a_arg_reg(reg)); Out.str("\n"); }
-            else { Out.str("  mov rax, [rbp + "); Out.u64(16 + (reg - 6) * 8); Out.str("]\n"); }
-            if reg + 1 < 6 { Out.str("  mov r11, "); Out.str(x64a_arg_reg(reg + 1)); Out.str("\n"); }
-            else { Out.str("  mov r11, [rbp + "); Out.u64(16 + (reg - 5) * 8); Out.str("]\n"); }
-            let off = x64a_slot_off(fi, i);
-            Out.str("  mov [rbp - ");
-            Out.u64(off);
-            Out.str("], rax\n  mov [rbp - ");
-            Out.u64(off - 8);
-            Out.str("], r11\n");
-            reg += 2;
-        } else if asm_is_indirect(ty) {
-            // Preserve caller-saved arg registers by saving r8/r9/rcx only if needed:
-            // Use `r10`/`r11` loop-free when possible; for >6 words save arg regs first!
-            if reg < 6 {
-                Out.str("  mov r10, ");
-                Out.str(x64a_arg_reg(reg));
-                Out.str("\n");
-            } else {
-                Out.str("  mov r10, [rbp + ");
-                Out.u64(16 + (reg - 6) * 8);
-                Out.str("]\n");
-            }
-            let off = x64a_slot_off(fi, i);
-            let words = asm_type_words(ty);
-            let mut w: u64 = 0;
-            while w < words {
-                Out.str("  mov rax, [r10 + ");
-                Out.u64(w * 8);
-                Out.str("]\n  mov [rbp - ");
-                Out.u64(off - w * 8);
-                Out.str("], rax\n");
-                w += 1;
-            }
-            reg += 1;
-        } else {
-            if reg < 6 {
-                x64a_store_slot(i, x64a_arg_reg(reg));
-            } else {
-                Out.str("  mov rax, [rbp + ");
-                Out.u64(16 + (reg - 6) * 8);
-                Out.str("]\n");
-                x64a_store_slot(i, "rax");
-            }
-            reg += 1;
+    if is_spawn {
+        Out.str("  mov r10, rdi\n");
+        while i < pc {
+            Out.str("  mov rax, [r10 + ");
+            Out.u64(i * 8);
+            Out.str("]\n");
+            x64a_store_slot(i, "rax");
+            i += 1;
         }
-        i += 1;
+    } else {
+        let mut reg: u64 = 0;
+        while i < pc {
+            let ty = x64a_slot_ty(fi, i);
+            if x64a_slot_is_mut_self(fi, i) {
+                Out.str("  mov rbx, rdi\n");
+                reg += 1;
+            } else if asm_is_option_pair(ty) {
+                if reg < 6 { Out.str("  mov rax, "); Out.str(x64a_arg_reg(reg)); Out.str("\n"); }
+                else { Out.str("  mov rax, [rbp + "); Out.u64(16 + (reg - 6) * 8); Out.str("]\n"); }
+                if reg + 1 < 6 { Out.str("  mov r11, "); Out.str(x64a_arg_reg(reg + 1)); Out.str("\n"); }
+                else { Out.str("  mov r11, [rbp + "); Out.u64(16 + (reg - 5) * 8); Out.str("]\n"); }
+                let off = x64a_slot_off(fi, i);
+                Out.str("  mov [rbp - ");
+                Out.u64(off);
+                Out.str("], rax\n  mov [rbp - ");
+                Out.u64(off - 8);
+                Out.str("], r11\n");
+                reg += 2;
+            } else if asm_is_indirect(ty) {
+                // Preserve caller-saved arg registers by saving r8/r9/rcx only if needed:
+                // Use `r10`/`r11` loop-free when possible; for >6 words save arg regs first!
+                if reg < 6 {
+                    Out.str("  mov r10, ");
+                    Out.str(x64a_arg_reg(reg));
+                    Out.str("\n");
+                } else {
+                    Out.str("  mov r10, [rbp + ");
+                    Out.u64(16 + (reg - 6) * 8);
+                    Out.str("]\n");
+                }
+                let off = x64a_slot_off(fi, i);
+                let words = asm_type_words(ty);
+                let mut w: u64 = 0;
+                while w < words {
+                    Out.str("  mov rax, [r10 + ");
+                    Out.u64(w * 8);
+                    Out.str("]\n  mov [rbp - ");
+                    Out.u64(off - w * 8);
+                    Out.str("], rax\n");
+                    w += 1;
+                }
+                reg += 1;
+            } else {
+                if reg < 6 {
+                    x64a_store_slot(i, x64a_arg_reg(reg));
+                } else {
+                    Out.str("  mov rax, [rbp + ");
+                    Out.u64(16 + (reg - 6) * 8);
+                    Out.str("]\n");
+                    x64a_store_slot(i, "rax");
+                }
+                reg += 1;
+            }
+            i += 1;
+        }
     }
 
     let mut cur = Fns[fi].req_head;
@@ -2864,8 +3110,8 @@ fn x64a_fn(fi: u64)
     i = 0;
     cur = Fns[fi].param_head;
     while cur != 0 {
-        if vector_mode(cur) == 93 {
-            live = x64a_push_cleanup(2, i, 5, live);
+        if vector_mode(cur) == 93 || (is_spawn && is_chan_type(Params[cur].ty)) {
+            live = x64a_push_cleanup(2, i, Params[cur].ty, live);
         }
         i += 1;
         cur = Params[cur].next;
@@ -3282,6 +3528,29 @@ fn emit_x86_64_asm_inner(darwin: bool, is_tests: bool) -> u64
         Out.str("\n.zerofill __DATA,__bss,_ax_audit_seq,8,3\n");
     } else {
         Out.str("\n.bss\n.lcomm ax_audit_seq, 8\n");
+    }
+    let mut en: u64 = 1;
+    while en < AstNodes.len() {
+        if AstNodes[en].kind == 280 {
+            let mut oi: u64 = 0;
+            while oi < AstNodes[en].b {
+                if darwin {
+                    Out.str(".zerofill __DATA,__bss,_ax_eff_");
+                    Out.u64(en);
+                    Out.str("_");
+                    Out.u64(oi);
+                    Out.str(",8,3\n");
+                } else {
+                    Out.str(".lcomm ax_eff_");
+                    Out.u64(en);
+                    Out.str("_");
+                    Out.u64(oi);
+                    Out.str(", 8\n");
+                }
+                oi += 1;
+            }
+        }
+        en += 1;
     }
     ti = 0;
     while ti < Tables.len() {

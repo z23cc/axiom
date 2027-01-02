@@ -146,8 +146,15 @@ if [ -n "${AXIOM:-}" ]; then "$AXIOM" check "$out/contracts.ax" > "$out/log"; fi
 reject_llvm column 'table Rows { p: Pair }' 2 'may not be the type' accepted
 reject_llvm trait_arg 'trait Sink { fn read(self, p: Pair) -> u64; }' 2 'may not be the type' accepted
 reject_llvm trait_ret 'trait Source { fn get(self) -> Pair; }' 2 'may not be the type' accepted
-reject_llvm receiver 'trait Read { fn get(self) -> u64; }
-impl Read for Pair { fn get(self) -> u64 { 1 } }' 2 'may not be the type' accepted
+cat > "$out/trait_impl.ax" <<'AX'
+module trait_impl
+struct Pair { n: u64 }
+trait Read { fn get(self) -> u64; }
+impl Read for Pair { fn get(self) -> u64 { self.n } }
+fn main() -> u64 { let p = new Pair { n: 7 }; p.get() }
+AX
+"$compiler" --verify-only "$out/trait_impl.ax"
+if [ -n "${AXIOM:-}" ]; then "$AXIOM" check "$out/trait_impl.ax" > "$out/log"; fi
 
 cat > "$out/signature.ax" <<'AX'
 module signature

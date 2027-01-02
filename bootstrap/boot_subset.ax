@@ -49,10 +49,12 @@ pub fn build_words()
     word("durable", 182);
     word("typestate", 92);
     word("enum", 80);
-    word("effect", 98);
-    word("handle", 98);
-    word("with", 98);
+    word("spawn", 279);
+    word("effect", 280);
+    word("handle", 281);
+    word("with", 282);
     word("test", 272);
+    word("type", 274);
     word("extern", 180);
     word("@client", 240);
     word("reactive", 241);
@@ -182,7 +184,16 @@ pub fn build_methods()
     method("Str", "slices_eq", "suuuu", 3, "", 3, "ax.str_slices_eq");
     method("Str", "parse_u64", "s", 2147483650, "", 3, "ax.str_parse_u64");
     method("Str", "find_byte", "suu", 2147483650, "", 3, "ax.str_find_byte");
+    method("Str", "trim", "s", 4, "", 3, "axiom_str_trim");
+    let _sw = Methods.insert("Str", "starts_with", "ss", 3, "", 3, "axiom_str_starts_with", 2);
+    let _ew = Methods.insert("Str", "ends_with", "ss", 3, "", 3, "axiom_str_ends_with", 2);
+    let _ct = Methods.insert("Str", "contains", "ss", 3, "", 3, "axiom_str_contains", 2);
+    method("Str", "replace", "sss", 4, "", 3, "axiom_str_replace");
+    method("Str", "to_lower", "s", 4, "", 3, "axiom_str_to_lower");
+    method("Str", "to_upper", "s", 4, "", 3, "axiom_str_to_upper");
+    method("Str", "split", "ss", 17179869188, "", 3, "axiom_str_split");
     method("Clock", "unix_seconds", "", 2, "Clock", 0, "axiom_clock_now");
+    method("Clock", "monotonic_us", "", 2, "Clock", 0, "ax_platform_timer_us");
     // 2^61 + 4 is Tainted<str>.
     let _post = Methods.insert("Net", "http_post", "suss", 2305843009213693956, "Net", 0, "axiom_net_http_post", 4);
     method("Io", "argc", "", 2, "Io", 0, "axiom_io_argc");
@@ -261,6 +272,11 @@ pub fn build_methods()
     method("StrBuf", "as_str", "", 4, "", 1, "axiom_strbuf_as_str");
     // Not a name that a program can write. borrow_texts puts it in the place of `as_str`.
     method("StrBuf", "as_str without a copy", "", 4, "", 1, "axiom_strbuf_borrow_str");
+    method("Channel", "new", "", 137438953474, "", 0, "axiom_chan_new");
+    method("Channel", "send", "u", 1, "", 1, "axiom_chan_send");
+    method("Channel", "recv", "", 2, "", 1, "axiom_chan_recv");
+    method("Channel", "len", "", 2, "", 1, "axiom_chan_len");
+    method("Task", "join_all", "", 1, "", 0, "axiom_spawn_wait_all");
 }
 
 // Each kind of syntax node with the backends that compile it. `meaning` in boot_prover has the kinds
@@ -455,6 +471,14 @@ pub fn build_constructs()
     construct(271, "a test", true, true, true, true);
     construct(272, "a float", true, false, false, false);
     construct(273, "a float conversion", true, false, false, false);
+    construct(275, "a generic struct", true, false, false, false);
+    construct(276, "a tuple", true, false, false, false);
+    construct(277, "tuple destructuring", true, false, false, false);
+    construct(278, "a closure", true, false, false, false);
+    construct(279, "a spawn task", true, false, false, false);
+    construct(280, "an effect declaration", true, false, false, false);
+    construct(281, "an effect handle", true, false, false, false);
+    construct(282, "an effect operation", true, false, false, false);
 }
 
 pub fn word(text: str, kind: u64)

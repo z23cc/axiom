@@ -53,16 +53,14 @@ fn method_lookup(ty: u64, tok: u64) -> u64
 fn is_builtin_name(tok: u64) -> bool
     uses { State, LoadedMods, Tokens, Types, Methods, AstNodes, Io, Out, Console }
 {
-    let mut i: u64 = 0;
-    while i < Methods.len() {
-        if tok_is(tok, Methods[i].recv) {
-            return true;
-        }
-        i += 1;
+    let first = State[0].text.byte_at_or(Tokens[tok].start, 0);
+    if first < 65 || first > 90 {
+        return builtin_type(tok) != 0;
     }
-    tok_is(tok, "Console") || tok_is(tok, "Range") || tok_is(tok, "Some") || tok_is(tok, "None")
-        || tok_is(tok, "Result") || tok_is(tok, "Ok") || tok_is(tok, "Err")
-        || tok_is(tok, "Option") || builtin_type(tok) != 0
+    tok_is(tok, "Str") || tok_is(tok, "Clock") || tok_is(tok, "Io") || tok_is(tok, "Out")
+        || tok_is(tok, "Vec") || tok_is(tok, "Map") || tok_is(tok, "Console") || tok_is(tok, "Range")
+        || tok_is(tok, "Some") || tok_is(tok, "None") || tok_is(tok, "Result") || tok_is(tok, "Ok")
+        || tok_is(tok, "Err") || tok_is(tok, "Option") || tok_is(tok, "HttpHandler")
         || tok_is(tok, "Ffi") || tok_is(tok, "AuditLog") || tok_is(tok, "Tainted")
         || is_stage0_name(tok)
 }
@@ -496,7 +494,8 @@ fn check_expr_type(nid: u64, want: u64)
     if (is_option_type(want) && (k == 150 || k == 151 || k == 25))
         || (is_result_type(want) && (k == 190 || k == 191 || k == 25))
         || (k == 25 && (want == 2 || want == 3 || want == 6 || want == 7))
-        || (k == 21 && want == 10) || k == 152 || k == 193 || k == 210 {
+        || (k == 276 && is_struct_type(want) && AstNodes[struct_def(want)].tok == 0)
+        || (k == 21 && (want == 10 || is_poly_vec(want))) || k == 152 || k == 193 || k == 210 {
         AstNodes[nid].ty = want;
     }
     let got = check_expr(nid);
@@ -593,6 +592,10 @@ fn check_effect_name(tok: u64, name: u64)
         refuse_name(tok, "", " uses a table inside of `arena`, which is not in the self-hosted subset");
     }
     if in_test() {
+        return;
+    }
+    let edef = item_of(name, 280);
+    if edef != 0 && edef == AstNodes[0].ty {
         return;
     }
     let mut cur = Fns[State[0].fn_id].uses_head;
@@ -837,6 +840,9 @@ fn check_place(nid: u64, ty: u64, place: u64)
     if k == 124 || (!vector && !container && !owns_resource(ty)) {
         return;
     }
+    if k == 2 && is_chan_type(ty) && place == 3 {
+        return;
+    }
     if k == 2 && !container {
         if place == 2 {
             check_transfer(tok, sym_lookup(tok) - 1);
@@ -918,15 +924,39 @@ fn check_arg(arg: u64, param: u64, held: u64) -> u64
 
 // Only this argument position may turn a bare name into a function value.
 fn check_callback(arg: u64)
-    uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, SymTab, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let tok = AstNodes[arg].tok;
+    if AstNodes[arg].kind == 278 {
+        let cty = check_closure(arg);
+        let cfi = closure_fn(cty);
+        let blk = Fns[cfi].body;
+        if AstNodes[blk].f != 0 || Fns[cfi].param_count != 1
+            || Params[Fns[cfi].param_head].ty != 2 || Fns[cfi].ret != 2 {
+            refuse(tok, "expected a non-capturing fn(u64) -> u64 closure callback");
+        }
+        AstNodes[arg].ty = 9;
+        return;
+    }
     if AstNodes[arg].kind != 2 {
         refuse(tok, "expected a named callback or a callback parameter");
     }
     let sy1 = sym_lookup(tok);
     if sy1 != 0 {
-        if SymTab[sy1 - 1].ty != 9 {
+        let sty = SymTab[sy1 - 1].ty;
+        if is_closure_type(sty) {
+            let cfi = closure_fn(sty);
+            let blk = Fns[cfi].body;
+            if AstNodes[blk].f != 0 || Fns[cfi].param_count != 1
+                || Params[Fns[cfi].param_head].ty != 2 || Fns[cfi].ret != 2 {
+                refuse_name(tok, "closure ", " must be a non-capturing fn(u64) -> u64 callback");
+            }
+            AstNodes[arg].kind = 71;
+            AstNodes[arg].e = cfi;
+            AstNodes[arg].ty = 9;
+            return;
+        }
+        if sty != 9 {
             refuse_name(tok, "", " is not a callback parameter");
         }
         AstNodes[arg].e = SymTab[sy1 - 1].slot;
@@ -1159,6 +1189,61 @@ fn check_builtin_from(nid: u64, row: u64, args: u64, first: u64) -> u64
     Methods[row].ret
 }
 
+fn check_builtin_poly(nid: u64, row: u64, cty: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    if !is_poly_container(cty) {
+        return check_builtin(nid, row);
+    }
+    let meth = AstNodes[nid].a;
+    let params = Methods[row].params;
+    if AstNodes[nid].c != params.len() {
+        refuse_name(meth, "", " is called with another number of arguments than it has parameters");
+    }
+    let val_ty = container_val_ty(cty);
+    let mname = Methods[row].name;
+    let mut cur = AstNodes[nid].b;
+    let mut i: u64 = 0;
+    while cur != 0 {
+        let mut want: u64 = 2;
+        if params.byte_at_or(i, 0) == 115 {
+            want = 4;
+        }
+        if is_poly_vec(cty) {
+            if (same_text(mname, "push") || same_text(mname, "contains")) && i == 0 {
+                want = val_ty;
+            } else if same_text(mname, "set") && i == 1 {
+                want = val_ty;
+            }
+        } else if is_chan_type(cty) {
+            if same_text(mname, "send") && i == 0 {
+                want = val_ty;
+            }
+        } else {
+            if (same_text(mname, "set") || same_text(mname, "get_or")) && i == 1 {
+                want = val_ty;
+            }
+        }
+        check_expr_type(ListItems[cur].node_id, want);
+        cur = ListItems[cur].next;
+        i += 1;
+    }
+    if Methods[row].needs.len() > 0 {
+        check_effect(AstNodes[nid].tok, Methods[row].needs);
+    }
+    AstNodes[nid].e = row;
+    if same_text(mname, "[i]") || same_text(mname, "get_or") || (is_chan_type(cty) && same_text(mname, "recv")) {
+        return val_ty;
+    }
+    if same_text(mname, "get") || same_text(mname, "pop") {
+        return option_type(val_ty);
+    }
+    if same_text(mname, "clone") || same_text(mname, "new") || same_text(mname, "with_capacity") {
+        return cty;
+    }
+    Methods[row].ret
+}
+
 // The row of a method that a str has itself, or the number of rows.
 fn text_method(name: u64) -> u64
     uses { State, Tokens, Methods }
@@ -1246,7 +1331,7 @@ fn check_value_method(nid: u64) -> u64
             refuse_name(AstNodes[nid].a, "", " changes a container that nothing else can read");
         }
         AstNodes[nid].kind = 181;
-        return check_builtin(nid, row);
+        return check_builtin_poly(nid, row, ty);
     }
     if !is_option_type(ty) {
         refuse_name(AstNodes[nid].a, "method ", " of a value of this type is not in the self-hosted subset");
@@ -1257,18 +1342,26 @@ fn check_value_method(nid: u64) -> u64
 fn find_method(nid: u64, recv: str, of_variable: bool) -> u64
     uses { State, LoadedMods, Tokens, Methods, AstNodes, Io, Out, Console }
 {
+    let name_tok = AstNodes[nid].a;
+    let name_len = Tokens[name_tok].len;
+    let name_b0 = State[0].text.byte_at_or(Tokens[name_tok].start, 0);
+    let recv_len = recv.len();
+    let recv_b0 = recv.byte_at_or(0, 0);
     let mut row: u64 = 0;
     while row < Methods.len() {
-        if tok_is(AstNodes[nid].a, Methods[row].name)
-            && recv.len() == Methods[row].recv.len()
-            && recv.slice_eq(0, recv.len(), Methods[row].recv)
-            && (Methods[row].receiver == 1 || Methods[row].receiver == 2) == of_variable && Methods[row].receiver != 3
+        let mr = Methods[row].recv;
+        let mn = Methods[row].name;
+        if (Methods[row].receiver == 1 || Methods[row].receiver == 2) == of_variable && Methods[row].receiver != 3
+            && mr.len() == recv_len && mr.byte_at_or(0, 0) == recv_b0
+            && mn.len() == name_len && mn.byte_at_or(0, 0) == name_b0
+            && tok_is(name_tok, mn)
+            && recv.slice_eq(0, recv_len, mr)
         {
             return row;
         }
         row += 1;
     }
-    refuse_name(AstNodes[nid].a, "method ", " is not in the self-hosted subset");
+    refuse_name(name_tok, "method ", " is not in the self-hosted subset");
     0
 }
 
@@ -1593,6 +1686,24 @@ fn check_method(nid: u64) -> u64
     if tok_is(tok, "Console") {
         return check_output(nid, false);
     }
+    let edef = item_of(tok, 280);
+    if edef != 0 {
+        check_effect_name(tok, tok);
+        let op_name = AstNodes[nid].a;
+        let mut ocur = AstNodes[edef].a;
+        while ocur != 0 {
+            let op = ListItems[ocur].node_id;
+            if same_tok(AstNodes[op].tok, op_name) {
+                let _arg = check_args(op_name, AstNodes[nid].b, AstNodes[nid].c, AstNodes[op].a, AstNodes[op].b);
+                AstNodes[nid].kind = 282;
+                AstNodes[nid].d = edef;
+                AstNodes[nid].e = AstNodes[op].e;
+                return AstNodes[op].ty;
+            }
+            ocur = ListItems[ocur].next;
+        }
+        refuse_name(op_name, "unknown operation ", " on effect");
+    }
     let mut i: u64 = 0;
     while i < Methods.len() {
         if tok_is(tok, Methods[i].recv) {
@@ -1726,6 +1837,12 @@ fn check_struct_layout(def: u64)
 fn struct_field(def: u64, name: u64) -> u64
     uses { State, LoadedMods, Tokens, AstNodes, Params, Io, Out, Console }
 {
+    if Tokens[name].kind == 21 {
+        if AstNodes[def].tok == 0 && Tokens[name].int_val < AstNodes[def].b {
+            return Tokens[name].int_val;
+        }
+        refuse(name, "tuple index out of range");
+    }
     let mut at: u64 = 0;
     while at < AstNodes[def].b {
         let field = AstNodes[def].a + at;
@@ -2109,7 +2226,7 @@ pub fn unsupported_proof_struct(ty: u64) -> bool
     }
     if is_option_type(ty) {
         let payload = option_payload(ty);
-        return payload != 2 && (!is_struct_type(payload) || unsupported_proof_struct(payload));
+        return payload != 2 && payload != 7 && (!is_struct_type(payload) || unsupported_proof_struct(payload));
     }
     is_struct_type(ty) && AstNodes[struct_def(ty)].e != 0
 }
@@ -2243,7 +2360,7 @@ fn check_state_match(nid: u64)
 }
 
 pub fn is_container(ty: u64) -> bool {
-    ty == 5 || ty == 10 || (ty >= 14 && ty <= 16)
+    ty == 5 || ty == 10 || (ty >= 14 && ty <= 16) || is_poly_container(ty)
 }
 
 // A container, or a value with one inside. A named variable never gives it away or lends it.
@@ -2286,7 +2403,7 @@ fn container_row(nid: u64, ty: u64) -> u64
     if tok_is(name, "get_opt") {
         refuse_old_form(name, "GET_OPT", "write `get` for `get_opt`");
     }
-    let row = find_method(nid, type_name(ty), true);
+    let row = find_method(nid, type_name(container_base_ty(ty)), true);
     if Methods[row].name.byte_at_or(0, 0) == 95 && !library_module(Tokens[name].module_id) {
         refuse_name(name, "method ", " is private to the standard library");
     }
@@ -2301,16 +2418,16 @@ fn container_row(nid: u64, ty: u64) -> u64
 fn check_container_method(nid: u64, sy: u64, ty: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
-    check_container_row(nid, sy, container_row(nid, ty))
+    check_container_row(nid, sy, container_row(nid, ty), ty)
 }
 
-fn check_container_row(nid: u64, sy: u64, row: u64) -> u64
+fn check_container_row(nid: u64, sy: u64, row: u64, ty: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     if Methods[row].receiver == 2 {
         use_variable(AstNodes[nid].tok, sy, 3);
     }
-    check_builtin(nid, row)
+    check_builtin_poly(nid, row, ty)
 }
 
 // Gives an index the form of the method `[i]`, or an assignment to an element that of a `set`.
@@ -2334,13 +2451,13 @@ fn check_element(nid: u64, method: str) -> u64
         ty = SymTab[sy1 - 1].ty;
     }
     let mut row: u64 = 0;
-    while row < Methods.len() && !(same_text(Methods[row].recv, type_name(ty)) && same_text(Methods[row].name, method)) {
+    while row < Methods.len() && !(same_text(Methods[row].recv, type_name(container_base_ty(ty))) && same_text(Methods[row].name, method)) {
         row += 1;
     }
     if row == Methods.len() {
         refuse_name(tok, "", " has no elements to index");
     }
-    if (ty == 5 || ty == 10) && same_text(method, "set") && AstNodes[nid].e != 0 && AstNodes[nid].f == 0 {
+    if (ty == 5 || ty == 10 || is_poly_vec(ty)) && same_text(method, "set") && AstNodes[nid].e != 0 && AstNodes[nid].f == 0 {
         refuse_old_form(AstNodes[nid].e, "COMPOUND_ASSIGN", "write `x += y` for `x = x + y`");
     }
     let args = append_item(0, AstNodes[nid].b);
@@ -2354,7 +2471,7 @@ fn check_element(nid: u64, method: str) -> u64
         if Methods[row].receiver == 2 {
             refuse(tok, "this changes a container that nothing else can read");
         }
-        return check_builtin(nid, row);
+        return check_builtin_poly(nid, row, ty);
     }
     let sy = sy1 - 1;
     if field == 0 {
@@ -2364,7 +2481,7 @@ fn check_element(nid: u64, method: str) -> u64
         use_variable(tok, sy, 1);
     }
     let held = hold(0, sy, 4);
-    let ret = check_container_row(nid, sy, row);
+    let ret = check_container_row(nid, sy, row, ty);
     give_back(held);
     if field == 0 && ty == 5 {
         mark_vector_method(nid);
@@ -2632,6 +2749,312 @@ fn check_extern_call(nid: u64, ext: u64) -> u64
     tainted_type(AstNodes[ext].ty)
 }
 
+fn closure_param_ty(phead: u64, total: u64, tok: u64) -> u64
+    uses { State, Tokens, Params }
+{
+    let mut i: u64 = 0;
+    while i < total {
+        if same_tok(Params[phead + i].name_tok, tok) {
+            return Params[phead + i].ty;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn infer_closure_expr(nid: u64, phead: u64, total: u64, blk: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Fns, Io, Out, Console }
+{
+    if nid == 0 {
+        return 1;
+    }
+    let k = AstNodes[nid].kind;
+    if k == 1 { return 2; }
+    if k == 272 || k == 273 { return 6; }
+    if k == 9 || k == 6 { return 3; }
+    if k == 5 || k == 242 { return 4; }
+    if k == 32 {
+        let inner = infer_closure_expr(AstNodes[nid].a, phead, total, blk);
+        if inner == 6 { return 6; }
+        return 7;
+    }
+    if k == 3 || k == 33 {
+        let op = AstNodes[nid].a;
+        if op >= 60 && op <= 71 { return 3; }
+        let l = infer_closure_expr(AstNodes[nid].b, phead, total, blk);
+        let r = infer_closure_expr(AstNodes[nid].c, phead, total, blk);
+        if l == 6 || r == 6 { return 6; }
+        if l == 7 || r == 7 { return 7; }
+        return 2;
+    }
+    if k == 2 {
+        let pt = closure_param_ty(phead, total, AstNodes[nid].tok);
+        if pt != 0 { return pt; }
+        let mut sc = AstNodes[blk].a;
+        while sc != 0 {
+            let st = ListItems[sc].node_id;
+            if AstNodes[st].kind == 10 && same_tok(AstNodes[st].tok, AstNodes[nid].tok) {
+                if AstNodes[st].b != 0 && AstNodes[st].d == 0 {
+                    let aty = type_code(AstNodes[st].b);
+                    if aty != 0 { return aty; }
+                }
+                if AstNodes[st].d != 0 { return AstNodes[st].d; }
+                return infer_closure_expr(AstNodes[st].c, phead, total, blk);
+            }
+            sc = ListItems[sc].next;
+        }
+        return 2;
+    }
+    if k == 4 {
+        let fi1 = item_of(AstNodes[nid].tok, 2);
+        if fi1 != 0 { return Fns[fi1 - 1].ret; }
+        return 2;
+    }
+    if k == 25 {
+        return infer_closure_expr(AstNodes[nid].b, phead, total, blk);
+    }
+    2
+}
+
+fn check_closure(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let outer_fi = State[0].fn_id;
+    let outer_pos = State[0].pos;
+    let body_tok = AstNodes[nid].e;
+    let mut body_first = AstNodes[nid].f;
+    let mut body_last = nid;
+    let mut blk: u64 = 0;
+    if body_tok != 0 {
+        body_first = AstNodes.len();
+        State[0].pos = body_tok;
+        blk = parse_block(0);
+        State[0].pos = outer_pos;
+        body_last = AstNodes.len();
+    } else {
+        blk = new_node(20, tok, 0, AstNodes[nid].b, 0);
+    }
+    let phead = Params.len();
+    let mut explicit_cnt: u64 = 0;
+    let mut pcur = AstNodes[nid].a;
+    while pcur != 0 {
+        let pname = ListItems[pcur].node_id;
+        let pty_tok = ListItems[pcur + 1].node_id;
+        let mut pty: u64 = 2;
+        if pty_tok != 0 {
+            pty = type_code(pty_tok);
+            if pty == 0 || (pty != 2 && pty != 3 && pty != 4 && pty != 6 && pty != 7 && !is_struct_type(pty)) {
+                refuse_name(pty_tok, "closure parameter type ", " is not supported");
+            }
+        }
+        add_param(pname, pty, explicit_cnt);
+        explicit_cnt += 1;
+        pcur = ListItems[pcur].next;
+    }
+    // Scan closure body nodes for captured outer bindings (read-only lookup in outer SymTab).
+    let mut cap_head: u64 = 0;
+    let mut cap_tail: u64 = 0;
+    let mut cap_cnt: u64 = 0;
+    let mut scan = body_first;
+    while scan < body_last {
+        let sk = AstNodes[scan].kind;
+        if sk == 2 || sk == 43 {
+            let vtok = AstNodes[scan].tok;
+            let mut is_local = closure_param_ty(phead, explicit_cnt + cap_cnt, vtok) != 0;
+            let mut ls = body_first;
+            while !is_local && ls < body_last {
+                let lsk = AstNodes[ls].kind;
+                if (lsk == 10 || lsk == 270) && same_tok(AstNodes[ls].tok, vtok) {
+                    is_local = true;
+                }
+                ls += 1;
+            }
+            if !is_local {
+                let sy1 = binding_lookup(vtok);
+                if sy1 != 0 {
+                    let osy = sy1 - 1;
+                    let oty = SymTab[osy].ty;
+                    if is_secret_type(oty) {
+                        refuse_name(vtok, "cannot capture Secret variable ", " in a closure");
+                    }
+                    let ok_cap = (oty >= 2 && oty <= 4) || oty == 6 || oty == 7 || is_key_type(oty)
+                        || (is_struct_type(oty) && !owns_buffer(oty) && !owns_resource(oty));
+                    if !ok_cap {
+                        refuse_name(vtok, "cannot capture owned or unsupported variable ", " in a closure");
+                    }
+                    if explicit_cnt + cap_cnt >= 6 {
+                        refuse(vtok, "closure parameters plus captures exceed 6");
+                    }
+                    use_variable(vtok, osy, 1);
+                    add_param(SymTab[osy].name_tok, oty, explicit_cnt + cap_cnt);
+                    let ce0 = ListItems.len();
+                    let _c0 = ListItems.insert(SymTab[osy].slot, 0);
+                    let _c1 = ListItems.insert(oty, 0);
+                    if cap_head == 0 {
+                        cap_head = ce0;
+                    } else {
+                        ListItems[cap_tail].next = ce0;
+                    }
+                    cap_tail = ce0;
+                    cap_cnt += 1;
+                }
+            }
+        }
+        scan += 1;
+    }
+    let total_params = explicit_cnt + cap_cnt;
+    let ret_tok = AstNodes[nid].d;
+    let mut ret_ty: u64 = 0;
+    if ret_tok != 0 {
+        ret_ty = type_code(ret_tok);
+        if ret_ty == 0 {
+            refuse_name(ret_tok, "closure return type ", " is not supported");
+        }
+    } else if AstNodes[blk].b != 0 {
+        ret_ty = infer_closure_expr(AstNodes[blk].b, phead, total_params, blk);
+    } else {
+        ret_ty = 1;
+    }
+    AstNodes[blk].e = explicit_cnt;
+    AstNodes[blk].f = cap_head;
+    let cfi = Fns.len();
+    let _cf = Fns.insert(tok, Fns[outer_fi].module_id, phead, total_params, blk, ret_ty,
+        0, 0, 0, 0, 0, 0, 0, 0, body_first, body_last, 0, false, 0, 0, false, true, 0);
+    AstNodes[nid].kind = 71;
+    AstNodes[nid].e = cfi;
+    closure_type(cfi)
+}
+
+fn check_handle(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let eff_tok = AstNodes[nid].b;
+    let edef = item_of(eff_tok, 280);
+    if edef == 0 {
+        refuse_name(eff_tok, "undefined effect ", "");
+    }
+    let outer_fi = State[0].fn_id;
+    let mut handled: u64 = 0;
+    let mut acur = AstNodes[nid].c;
+    while acur != 0 {
+        let arm = ListItems[acur].node_id;
+        let op_tok = AstNodes[arm].tok;
+        let mut found_op: u64 = 0;
+        let mut ocur = AstNodes[edef].a;
+        while ocur != 0 {
+            let op = ListItems[ocur].node_id;
+            if same_tok(AstNodes[op].tok, op_tok) {
+                found_op = op;
+            }
+            ocur = ListItems[ocur].next;
+        }
+        if found_op == 0 {
+            refuse_name(op_tok, "unknown operation ", " in effect handler");
+        }
+        if AstNodes[arm].c != AstNodes[found_op].b {
+            refuse_name(op_tok, "wrong number of parameters in handler arm ", "");
+        }
+        let phead = Params.len();
+        let mut pcur = AstNodes[arm].b;
+        let mut op_p = AstNodes[found_op].a;
+        let mut pi: u64 = 0;
+        while pcur != 0 {
+            add_param(ListItems[pcur].node_id, Params[op_p].ty, pi);
+            pi += 1;
+            pcur = ListItems[pcur].next;
+            op_p = Params[op_p].next;
+        }
+        let blk = new_node(20, op_tok, 0, AstNodes[arm].a, 0);
+        let hfi = Fns.len();
+        let _hf = Fns.insert(tok, Fns[outer_fi].module_id, phead, pi, blk, AstNodes[found_op].ty,
+            0, 0, 0, Fns[outer_fi].uses_head, 0, 0, 0, 0, AstNodes[arm].d, arm, 0, false, 0, 0, false, true, 0);
+        AstNodes[arm].e = hfi;
+        AstNodes[arm].f = AstNodes[found_op].e;
+        handled += 1;
+        acur = ListItems[acur].next;
+    }
+    if handled != AstNodes[edef].b {
+        refuse_name(eff_tok, "effect handler must cover all operations of ", "");
+    }
+    let prev_eff = AstNodes[0].ty;
+    AstNodes[0].ty = edef;
+    let body_ty = check_expr(AstNodes[nid].a);
+    AstNodes[0].ty = prev_eff;
+    AstNodes[nid].d = edef;
+    body_ty
+}
+
+fn check_spawn(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let outer_fi = State[0].fn_id;
+    let outer_pos = State[0].pos;
+    let body_first = AstNodes.len();
+    State[0].pos = AstNodes[nid].a;
+    let blk = parse_block(0);
+    State[0].pos = outer_pos;
+    let body_last = AstNodes.len();
+    let phead = Params.len();
+    let mut cap_head: u64 = 0;
+    let mut cap_tail: u64 = 0;
+    let mut cap_cnt: u64 = 0;
+    let mut scan = body_first;
+    while scan < body_last {
+        let sk = AstNodes[scan].kind;
+        if sk == 2 || sk == 43 || sk == 7 {
+            let vtok = AstNodes[scan].tok;
+            let mut is_local = closure_param_ty(phead, cap_cnt, vtok) != 0;
+            let mut ls = body_first;
+            while !is_local && ls < body_last {
+                let lsk = AstNodes[ls].kind;
+                if (lsk == 10 || lsk == 270) && same_tok(AstNodes[ls].tok, vtok) {
+                    is_local = true;
+                }
+                ls += 1;
+            }
+            if !is_local {
+                let sy1 = binding_lookup(vtok);
+                if sy1 != 0 {
+                    let osy = sy1 - 1;
+                    let oty = SymTab[osy].ty;
+                    if is_secret_type(oty) {
+                        refuse_name(vtok, "cannot capture Secret variable ", " in `spawn`");
+                    }
+                    let ok_cap = is_chan_type(oty) || (oty >= 2 && oty <= 4) || oty == 6 || oty == 7 || is_key_type(oty);
+                    if !ok_cap {
+                        refuse_name(vtok, "cannot capture non-sendable variable ", " in `spawn`");
+                    }
+                    if cap_cnt >= 4 {
+                        refuse(vtok, "`spawn` supports up to 4 captured variables");
+                    }
+                    use_variable(vtok, osy, 1);
+                    add_param(SymTab[osy].name_tok, oty, cap_cnt);
+                    let ce0 = ListItems.len();
+                    let _c0 = ListItems.insert(SymTab[osy].slot, 0);
+                    let _c1 = ListItems.insert(oty, 0);
+                    if cap_head == 0 {
+                        cap_head = ce0;
+                    } else {
+                        ListItems[cap_tail].next = ce0;
+                    }
+                    cap_tail = ce0;
+                    cap_cnt += 1;
+                }
+            }
+        }
+        scan += 1;
+    }
+    let wfi = Fns.len();
+    let _wf = Fns.insert(tok, Fns[outer_fi].module_id, phead, cap_cnt, blk, 1,
+        0, 0, 0, Fns[outer_fi].uses_head, 0, 0, 0, 0, body_first, body_last, 0, false, 0, 0, false, true, 0);
+    AstNodes[nid].b = cap_head;
+    AstNodes[nid].c = cap_cnt;
+    AstNodes[nid].e = wfi;
+}
+
 // The parser makes this node only for `let w = take v` and `w = take v`. `check_arg` has the other.
 fn check_take(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, SymTab, Io, Out, Console }
@@ -2776,6 +3199,18 @@ fn expr_type(nid: u64) -> u64
     if k == 192 {
         let input = check_expr(AstNodes[nid].a);
         let ret = Fns[State[0].fn_id].ret;
+        if is_option_type(input) {
+            if !is_option_type(ret) {
+                refuse(tok, "`?` on Option requires an Option return type");
+            }
+            if State[0].arenas > 0 {
+                refuse(tok, "`?` inside of `arena` is not in the self-hosted subset");
+            }
+            check_consumed();
+            AstNodes[nid].b = ret;
+            AstNodes[nid].c = State[0].fn_id;
+            return option_payload(input);
+        }
         if !is_result_type(input) {
             refuse(tok, "`?` requires a Result operand");
         }
@@ -2849,7 +3284,7 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 180 {
         let ty = AstNodes[nid].f;
-        let _type = check_builtin(nid, find_method(nid, type_name(ty), false));
+        let _type = check_builtin(nid, find_method(nid, type_name(container_base_ty(ty)), false));
         return ty;
     }
     if k == 181 {
@@ -2867,6 +3302,53 @@ fn expr_type(nid: u64) -> u64
     if k == 8 {
         return check_column(nid, AstNodes[nid].a);
     }
+    if k == 278 {
+        return check_closure(nid);
+    }
+    if k == 281 {
+        return check_handle(nid);
+    }
+    if k == 276 {
+        let cnt = AstNodes[nid].a;
+        let want = AstNodes[nid].ty;
+        let mut init_head: u64 = 0;
+        let mut init_tail: u64 = 0;
+        let mut packed: u64 = 0;
+        let mut mult: u64 = 1;
+        let mut idx: u64 = 0;
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            let elem = ListItems[cur].node_id;
+            let mut ety: u64 = 0;
+            if is_struct_type(want) && AstNodes[struct_def(want)].tok == 0 && idx < AstNodes[struct_def(want)].b {
+                ety = Params[AstNodes[struct_def(want)].a + idx].ty;
+                check_expr_type(elem, ety);
+            } else {
+                ety = check_expr(elem);
+            }
+            if ety != 2 && ety != 3 && ety != 4 && ety != 6 && ety != 7 {
+                refuse(AstNodes[elem].tok, "tuple elements support scalar types (u64, i64, f64, bool, str)");
+            }
+            packed += ety * mult;
+            mult *= 256;
+            let init = new_node(42, AstNodes[elem].tok, elem, 0, 0);
+            AstNodes[init].f = idx;
+            init_tail = append_item(init_tail, init);
+            if init_head == 0 {
+                init_head = init_tail;
+            }
+            idx += 1;
+            cur = ListItems[cur].next;
+        }
+        let ty = intern_tuple_struct(packed, cnt);
+        check_struct_layout(struct_def(ty));
+        AstNodes[nid].kind = 41;
+        AstNodes[nid].a = 0;
+        AstNodes[nid].b = init_head;
+        AstNodes[nid].c = 0;
+        AstNodes[nid].ty = ty;
+        return ty;
+    }
     if k == 4 {
         if check_assertion(nid) {
             return 1;
@@ -2883,7 +3365,34 @@ fn expr_type(nid: u64) -> u64
             return 18;
         }
         if sy1 != 0 {
-            if SymTab[sy1 - 1].ty != 9 {
+            let sty = SymTab[sy1 - 1].ty;
+            if is_closure_type(sty) {
+                let cfi = closure_fn(sty);
+                let blk = Fns[cfi].body;
+                let exp_cnt = AstNodes[blk].e;
+                let _arg = check_args(tok, AstNodes[nid].b, AstNodes[nid].c, Fns[cfi].param_head, exp_cnt);
+                let mut atail = AstNodes[nid].b;
+                while atail != 0 && ListItems[atail].next != 0 {
+                    atail = ListItems[atail].next;
+                }
+                let mut ccur = AstNodes[blk].f;
+                while ccur != 0 {
+                    let cslot = ListItems[ccur].node_id;
+                    let cty = ListItems[ccur + 1].node_id;
+                    let cap = new_node(2, tok, 0, 0, 0);
+                    AstNodes[cap].e = cslot;
+                    AstNodes[cap].ty = cty;
+                    atail = append_item(atail, cap);
+                    if AstNodes[nid].b == 0 {
+                        AstNodes[nid].b = atail;
+                    }
+                    AstNodes[nid].c += 1;
+                    ccur = ListItems[ccur].next;
+                }
+                AstNodes[nid].e = cfi;
+                return Fns[cfi].ret;
+            }
+            if sty != 9 {
                 refuse_name(tok, "cannot call local binding ", "");
             }
             if AstNodes[nid].c != 1 {
@@ -2917,6 +3426,12 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 21 && AstNodes[nid].b == 0 {
         // The same as the constructor of the type that `check_expr_type` wants.
+        if is_poly_vec(AstNodes[nid].ty) {
+            AstNodes[nid].kind = 180;
+            AstNodes[nid].e = row_of_symbol("axiom_vec_new");
+            AstNodes[nid].f = AstNodes[nid].ty;
+            return AstNodes[nid].ty;
+        }
         AstNodes[nid].kind = 7;
         AstNodes[nid].d = 1;
         AstNodes[nid].e = row_of_symbol("axiom_vec_new");
@@ -2931,17 +3446,32 @@ fn expr_type(nid: u64) -> u64
     if k == 21 {
         let mut cur = AstNodes[nid].b;
         let bytes = AstNodes[nid].ty == 10;
+        let mut elem_ty: u64 = 2;
+        let mut res_ty: u64 = 5;
+        if bytes {
+            res_ty = 10;
+        } else if is_poly_vec(AstNodes[nid].ty) {
+            elem_ty = poly_vec_elem(AstNodes[nid].ty);
+            res_ty = AstNodes[nid].ty;
+        } else if AstNodes[nid].ty == 0 {
+            let first_node = ListItems[cur].node_id;
+            let first = check_expr(first_node);
+            if first == 3 || first == 4 || first == 6 || first == 7 {
+                elem_ty = first;
+                res_ty = vec_type(first);
+            } else {
+                check_type(AstNodes[first_node].tok, first, 2);
+            }
+            cur = ListItems[cur].next;
+        }
         while cur != 0 {
             if bytes {
                 check_byte(ListItems[cur].node_id);
             }
-            check_expr_type(ListItems[cur].node_id, 2);
+            check_expr_type(ListItems[cur].node_id, elem_ty);
             cur = ListItems[cur].next;
         }
-        if bytes {
-            return 10;
-        }
-        return 5;
+        return res_ty;
     }
     if k == 24 {
         let outer = State[0].pure_ctx;
@@ -2967,7 +3497,35 @@ fn expr_type(nid: u64) -> u64
         return ty;
     }
     if k == 41 {
-        let ty = type_code(tok);
+        let mut ty = AstNodes[nid].ty;
+        if ty == 0 && AstNodes[nid].a != 0 {
+            let gdef = generic_struct_def(tok);
+            if gdef == 0 {
+                refuse_name(tok, "undefined generic struct ", "");
+            }
+            let mut packed: u64 = 0;
+            let mut mult: u64 = 1;
+            let mut count: u64 = 0;
+            let mut cur = AstNodes[nid].a;
+            while cur != 0 {
+                let atok = ListItems[cur].node_id;
+                let aty = type_code(atok);
+                if aty != 2 && aty != 3 && aty != 4 && aty != 6 && aty != 7 {
+                    refuse(atok, "generic struct arguments support scalar types (u64, i64, f64, bool, str)");
+                }
+                packed += aty * mult;
+                mult *= 256;
+                count += 1;
+                cur = ListItems[cur].next;
+            }
+            if count != list_len(AstNodes[gdef].a) {
+                refuse_name(tok, "wrong number of type arguments for ", "");
+            }
+            ty = specialize_struct(gdef, packed);
+            check_struct_layout(struct_def(ty));
+        } else if ty == 0 {
+            ty = type_code(tok);
+        }
         if !is_struct_type(ty) {
             refuse_name(tok, "undefined struct ", "");
         }
@@ -3374,6 +3932,46 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         check_let(nid);
         return false;
     }
+    if k == 277 {
+        let mut tup_ty = AstNodes[nid].b;
+        if tup_ty != 0 {
+            check_expr_type(AstNodes[nid].c, tup_ty);
+        } else {
+            tup_ty = check_expr_at(AstNodes[nid].c, 1);
+        }
+        if !is_struct_type(tup_ty) || AstNodes[struct_def(tup_ty)].tok != 0 {
+            refuse(tok, "tuple destructuring requires a tuple value");
+        }
+        let def = struct_def(tup_ty);
+        if AstNodes[def].b != AstNodes[nid].d {
+            refuse(tok, "tuple destructuring arity does not match tuple");
+        }
+        let tup_slot = State[0].slot;
+        State[0].slot = tup_slot + 1;
+        let _ts = SymTab.insert(tok, 0, tup_slot, 0, tup_ty, State[0].arenas, 5, 0, false);
+        AstNodes[nid].e = tup_slot;
+        AstNodes[nid].ty = tup_ty;
+        let mut shead: u64 = 0;
+        let mut stail: u64 = 0;
+        let mut idx: u64 = 0;
+        let mut ncur = AstNodes[nid].a;
+        while ncur != 0 {
+            let btok = ListItems[ncur].node_id;
+            let fty = Params[AstNodes[def].a + idx].ty;
+            let mut s1: u64 = 0;
+            if Tokens[btok].kind != 27 {
+                s1 = declare(btok, 0, fty) + 1;
+            }
+            stail = append_item(stail, s1);
+            if shead == 0 {
+                shead = stail;
+            }
+            idx += 1;
+            ncur = ListItems[ncur].next;
+        }
+        AstNodes[nid].f = shead;
+        return false;
+    }
     if k == 11 {
         check_assignment(nid);
         return false;
@@ -3432,6 +4030,10 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
     }
     if k == 270 {
         check_for(nid);
+        return false;
+    }
+    if k == 279 {
+        check_spawn(nid);
         return false;
     }
     if k == 15 {
@@ -3747,10 +4349,12 @@ fn check_fn(fi: u64)
     State[0].slot = 0;
     State[0].sym_start = SymTab.len();
     Fns[fi].first_sym = State[0].sym_start;
-    check_item_name(name);
-    if Fns[fi].self_ty == 0 && (tok_is(name, "secret") || tok_is(name, "taint")
-        || tok_is(name, "assert") || tok_is(name, "assert_eq")) {
-        refuse_name(name, "", " is a builtin function name");
+    if Tokens[name].kind == 20 {
+        check_item_name(name);
+        if Fns[fi].self_ty == 0 && (tok_is(name, "secret") || tok_is(name, "taint")
+            || tok_is(name, "assert") || tok_is(name, "assert_eq")) {
+            refuse_name(name, "", " is a builtin function name");
+        }
     }
     let def = Fns[fi].generic_def;
     if def == 0 {
@@ -3783,7 +4387,7 @@ fn check_fn(fi: u64)
     }
     while cur != 0 {
         let name = ListItems[cur].node_id;
-        if effect_table(name) == 0 && !tok_is(name, "Console") && !tok_is(name, "Net") && !is_method_effect(name)
+        if effect_table(name) == 0 && item_of(name, 280) == 0 && !tok_is(name, "Console") && !tok_is(name, "Net") && !tok_is(name, "Task") && !is_method_effect(name)
             && !tok_is(name, "Ffi") && !tok_is(name, "AuditLog") {
             refuse_name(name, "effect ", " is not in the self-hosted subset");
         }
@@ -3991,7 +4595,7 @@ pub fn check_all()
         } else if is_enum_type(ty) {
             def = enum_def(ty);
         }
-        if def != 0 {
+        if def != 0 && AstNodes[def].tok != 0 {
             let tok = AstNodes[def].tok;
             check_type_name(tok);
             if !is_struct_type(ty) {
@@ -4142,18 +4746,22 @@ fn check_backend_inner(backend: u64, is_tests: bool)
         }
         fi += 1;
     }
+    let mut ok_kind = Map<u64, u64>.new();
+    let mut ci: u64 = 0;
+    while ci < Constructs.len() {
+        let ok = (backend == 0 && Constructs[ci].llvm)
+            || (backend == 1 && Constructs[ci].wasm)
+            || (backend == 2 && Constructs[ci].arm64)
+            || (backend == 3 && Constructs[ci].x86_64);
+        if ok {
+            ok_kind[Constructs[ci].kind] = 1;
+        }
+        ci += 1;
+    }
     let mut nid: u64 = 1;
     while nid < AstNodes.len() {
         let kind = AstNodes[nid].kind;
-        let row = construct_of(kind);
-        let mut ok = false;
-        if row < Constructs.len() {
-            ok = (backend == 0 && Constructs[row].llvm)
-                || (backend == 1 && Constructs[row].wasm)
-                || (backend == 2 && Constructs[row].arm64)
-                || (backend == 3 && Constructs[row].x86_64);
-        }
-        if !ok {
+        if !ok_kind.has(kind) {
             refuse_kind(AstNodes[nid].tok, kind, " is not in the subset of this backend: use --llvm");
         }
         if kind == 64 || (!is_tests && kind == 271) {

@@ -239,11 +239,15 @@ reject immutable_self "$owner impl B { fn f(self) { self.data.push(1); } } fn ma
     3 'cannot mutate immutable binding'
 reject library_only "$owner fn main() -> u64 { $open b.data.__copy_utf8().len() }" \
     3 'is private to the standard library'
-reject element 'struct B { data: Vec<str> } fn main() -> u64 { 0 }' 2 'only Vec<u8>, Vec<u64>'
+reject element 'struct S { n: u64 } struct B { data: Vec<S> } fn main() -> u64 { 0 }' 2 'only Vec<u8|u64|i64|f64|bool|str>'
 
-# Reachable code that the subset lacks is still refused, and so is a private helper.
-reject unsupported 'import std_json_value;
-fn main() -> u64 { let d = JsonObj.new(); 0 }' 2 'error: std_json:'
+# JsonObj (backed by Vec<str> + Map<str, u64>) now compiles, while private helpers stay refused.
+cat > "$out/json_obj.ax" <<'AX'
+module json_obj
+import std_json_value;
+fn main() -> u64 { let d = JsonObj.new(); 0 }
+AX
+"$compiler" --verify-only "$out/json_obj.ax"
 reject private_helper 'import std_json_value;
 fn main() -> u64 { __json_escape_str("a").len() }' 3 'cannot access private symbol'
 

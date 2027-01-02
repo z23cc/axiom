@@ -515,7 +515,9 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
     if b2 == 112 && ((b0 == 108 && b1 == 100) || (b0 == 115 && b1 == 116)) {
         let is_load = b0 == 108;
         let t0 = obj_tok_end(s, p, end);
-        let rt1 = obj_parse_reg(s, p, t0) & 31;
+        let rt1_raw = obj_parse_reg(s, p, t0);
+        let is_fp = (rt1_raw & 256) != 0;
+        let rt1 = rt1_raw & 31;
         p = obj_skip_sep(s, t0, end);
         let t1 = obj_tok_end(s, p, end);
         let rt2 = obj_parse_reg(s, p, t1) & 31;
@@ -528,17 +530,21 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
         let p_after = obj_skip_sep(s, rb + 1, end);
         let mut imm7: u64 = 0;
         let mut base: u64 = 2835349504; // 0xa9000000 stp
-        if is_load {
-            base = 2839543808; // 0xa9400000 ldp
-        }
+        if is_fp && is_load { base = 1832910848; } // 0x6d400000
+        else if is_fp { base = 1828716544; } // 0x6d000000
+        else if is_load { base = 2839543808; } // 0xa9400000 ldp
         if rb + 1 < end && s.byte_at_or(rb + 1, 0) == 33 {
             let ti = obj_tok_end(s, p_in2, rb);
             imm7 = obj_simm7_scaled(obj_parse_imm(s, p_in2, ti));
-            if is_load { base = 2847932416; } else { base = 2843738112; }
+            if is_fp && is_load { base = 1841299456; } // 0x6dc00000
+            else if is_fp { base = 1837105152; } // 0x6d800000
+            else if is_load { base = 2847932416; } else { base = 2843738112; }
         } else if p_after < end {
             let ti = obj_tok_end(s, p_after, end);
             imm7 = obj_simm7_scaled(obj_parse_imm(s, p_after, ti));
-            if is_load { base = 2831155200; } else { base = 2826960896; }
+            if is_fp && is_load { base = 1824522240; } // 0x6cc00000
+            else if is_fp { base = 1820327936; } // 0x6c800000
+            else if is_load { base = 2831155200; } else { base = 2826960896; }
         } else if p_in2 < rb {
             let ti = obj_tok_end(s, p_in2, rb);
             imm7 = obj_simm7_scaled(obj_parse_imm(s, p_in2, ti));
@@ -553,7 +559,9 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
         let is_byte = mlen == 4 && s.byte_at_or(p0 + 3, 0) == 98;
         let is_unscaled = b2 == 117;
         let t0 = obj_tok_end(s, p, end);
-        let rt = obj_parse_reg(s, p, t0) & 31;
+        let rt_raw = obj_parse_reg(s, p, t0);
+        let is_fp = (rt_raw & 256) != 0;
+        let rt = rt_raw & 31;
         let lb = obj_find_char(s, t0, end, 91);
         let rb = obj_find_char(s, lb + 1, end, 93);
         let p_in = obj_skip_ws(s, lb + 1, rb);
@@ -566,7 +574,9 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
             let ti = obj_tok_end(s, p_in2, rb);
             let s9 = obj_simm9(obj_parse_imm(s, p_in2, ti));
             let mut base: u64 = 4160752640; // 0xf8000c00
-            if is_byte && is_load { base = 943721472; }
+            if is_fp && is_load { base = 4232055808; } // 0xfc400c00
+            else if is_fp { base = 4227861504; } // 0xfc000c00
+            else if is_byte && is_load { base = 943721472; }
             else if is_byte { base = 939527168; }
             else if is_load { base = 4164946944; }
             obj_emit_word(base | (s9 << 12) | (rn << 5) | rt);
@@ -576,7 +586,9 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
             let ti = obj_tok_end(s, p_after, end);
             let s9 = obj_simm9(obj_parse_imm(s, p_after, ti));
             let mut base: u64 = 4160750592; // 0xf8000400
-            if is_byte && is_load { base = 943719424; }
+            if is_fp && is_load { base = 4232053760; } // 0xfc400400
+            else if is_fp { base = 4227859456; } // 0xfc000400
+            else if is_byte && is_load { base = 943719424; }
             else if is_byte { base = 939525120; }
             else if is_load { base = 4164944896; }
             obj_emit_word(base | (s9 << 12) | (rn << 5) | rt);
@@ -634,17 +646,40 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
         return;
     }
 
-    // `fmov`, `fcmp`, `fadd`, `fsub`, `fmul`, `fdiv` ('f' = 102)
+    // `fmov`, `fneg`, `fcmp`, `fadd`, `fsub`, `fmul`, `fdiv` ('f' = 102)
     if b0 == 102 {
         let t0 = obj_tok_end(s, p, end);
         let r0_raw = obj_parse_reg(s, p, t0);
         let r0 = r0_raw & 31;
         p = obj_skip_sep(s, t0, end);
         let t1 = obj_tok_end(s, p, end);
+        if b1 == 109 && b2 == 111 && s.byte_at_or(p, 0) == 35 {
+            let mut imm8: u64 = 112; // 1.0 default
+            if s.slice_eq(p, t1, "#0.125") { imm8 = 64; }
+            else if s.slice_eq(p, t1, "#0.25") { imm8 = 80; }
+            else if s.slice_eq(p, t1, "#0.5") { imm8 = 96; }
+            else if s.slice_eq(p, t1, "#0.75") { imm8 = 104; }
+            else if s.slice_eq(p, t1, "#1.0") { imm8 = 112; }
+            else if s.slice_eq(p, t1, "#1.5") { imm8 = 120; }
+            else if s.slice_eq(p, t1, "#2.0") { imm8 = 0; }
+            else if s.slice_eq(p, t1, "#3.0") { imm8 = 8; }
+            else if s.slice_eq(p, t1, "#4.0") { imm8 = 16; }
+            else if s.slice_eq(p, t1, "#8.0") { imm8 = 32; }
+            else if s.slice_eq(p, t1, "#-1.0") { imm8 = 240; }
+            else if s.slice_eq(p, t1, "#-2.0") { imm8 = 128; }
+            obj_emit_word(509612032 | (imm8 << 13) | r0); // 0x1e601000 fmov dD, #imm8
+            return;
+        }
         let r1_raw = obj_parse_reg(s, p, t1);
         let r1 = r1_raw & 31;
+        if b1 == 110 {
+            obj_emit_word(509689856 | (r1 << 5) | r0); // 0x1e614000 fneg dD, dN
+            return;
+        }
         if b1 == 109 && b2 == 111 {
-            if (r0_raw & 256) != 0 {
+            if (r0_raw & 256) != 0 && (r1_raw & 256) != 0 {
+                obj_emit_word(509624320 | (r1 << 5) | r0); // 0x1e604000 fmov dD, dN
+            } else if (r0_raw & 256) != 0 {
                 obj_emit_word(2657550336 | (r1 << 5) | r0); // 0x9e670000 fmov dD, xN
             } else {
                 obj_emit_word(2657484800 | (r1 << 5) | r0); // 0x9e660000 fmov xD, dN
@@ -839,6 +874,7 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
     State[0].tmp = 0;
     State[0].lbl = 0;
 
+    let mut local_lbl = Map<u64, u64>.new();
     let mut sym_map = Map<str, u64>.new();
     let mut sym_sec: Vec<u64> = [];
     let mut sym_off: Vec<u64> = [];
@@ -950,21 +986,25 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
                         off = State[0].tmp * 4;
                         State[0].lbl = State[0].tmp;
                     }
-                    key_buf.clear();
-                    key_buf.push_slice(s, p, le);
-                    let id1 = sym_map.get_or(key_buf.as_str(), 0);
-                    if id1 == 0 {
-                        let id = sym_sec.len();
-                        sym_sec.push(cur_sec);
-                        sym_off.push(off);
-                        sym_globl.push(0);
-                        sym_name_s.push(p);
-                        sym_name_l.push(le - p);
-                        sym_used.push(0);
-                        sym_map[key_buf.as_str()] = id + 1;
+                    if cur_sec == 1 && b0 == 76 && p + 1 < le && s.byte_at_or(p + 1, 0) >= 48 && s.byte_at_or(p + 1, 0) <= 57 {
+                        local_lbl[obj_parse_u64(s, p + 1, le)] = State[0].tmp;
                     } else {
-                        sym_sec[id1 - 1] = cur_sec;
-                        sym_off[id1 - 1] = off;
+                        key_buf.clear();
+                        key_buf.push_slice(s, p, le);
+                        let id1 = sym_map.get_or(key_buf.as_str(), 0);
+                        if id1 == 0 {
+                            let id = sym_sec.len();
+                            sym_sec.push(cur_sec);
+                            sym_off.push(off);
+                            sym_globl.push(0);
+                            sym_name_s.push(p);
+                            sym_name_l.push(le - p);
+                            sym_used.push(0);
+                            sym_map[key_buf.as_str()] = id + 1;
+                        } else {
+                            sym_sec[id1 - 1] = cur_sec;
+                            sym_off[id1 - 1] = off;
+                        }
                     }
                 }
             } else if cur_sec == 1 {
@@ -998,6 +1038,14 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
                 num_digits,
                 num_words
             );
+            let diff = target_w -% w;
+            if fk == 1 || fk == 2 {
+                A64Words[w].insn |= diff & 67108863;
+            } else {
+                A64Words[w].insn |= (diff & 524287) << 5;
+            }
+        } else if fk <= 4 && fl >= 2 && s.byte_at_or(fs, 0) == 76 && s.byte_at_or(fs + 1, 0) >= 48 && s.byte_at_or(fs + 1, 0) <= 57 {
+            let target_w = local_lbl.get_or(obj_parse_u64(s, fs + 1, fs + fl), w);
             let diff = target_w -% w;
             if fk == 1 || fk == 2 {
                 A64Words[w].insn |= diff & 67108863;

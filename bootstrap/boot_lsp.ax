@@ -205,7 +205,7 @@ pub fn tool_lsp_serve()
             let mut sb = StrBuf.with_capacity(512);
             sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
             sb.push_str(id_raw);
-            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"axiomc-lsp\",\"version\":\"0.1.0\"}}}");
+            sb.push_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]}},\"serverInfo\":{\"name\":\"axiomc-lsp\",\"version\":\"0.2.0\"}}}");
             lsp_send(sb.as_str());
         } else if method == "initialized" {
             // No response required for notification.
@@ -278,6 +278,26 @@ pub fn tool_lsp_serve()
             sb.push_str(id_raw);
             sb.push_str(",\"result\":");
             sb.push_str(syms);
+            sb.push_str("}");
+            lsp_send(sb.as_str());
+        } else if method == "textDocument/completion" {
+            let uri = tool_json_get_str(msg, "uri");
+            let path = lsp_uri_to_path(uri);
+            let line = lsp_json_u64(msg, "line");
+            let ch = lsp_json_u64(msg, "character");
+            let src = Io.read_file(path).unwrap_or("");
+            let trig = tool_json_get_str(msg, "triggerCharacter");
+            let member_mode = trig == ".";
+            let mut prefix = "";
+            if !member_mode {
+                prefix = lsp_word_at(src, line, ch);
+            }
+            let items = tool_completions_lsp(path, prefix, member_mode);
+            let mut sb = StrBuf.with_capacity(items.len() + 128);
+            sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            sb.push_str(id_raw);
+            sb.push_str(",\"result\":");
+            sb.push_str(items);
             sb.push_str("}");
             lsp_send(sb.as_str());
         } else if method == "textDocument/formatting" {

@@ -440,8 +440,8 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (2, p("", "match 1 { 1 if true => 2, _ => 3 }"), "t:4:15: expected"),
         (3, p("", "break; 1"), "t:4:3: `break` outside of a loop"),
         (3, p("", "let x = if true { 1 } else { false }; x"), "t:4:32: expected u64, found bool"),
-        (2, p("", "let (a, b) = (1, 2); 1"), "t:4:7: expected a name"),
-        (2, p("", "let f = |x| { x }; 1"), "t:4:11: expected an expression"),
+        (2, p("", "let t = (1, 2, 3, 4, 5); 1"), "t:4:11: tuples support up to 4 elements"),
+        (2, p("", "let f = |a, b, c, d, e| a; 1"), "t:4:24: closures support up to 4 parameters"),
         (2, p("", "1 = 2; 1"), "t:4:5: only a variable, struct field, table column or element"),
         (3, p("", "if true { 1 } else { false }"), "t:4:24: expected u64, found bool"),
         // Items.

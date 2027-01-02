@@ -123,7 +123,7 @@ fn main() -> u64 { id(true) }"
 reject no_inference 2 'cannot infer' accepted 'fn constant<T>() -> u64 { 7 }
 fn main() -> u64 { constant() }'
 reject entry 2 'generic main' accepted 'fn main<T>() -> u64 { 0 }'
-reject nested_type 2 'only Vec<u64>' accepted 'fn size<T>(v: Vec<T>) -> u64 { v.len() }
+reject nested_type 2 'only Vec<' accepted 'fn size<T>(v: Vec<T>) -> u64 { v.len() }
 fn main() -> u64 { 0 }'
 reject five_params 2 'up to 4 type parameters' accepted 'fn f<A, B, C, D, E>(a: A, b: B, c: C, d: D, e: E) -> A { a }
 fn main() -> u64 { f(1, 2, 3, 4, 5) }'

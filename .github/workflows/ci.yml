@@ -50,8 +50,11 @@ jobs:
           ./bootstrap/axiomc slice examples/bootstrap/bootstrap_target.ax main --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert len(d["slice"]) >= 4'
           ./bootstrap/axiomc impact examples/bootstrap/bootstrap_target.ax main --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert "impacted" in d'
           ./bootstrap/axiomc doc examples/ledger/edge.ax --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert len(d["docs"]) >= 1'
-          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' | ./bootstrap/axiomc mcp | python3 -c 'import sys,json; ls=[json.loads(l) for l in sys.stdin if l.strip()]; assert len(ls)==2 and len(ls[1]["result"]["tools"])==9'
-          python3 -c 'import subprocess; p=subprocess.Popen(["./bootstrap/axiomc","lsp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE); m=lambda s:f"Content-Length: {len(s)}\r\n\r\n{s}".encode(); out,_=p.communicate(m("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")+m("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}")+m("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")); assert b"axiomc-lsp" in out and p.returncode==0'
+          ./bootstrap/axiomc primer --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert "Axiom Language Primer" in d["primer"]'
+          ./bootstrap/axiomc explain SIGN_MISMATCH --json | python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["code"] == "SIGN_MISMATCH"'
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' | ./bootstrap/axiomc mcp | python3 -c 'import sys,json; ls=[json.loads(l) for l in sys.stdin if l.strip()]; assert len(ls)==2 and len(ls[1]["result"]["tools"])==12'
+          python3 -c 'import subprocess; p=subprocess.Popen(["./bootstrap/axiomc","lsp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE); m=lambda s:f"Content-Length: {len(s)}\r\n\r\n{s}".encode(); out,_=p.communicate(m("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")+m("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}")+m("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")); assert b"axiomc-lsp" in out and b"completionProvider" in out and p.returncode==0'
+          sh scripts/package-axiomc.sh /tmp/ax_ci_dist && rm -rf /tmp/ax_ci_dist
           ./bootstrap/axiomc self-host
 
   native-packages-linux:

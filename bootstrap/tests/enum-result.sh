@@ -149,7 +149,7 @@ reject try_plain 'fn bad(x: Result<str, E>) -> str { x? }' \
 reject wrong_arg 'fn read(r: Result<u64, E>) -> u64 { 0 }
 fn bad(x: Result<bool, E>) -> u64 { read(x) }' \
     3 'expected Result<u64, E>, found Result<bool, E>' TYPE_MISMATCH
-reject bad_shape 'fn bad() -> Result<i64, E> { Err(E.Missing) }' 2 'Result requires' accepted
+reject bad_shape 'fn bad() -> Result<E, E> { Err(E.Missing) }' 2 'Result requires' accepted
 reject non_enum 'fn bad() -> Result<u64, u64> { Ok(1) }' 2 'Result requires' accepted
 reject arena_escape 'fn bad() { let mut x: Result<str, E> = Err(E.Missing); arena { x = Ok("escape"); } }' \
     3 'arena' accepted

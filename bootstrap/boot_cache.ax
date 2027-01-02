@@ -129,7 +129,7 @@ pub fn cache_fn_path(arch: str, fi: u64) -> str
     uses { State, Tokens, Fns, CacheState, Ffi }
 {
     let mut sb = StrBuf.with_capacity(256);
-    sb.push_str("fn-v1|");
+    sb.push_str("fn-v2|");
     sb.push_str(arch);
     sb.push_str("|");
     sb.push_u64(fi);

@@ -564,7 +564,7 @@ fn sort_problem(ty: u64) -> str
     if ty == 6 {
         return ": the self-hosted prover cannot use f64";
     }
-    if ty == 9 {
+    if ty == 9 || is_closure_type(ty) {
         return ": the self-hosted prover cannot use callback parameters";
     }
     if contains_enum(ty) {

@@ -689,8 +689,8 @@ reject local_replaced "fn main() -> u64 { $text s = [1]; 0 }" 3 'expected StrBuf
 reject local_field "$owner fn main() -> u64 { $text let b = new B { v: [], s }; s.len() }" 3 'use of moved variable `s`'
 reject loose "fn main() -> u64 { StrBuf.new(); 0 }" 3 'a new container needs a `let`'
 reject old_vector "$owner fn main() -> u64 { let v: Vec<u64> = []; let b = new B { v, s: StrBuf.new() }; v.len() }" 3 'use of moved variable `v`'
-reject element 'struct B { v: Vec<str> } fn main() -> u64 { 0 }' 2 'are supported as containers'
-reject key 'struct B { v: Map<u64, str> } fn main() -> u64 { 0 }' 2 'are supported as containers'
+reject element 'struct S { n: u64 } struct B { v: Vec<S> } fn main() -> u64 { 0 }' 2 'are supported as containers'
+reject key 'struct B { v: Map<bool, u64> } fn main() -> u64 { 0 }' 2 'are supported as containers'
 reject text_arg "$owner fn main() -> u64 { $open b.s.push_str(1); 0 }" 3 'expected str, found u64' both
 reject immutable "$owner fn main() -> u64 { let b = mk(); b.v.push(1); 0 }" 3 'cannot mutate immutable binding' both
 reject immutable_self "$owner impl B { fn f(self) { self.s.clear(); } } $main" 3 'cannot mutate immutable binding' both

@@ -2,6 +2,7 @@ module boot_loader
 
 import boot_state;
 import boot_diagnostics;
+import boot_sys;
 
 // ============================================================================
 // SECTION 3: MULTI-FILE WORKSPACE LOADER (`import <mod>;`)
@@ -113,9 +114,42 @@ fn skip_semicolon(text: str, from: u64) -> u64 {
 pub fn classify_word(text: str, start: u64, len: u64) -> u64
     uses { Words }
 {
+    if len == 0 || len > 10 {
+        return 20;
+    }
+    let b0 = text.byte_at_or(start, 0);
+    if b0 >= 65 && b0 <= 90 {
+        return 20;
+    }
+    if b0 == 95 {
+        if len == 1 { return 27; }
+        return 20;
+    }
+    if b0 == 112 || b0 == 120 || b0 == 121 || b0 == 122 || b0 == 110 || b0 == 107 || b0 == 106 || b0 == 103 || b0 == 118 || b0 == 113 {
+        return 20;
+    }
+    let end = start + len;
+    if len == 2 {
+        if b0 == 105 {
+            let b1 = text.byte_at_or(start + 1, 0);
+            if b1 == 102 { return 5; }
+            if b1 == 110 { return 270; }
+        } else if b0 == 102 && text.byte_at_or(start + 1, 0) == 110 {
+            return 2;
+        }
+        return 20;
+    }
+    if len == 3 {
+        if b0 == 108 && text.slice_eq(start, end, "let") { return 3; }
+        if b0 == 109 && text.slice_eq(start, end, "mut") { return 4; }
+        if b0 == 102 && text.slice_eq(start, end, "for") { return 18; }
+        if b0 == 111 && text.slice_eq(start, end, "old") { return 200; }
+        return 20;
+    }
     let mut i: u64 = 0;
     while i < Words.len() {
-        if text.slice_eq(start, start + len, Words[i].text) {
+        let w = Words[i].text;
+        if w.len() == len && w.byte_at_or(0, 0) == b0 && text.slice_eq(start, end, w) {
             return Words[i].kind;
         }
         i += 1;
@@ -157,6 +191,32 @@ fn module_dir(path: str) -> str
     Out.reset();
     Out.slice(path, 0, n);
     Out.snapshot()
+}
+
+fn stdlib_file(name: str) -> str
+    uses { Ffi, Out }
+{
+    let local = path_join("src/stdlib/", name, ".ax");
+    if sys_exists(local) {
+        return local;
+    }
+    let exe = sys_exe();
+    let mut slash = exe.len();
+    while slash > 0 && exe.byte_at_or(slash - 1, 0) != 47 {
+        slash -= 1;
+    }
+    if slash > 0 {
+        Out.reset();
+        Out.slice(exe, 0, slash);
+        Out.str("../stdlib/");
+        Out.str(name);
+        Out.str(".ax");
+        let bundled = Out.snapshot();
+        if sys_exists(bundled) {
+            return bundled;
+        }
+    }
+    local
 }
 
 // Keep this list in sync with MODULES in src/stdlib/mod.rs. Only these names
@@ -483,7 +543,7 @@ fn resolve_import(dir: str, root: str, manifest: Option<str>, first: str, rest: 
         }
     }
     if builtin_module(name) {
-        let library = try_module(path_join("src/stdlib/", name, ".ax"), child);
+        let library = try_module(stdlib_file(name), child);
         if library != 0 { return library; }
     }
     refuse_at(child, "cannot find this module");
@@ -528,7 +588,7 @@ fn read_head(mi: u64, file: str)
     Out.slice(State[0].text, name, len);
     let declared = Out.snapshot();
     if builtin_module(declared) {
-        let builtin = path_join("src/stdlib/", declared, ".ax");
+        let builtin = stdlib_file(declared);
         if same_text(LoadedMods[mi].key, real_path(builtin)) {
             LoadedMods[mi].builtin = true;
         } else if mi != 0 {
@@ -592,11 +652,18 @@ fn load_imports(mi: u64)
     // Stage-0 links std_json by reference. This module uses its helpers without
     // an import, so load it here.
     if State[0].text.slice_eq(name, end, "std_json_value") {
-        let json = try_module("src/stdlib/std_json.ax", name);
+        let json = try_module(stdlib_file("std_json"), name);
         if json == 0 {
             refuse_at(name, "cannot read src/stdlib/std_json.ax, which this module uses");
         }
         mark_import(mi, json - 1);
+    }
+    if State[0].text.slice_eq(name, end, "std_codec") {
+        let bytes = try_module(stdlib_file("std_bytes"), name);
+        if bytes == 0 {
+            refuse_at(name, "cannot read src/stdlib/std_bytes.ax, which this module uses");
+        }
+        mark_import(mi, bytes - 1);
     }
 
     let text = State[0].text;
@@ -693,7 +760,7 @@ fn names_http(text: str) -> bool {
 fn link_http()
     uses { State, Words, LoadedMods, Io, Ffi, Out, Console }
 {
-    let path = "src/stdlib/std_http.ax";
+    let path = stdlib_file("std_http");
     let mut i: u64 = 0;
     while i < LoadedMods.len() {
         if State[0].text.slice_eq(LoadedMods[i].name_start, LoadedMods[i].name_start + LoadedMods[i].name_len, "std_http") {

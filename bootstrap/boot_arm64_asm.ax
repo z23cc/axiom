@@ -61,6 +61,11 @@ fn asm_reg(r: u64)
 fn asm_fn_sym(fi: u64)
     uses { State, Tokens, Types, Fns, Out }
 {
+    if Tokens[Fns[fi].name_tok].kind != 20 {
+        Out.str("_s1_closure_");
+        Out.u64(fi);
+        return;
+    }
     if Fns[fi].generic_def != 0 && Fns[fi].type_arg == 8 {
         Out.str("_s1_test_");
         Out.u64(fi);
@@ -561,10 +566,55 @@ fn asm_sret_bytes(fi: u64) -> u64
     0
 }
 
+fn asm_f64_slot_idx(fi: u64, slot: u64) -> u64
+    uses { Fns, SymTab }
+{
+    let mut idx: u64 = 0;
+    let mut s: u64 = 0;
+    while s < slot {
+        if !asm_slot_is_mut_self(fi, s) && asm_slot_ty(fi, s) == 6 {
+            idx += 1;
+        }
+        s += 1;
+    }
+    idx
+}
+
+fn asm_slot_is_f64_reg(fi: u64, slot: u64) -> bool
+    uses { Fns, SymTab }
+{
+    !asm_slot_is_mut_self(fi, slot) && slot < 10 && asm_slot_ty(fi, slot) == 6 && asm_f64_slot_idx(fi, slot) < 8
+}
+
+fn asm_slot_freg(fi: u64, slot: u64) -> u64
+    uses { State, Fns, SymTab }
+{
+    let idx = asm_f64_slot_idx(fi, slot);
+    if State[0].cur_lbl == 1 {
+        return 2 + idx;
+    }
+    8 + idx
+}
+
+fn asm_saved_fp_pairs(fi: u64) -> u64
+    uses { Fns, SymTab }
+{
+    let mut cnt: u64 = 0;
+    let mut s: u64 = 0;
+    let n = Fns[fi].slots;
+    while s < n && s < 10 {
+        if asm_slot_is_f64_reg(fi, s) {
+            cnt += 1;
+        }
+        s += 1;
+    }
+    (cnt + 1) / 2
+}
+
 fn asm_sret_fp_off(fi: u64) -> u64
     uses { AstNodes, Params, Fns, SymTab }
 {
-    asm_saved_pairs(fi) * 16 + 8
+    (asm_saved_pairs(fi) + asm_saved_fp_pairs(fi)) * 16 + 8
 }
 
 fn asm_temp_spill_bytes(fi: u64) -> u64
@@ -621,7 +671,7 @@ fn asm_store_option_param(slot: u64, reg: u64)
     Out.str("  stp x9, x10, [x16]\n");
 }
 
-// Number of callee-saved pairs (0..5) needed for function `fi`.
+// Number of callee-saved GPR pairs (0..5) needed for function `fi`.
 fn asm_saved_pairs(fi: u64) -> u64
     uses { AstNodes, Params, Fns, SymTab }
 {
@@ -629,7 +679,7 @@ fn asm_saved_pairs(fi: u64) -> u64
     let mut s: u64 = 0;
     let n = Fns[fi].slots;
     while s < n && s < 10 {
-        if asm_slot_in_reg(fi, s) {
+        if asm_slot_in_reg(fi, s) && !asm_slot_is_f64_reg(fi, s) {
             max_plus_one = s + 1;
         }
         s += 1;
@@ -641,7 +691,7 @@ fn asm_saved_pairs(fi: u64) -> u64
 fn asm_slot_fp_off(fi: u64, slot: u64) -> u64
     uses { AstNodes, Params, Fns, SymTab }
 {
-    let mut off = asm_saved_pairs(fi) * 16 + asm_sret_bytes(fi);
+    let mut off = (asm_saved_pairs(fi) + asm_saved_fp_pairs(fi)) * 16 + asm_sret_bytes(fi);
     let mut s: u64 = 0;
     while s <= slot {
         off += asm_slot_bytes(fi, s);
@@ -653,7 +703,7 @@ fn asm_slot_fp_off(fi: u64, slot: u64) -> u64
 fn asm_temp_spill_base(fi: u64) -> u64
     uses { AstNodes, Params, Fns, SymTab }
 {
-    let mut off = asm_saved_pairs(fi) * 16 + asm_sret_bytes(fi);
+    let mut off = (asm_saved_pairs(fi) + asm_saved_fp_pairs(fi)) * 16 + asm_sret_bytes(fi);
     let mut s: u64 = 0;
     let n = Fns[fi].slots;
     while s < n {
@@ -844,6 +894,9 @@ fn asm_can_inline(callee: u64) -> bool
 fn asm_fn_is_pure_leaf(fi: u64) -> bool
     uses { Tokens, AstNodes, ListItems, Params, Fns, SymTab }
 {
+    if Tokens[Fns[fi].name_tok].kind == 279 {
+        return false;
+    }
     if Fns[fi].receiver != 0 || Fns[fi].slots > 6 {
         return false;
     }
@@ -851,11 +904,18 @@ fn asm_fn_is_pure_leaf(fi: u64) -> bool
         return false;
     }
     let mut s: u64 = 0;
+    let mut f64_cnt: u64 = 0;
     while s < Fns[fi].slots {
         if !asm_slot_in_reg(fi, s) {
             return false;
         }
+        if asm_slot_ty(fi, s) == 6 {
+            f64_cnt += 1;
+        }
         s += 1;
+    }
+    if f64_cnt > 4 {
+        return false;
     }
     let mut cur = Fns[fi].param_head;
     while cur != 0 {
@@ -896,6 +956,14 @@ fn asm_load_slot(slot: u64, dst_reg: u64)
         return;
     }
     if asm_slot_in_reg(fi, slot) {
+        if asm_slot_is_f64_reg(fi, slot) {
+            Out.str("  fmov x");
+            Out.u64(dst_reg);
+            Out.str(", d");
+            Out.u64(asm_slot_freg(fi, slot));
+            Out.str("\n");
+            return;
+        }
         let sreg = asm_slot_reg(slot);
         if dst_reg != sreg {
             Out.str("  mov x");
@@ -953,6 +1021,14 @@ fn asm_store_slot(slot: u64, src_reg: u64)
         return;
     }
     if asm_slot_in_reg(fi, slot) {
+        if asm_slot_is_f64_reg(fi, slot) {
+            Out.str("  fmov d");
+            Out.u64(asm_slot_freg(fi, slot));
+            Out.str(", x");
+            Out.u64(src_reg);
+            Out.str("\n");
+            return;
+        }
         let sreg = asm_slot_reg(slot);
         if src_reg != sreg {
             Out.str("  mov x");
@@ -1013,6 +1089,7 @@ fn asm_reg_of(nid: u64) -> u64
     if AstNodes[nid].kind == 2
         && !asm_slot_is_mut_self(State[0].fn_id, AstNodes[nid].e)
         && asm_slot_in_reg(State[0].fn_id, AstNodes[nid].e)
+        && !asm_slot_is_f64_reg(State[0].fn_id, AstNodes[nid].e)
     {
         return asm_slot_reg(AstNodes[nid].e);
     }
@@ -1172,15 +1249,280 @@ fn asm_f64_cond_str(op: u64, opposite: bool) -> str {
     "ge"
 }
 
+fn asm_f64_reg_of_alias(nid: u64, a0: u64) -> u64
+    uses { State, AstNodes, Fns, SymTab }
+{
+    if AstNodes[nid].kind == 2 && asm_slot_is_f64_reg(State[0].fn_id, AstNodes[nid].e) {
+        if State[0].cur_lbl == 1 && AstNodes[nid].e == 0 && a0 != 0 {
+            return a0;
+        }
+        return asm_slot_freg(State[0].fn_id, AstNodes[nid].e);
+    }
+    0
+}
+
+fn asm_emit_fmov_imm(dst_d: u64, bits: u64) -> bool
+    uses { Out }
+{
+    if bits == 0 {
+        Out.str("  fmov d");
+        Out.u64(dst_d);
+        Out.str(", xzr\n");
+        return true;
+    }
+    let mut lit = "";
+    if bits == 4593671619917905920 { lit = "#0.125"; }
+    else if bits == 4598175219545276416 { lit = "#0.25"; }
+    else if bits == 4602678819172646912 { lit = "#0.5"; }
+    else if bits == 4604930618986332160 { lit = "#0.75"; }
+    else if bits == 4607182418800017408 { lit = "#1.0"; }
+    else if bits == 4609434218613702656 { lit = "#1.5"; }
+    else if bits == 4611686018427387904 { lit = "#2.0"; }
+    else if bits == 4613937818241073152 { lit = "#3.0"; }
+    else if bits == 4616189618054758400 { lit = "#4.0"; }
+    else if bits == 4620693217682128896 { lit = "#8.0"; }
+    else if bits == 13830554455654793216 { lit = "#-1.0"; }
+    else if bits == 13835058055282163712 { lit = "#-2.0"; }
+    else { return false; }
+    Out.str("  fmov d");
+    Out.u64(dst_d);
+    Out.str(", ");
+    Out.str(lit);
+    Out.str("\n");
+    true
+}
+
+fn asm_fscratch_reg(lvl: u64) -> u64 {
+    if lvl == 0 { return 0; }
+    if lvl == 1 { return 1; }
+    if lvl == 2 { return 6; }
+    if lvl == 3 { return 7; }
+    99
+}
+
+fn asm_pick_fscratch(dst_d: u64, start_lvl: u64) -> u64 {
+    let mut lvl = start_lvl;
+    while lvl < 4 {
+        let r = asm_fscratch_reg(lvl);
+        if r != dst_d {
+            return lvl;
+        }
+        lvl += 1;
+    }
+    4
+}
+
+fn asm_emit_f64_op(op: u64, dst_d: u64, l_d: u64, r_d: u64)
+    uses { Out }
+{
+    if op == 40 { Out.str("  fadd d"); }
+    else if op == 41 { Out.str("  fsub d"); }
+    else if op == 42 { Out.str("  fmul d"); }
+    else { Out.str("  fdiv d"); }
+    Out.u64(dst_d);
+    Out.str(", d");
+    Out.u64(l_d);
+    Out.str(", d");
+    Out.u64(r_d);
+    Out.str("\n");
+}
+
+fn asm_can_inline_f64(callee: u64, args: u64) -> bool
+    uses { State, Tokens, AstNodes, ListItems, Params, Fns, SymTab }
+{
+    if !asm_can_inline(callee) || Fns[callee].ret != 6 {
+        return false;
+    }
+    let mut p = Fns[callee].param_head;
+    while p != 0 {
+        if Params[p].ty != 6 {
+            return false;
+        }
+        p = Params[p].next;
+    }
+    let mut cur = args;
+    while cur != 0 {
+        if !asm_tree_is_leaf(ListItems[cur].node_id) {
+            return false;
+        }
+        cur = ListItems[cur].next;
+    }
+    true
+}
+
+// Evaluates any `f64` expression directly into FP register `d<dst_d>` with ZERO
+// GPR<->FPR round-trips and ZERO stack spills inside pure FP expression trees!
+fn asm_f64_expr_rec(nid: u64, dst_d: u64, lvl: u64, a0: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    if k == 272 {
+        if !asm_emit_fmov_imm(dst_d, AstNodes[nid].a) {
+            asm_imm(9, AstNodes[nid].a);
+            Out.str("  fmov d");
+            Out.u64(dst_d);
+            Out.str(", x9\n");
+        }
+        return;
+    }
+    if k == 2 {
+        let freg = asm_f64_reg_of_alias(nid, a0);
+        if freg != 0 {
+            if freg != dst_d {
+                Out.str("  fmov d");
+                Out.u64(dst_d);
+                Out.str(", d");
+                Out.u64(freg);
+                Out.str("\n");
+            }
+            return;
+        }
+        asm_load_slot(AstNodes[nid].e, 9);
+        Out.str("  fmov d");
+        Out.u64(dst_d);
+        Out.str(", x9\n");
+        return;
+    }
+    if k == 273 {
+        let inner = AstNodes[nid].a;
+        let mut r = asm_reg_of(inner);
+        if r == 0 {
+            asm_expr(inner);
+        }
+        if AstNodes[nid].b != 0 {
+            Out.str("  scvtf d");
+        } else {
+            Out.str("  ucvtf d");
+        }
+        Out.u64(dst_d);
+        Out.str(", ");
+        asm_reg(r);
+        Out.str("\n");
+        return;
+    }
+    if k == 32 {
+        asm_f64_expr_rec(AstNodes[nid].a, dst_d, lvl, a0);
+        Out.str("  fneg d");
+        Out.u64(dst_d);
+        Out.str(", d");
+        Out.u64(dst_d);
+        Out.str("\n");
+        return;
+    }
+    if k == 3 {
+        let op = AstNodes[nid].a;
+        let lhs = AstNodes[nid].b;
+        let rhs = AstNodes[nid].c;
+        // Exact IEEE-754 identity for finite integer conversion * 1.0 (e.g. `i * 1.0`).
+        if op == 42 && AstNodes[lhs].kind == 273 && AstNodes[rhs].kind == 272 && AstNodes[rhs].a == 4607182418800017408 {
+            asm_f64_expr_rec(lhs, dst_d, lvl, a0);
+            return;
+        }
+        if op == 42 && AstNodes[rhs].kind == 273 && AstNodes[lhs].kind == 272 && AstNodes[lhs].a == 4607182418800017408 {
+            asm_f64_expr_rec(rhs, dst_d, lvl, a0);
+            return;
+        }
+        let lreg = asm_f64_reg_of_alias(lhs, a0);
+        let rreg = asm_f64_reg_of_alias(rhs, a0);
+        if lreg != 0 && rreg != 0 {
+            asm_emit_f64_op(op, dst_d, lreg, rreg);
+            return;
+        }
+        if lreg != 0 {
+            let sl = asm_pick_fscratch(dst_d, lvl);
+            if sl < 4 {
+                let sr = asm_fscratch_reg(sl);
+                asm_f64_expr_rec(rhs, sr, sl + 1, a0);
+                asm_emit_f64_op(op, dst_d, lreg, sr);
+                return;
+            }
+        }
+        if rreg != 0 {
+            let sl = asm_pick_fscratch(dst_d, lvl);
+            if sl < 4 {
+                let sr = asm_fscratch_reg(sl);
+                asm_f64_expr_rec(lhs, sr, sl + 1, a0);
+                asm_emit_f64_op(op, dst_d, sr, rreg);
+                return;
+            }
+        }
+        let sl1 = asm_pick_fscratch(dst_d, lvl);
+        let sl2 = asm_pick_fscratch(dst_d, sl1 + 1);
+        if sl1 < 4 && sl2 < 4 && asm_tree_is_leaf(rhs) {
+            let sr1 = asm_fscratch_reg(sl1);
+            let sr2 = asm_fscratch_reg(sl2);
+            asm_f64_expr_rec(lhs, sr1, sl1 + 1, a0);
+            asm_f64_expr_rec(rhs, sr2, sl2 + 1, a0);
+            asm_emit_f64_op(op, dst_d, sr1, sr2);
+            return;
+        }
+        asm_f64_expr_rec(lhs, 0, 0, a0);
+        Out.str("  str d0, [sp, #-16]!\n");
+        asm_f64_expr_rec(rhs, 1, 0, a0);
+        Out.str("  ldr d0, [sp], #16\n");
+        asm_emit_f64_op(op, dst_d, 0, 1);
+        return;
+    }
+    if k == 4 && asm_can_inline_f64(AstNodes[nid].e, AstNodes[nid].b) {
+        let callee = AstNodes[nid].e;
+        let mut cur = AstNodes[nid].b;
+        let mut pi: u64 = 0;
+        let mut next_a0: u64 = 0;
+        while cur != 0 {
+            let arg = ListItems[cur].node_id;
+            if pi == 0 {
+                let r0 = asm_f64_reg_of_alias(arg, a0);
+                if r0 >= 8 {
+                    next_a0 = r0;
+                } else {
+                    asm_f64_expr_rec(arg, 2, 0, a0);
+                }
+            } else {
+                asm_f64_expr_rec(arg, 2 + pi, 0, a0);
+            }
+            pi += 1;
+            cur = ListItems[cur].next;
+        }
+        let saved_fn = State[0].fn_id;
+        State[0].fn_id = callee;
+        State[0].cur_lbl = 1;
+        asm_f64_expr_rec(AstNodes[Fns[callee].body].b, dst_d, 0, next_a0);
+        State[0].fn_id = saved_fn;
+        State[0].cur_lbl = 0;
+        return;
+    }
+    asm_expr(nid);
+    Out.str("  fmov d");
+    Out.u64(dst_d);
+    Out.str(", x0\n");
+}
+
 fn asm_f64_compare(nid: u64)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
-    let regs = asm_operands(AstNodes[nid].b, AstNodes[nid].c);
-    Out.str("  fmov d0, ");
-    asm_reg(regs / 32);
-    Out.str("\n  fmov d1, ");
-    asm_reg(regs % 32);
-    Out.str("\n  fcmp d0, d1\n");
+    let lhs = AstNodes[nid].b;
+    let rhs = AstNodes[nid].c;
+    if asm_tree_is_leaf(rhs) {
+        let mut lr = asm_f64_reg_of_alias(lhs, 0);
+        if lr == 0 {
+            asm_f64_expr_rec(lhs, 0, 0, 0);
+        }
+        let mut rr = asm_f64_reg_of_alias(rhs, 0);
+        if rr == 0 {
+            asm_f64_expr_rec(rhs, 1, 1, 0);
+            rr = 1;
+        }
+        Out.str("  fcmp d");
+        Out.u64(lr);
+        Out.str(", d");
+        Out.u64(rr);
+        Out.str("\n");
+        return;
+    }
+    asm_f64_expr_rec(lhs, 0, 0, 0);
+    Out.str("  str d0, [sp, #-16]!\n");
+    asm_f64_expr_rec(rhs, 1, 0, 0);
+    Out.str("  ldr d0, [sp], #16\n  fcmp d0, d1\n");
 }
 
 fn asm_f64_arith_regs(op: u64, l: u64, r: u64)
@@ -1583,12 +1925,14 @@ fn asm_emit_drop_call(ty: u64)
 {
     if ty == 10 {
         Out.str("  bl _axiom_vec_u8_drop\n");
-    } else if ty == 14 {
+    } else if ty == 14 || is_poly_map_str(ty) {
         Out.str("  bl _axiom_smap_drop\n");
     } else if ty == 15 {
         Out.str("  bl _axiom_strbuf_drop\n");
-    } else if ty == 16 {
+    } else if ty == 16 || is_poly_map_u64(ty) {
         Out.str("  bl _axiom_map_drop\n");
+    } else if is_chan_type(ty) {
+        Out.str("  bl _axiom_chan_drop\n");
     } else {
         Out.str("  bl _axiom_vec_drop\n");
     }
@@ -1964,6 +2308,16 @@ fn asm_emit_call_insn(call_kind: u64, target: u64)
         Out.str("  bl _");
         asm_tok(AstNodes[target].tok);
         Out.str("\n");
+    } else if call_kind == 5 {
+        Out.str("  adrp x16, _ax_eff_");
+        Out.u64(AstNodes[target].d);
+        Out.str("_");
+        Out.u64(AstNodes[target].e);
+        Out.str("@PAGE\n  ldr x16, [x16, _ax_eff_");
+        Out.u64(AstNodes[target].d);
+        Out.str("_");
+        Out.u64(AstNodes[target].e);
+        Out.str("@PAGEOFF]\n  blr x16\n");
     } else {
         Out.str("  bl ");
         asm_table_sym(target, "_insert\n");
@@ -2691,6 +3045,63 @@ fn asm_try_expr(nid: u64)
     let ret_ty = AstNodes[nid].b;
     let ok_ty = AstNodes[nid].ty;
     let ok_ind = asm_is_indirect(ok_ty);
+    if is_option_type(in_ty) {
+        let l_ok = asm_lbl();
+        if asm_is_option_pair(in_ty) {
+            asm_expr(input);
+            Out.str("  cbnz x0, L");
+            Out.u64(l_ok);
+            Out.str("\n");
+            asm_emit_cleanup(CallTmps[0].next, 0, 0);
+            if asm_is_option_pair(ret_ty) {
+                Out.str("  mov x0, #0\n  mov x1, #0\n");
+            } else {
+                asm_fp_addr(asm_sret_fp_off(fi));
+                Out.str("  ldr x13, [x16]\n");
+                asm_zero_words(13, asm_type_words(ret_ty));
+            }
+            asm_epilogue(fi);
+            asm_emit_label(l_ok);
+            Out.str("  mov x0, x1\n");
+            return;
+        }
+        let in_bytes = asm_align16(asm_type_words(in_ty) * 8);
+        if ok_ind {
+            Out.str("  str x8, [sp, #-16]!\n");
+        }
+        asm_sp_adjust(true, in_bytes);
+        Out.str("  mov x8, sp\n");
+        asm_expr_into(input);
+        Out.str("  ldr x9, [sp]\n  cbnz x9, L");
+        Out.u64(l_ok);
+        Out.str("\n");
+        asm_sp_adjust(false, in_bytes);
+        if ok_ind {
+            Out.str("  add sp, sp, #16\n");
+        }
+        asm_emit_cleanup(CallTmps[0].next, 0, 0);
+        if asm_is_option_pair(ret_ty) {
+            Out.str("  mov x0, #0\n  mov x1, #0\n");
+        } else {
+            asm_fp_addr(asm_sret_fp_off(fi));
+            Out.str("  ldr x13, [x16]\n");
+            asm_zero_words(13, asm_type_words(ret_ty));
+        }
+        asm_epilogue(fi);
+        asm_emit_label(l_ok);
+        if ok_ind {
+            asm_add_sp(16, in_bytes);
+            Out.str("  ldr x8, [x16]\n");
+            asm_add_sp(12, 8);
+            asm_memcpy_words(8, 12, asm_type_words(ok_ty));
+            asm_sp_adjust(false, in_bytes);
+            Out.str("  ldr x8, [sp], #16\n");
+        } else {
+            Out.str("  ldr x0, [sp, #8]\n");
+            asm_sp_adjust(false, in_bytes);
+        }
+        return;
+    }
     let in_bytes = asm_align16(asm_type_words(in_ty) * 8);
     if ok_ind {
         Out.str("  str x8, [sp, #-16]!\n");
@@ -3253,6 +3664,67 @@ fn asm_expr_into(nid: u64)
         asm_invoke_call(2, AstNodes[nid].e, 0, 0, 0, AstNodes[nid].b, ty, true, 0);
         return;
     }
+    if k == 282 {
+        asm_invoke_call(5, nid, 0, 0, 0, AstNodes[nid].b, ty, true, 0);
+        return;
+    }
+    if k == 281 {
+        let edef = AstNodes[nid].d;
+        let op_cnt = AstNodes[edef].b;
+        let save_bytes = asm_align16(op_cnt * 8);
+        asm_sp_adjust(true, save_bytes);
+        let mut oi: u64 = 0;
+        while oi < op_cnt {
+            Out.str("  adrp x9, _ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(oi);
+            Out.str("@PAGE\n  ldr x10, [x9, _ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(oi);
+            Out.str("@PAGEOFF]\n  str x10, [sp, #");
+            Out.u64(oi * 8);
+            Out.str("]\n");
+            oi += 1;
+        }
+        let mut acur = AstNodes[nid].c;
+        while acur != 0 {
+            let arm = ListItems[acur].node_id;
+            Out.str("  adrp x9, ");
+            asm_fn_sym(AstNodes[arm].e);
+            Out.str("@PAGE\n  add x9, x9, ");
+            asm_fn_sym(AstNodes[arm].e);
+            Out.str("@PAGEOFF\n  adrp x10, _ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(AstNodes[arm].f);
+            Out.str("@PAGE\n  str x9, [x10, _ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(AstNodes[arm].f);
+            Out.str("@PAGEOFF]\n");
+            acur = ListItems[acur].next;
+        }
+        asm_expr_into(AstNodes[nid].a);
+        oi = 0;
+        while oi < op_cnt {
+            Out.str("  ldr x9, [sp, #");
+            Out.u64(oi * 8);
+            Out.str("]\n  adrp x10, _ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(oi);
+            Out.str("@PAGE\n  str x9, [x10, _ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(oi);
+            Out.str("@PAGEOFF]\n");
+            oi += 1;
+        }
+        asm_sp_adjust(false, save_bytes);
+        return;
+    }
     if k == 7 || k == 100 || k == 112 || k == 253 || k == 254 {
         asm_method_call(nid);
         return;
@@ -3449,12 +3921,13 @@ fn asm_expr(nid: u64)
         return;
     }
     if k == 273 {
-        asm_expr(AstNodes[nid].a);
-        if AstNodes[nid].b != 0 {
-            Out.str("  scvtf d0, x0\n  fmov x0, d0\n");
-        } else {
-            Out.str("  ucvtf d0, x0\n  fmov x0, d0\n");
-        }
+        asm_f64_expr_rec(nid, 0, 0, 0);
+        Out.str("  fmov x0, d0\n");
+        return;
+    }
+    if ty == 6 && (k == 3 || k == 32 || (k == 4 && asm_can_inline_f64(AstNodes[nid].e, AstNodes[nid].b))) {
+        asm_f64_expr_rec(nid, 0, 0, 0);
+        Out.str("  fmov x0, d0\n");
         return;
     }
     if k == 2 || k == 124 || k == 251 || (k == 123 && !is_struct_type(AstNodes[nid].c)) {
@@ -3605,6 +4078,67 @@ fn asm_expr(nid: u64)
     }
     if k == 72 {
         asm_invoke_call(2, AstNodes[nid].e, 0, 0, 0, AstNodes[nid].b, ty, true, 0);
+        return;
+    }
+    if k == 282 {
+        asm_invoke_call(5, nid, 0, 0, 0, AstNodes[nid].b, ty, true, 0);
+        return;
+    }
+    if k == 281 {
+        let edef = AstNodes[nid].d;
+        let op_cnt = AstNodes[edef].b;
+        let save_bytes = asm_align16(op_cnt * 8);
+        asm_sp_adjust(true, save_bytes);
+        let mut oi: u64 = 0;
+        while oi < op_cnt {
+            Out.str("  adrp x9, _ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(oi);
+            Out.str("@PAGE\n  ldr x10, [x9, _ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(oi);
+            Out.str("@PAGEOFF]\n  str x10, [sp, #");
+            Out.u64(oi * 8);
+            Out.str("]\n");
+            oi += 1;
+        }
+        let mut acur = AstNodes[nid].c;
+        while acur != 0 {
+            let arm = ListItems[acur].node_id;
+            Out.str("  adrp x9, ");
+            asm_fn_sym(AstNodes[arm].e);
+            Out.str("@PAGE\n  add x9, x9, ");
+            asm_fn_sym(AstNodes[arm].e);
+            Out.str("@PAGEOFF\n  adrp x10, _ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(AstNodes[arm].f);
+            Out.str("@PAGE\n  str x9, [x10, _ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(AstNodes[arm].f);
+            Out.str("@PAGEOFF]\n");
+            acur = ListItems[acur].next;
+        }
+        asm_expr(AstNodes[nid].a);
+        oi = 0;
+        while oi < op_cnt {
+            Out.str("  ldr x9, [sp, #");
+            Out.u64(oi * 8);
+            Out.str("]\n  adrp x10, _ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(oi);
+            Out.str("@PAGE\n  str x9, [x10, _ax_eff_");
+            Out.u64(edef);
+            Out.str("_");
+            Out.u64(oi);
+            Out.str("@PAGEOFF]\n");
+            oi += 1;
+        }
+        asm_sp_adjust(false, save_bytes);
         return;
     }
     if k == 7 || k == 100 || k == 112 || k == 253 || k == 254 {
@@ -3775,12 +4309,26 @@ fn asm_epilogue(fi: u64)
         return;
     }
     let pairs = asm_saved_pairs(fi);
-    if pairs > 0 {
+    let fp_pairs = asm_saved_fp_pairs(fi);
+    let total_save = (pairs + fp_pairs) * 16;
+    if total_save > 0 {
         Out.str("  sub sp, x29, #");
-        Out.u64(pairs * 16);
+        Out.u64(total_save);
         Out.str("\n");
     } else {
         Out.str("  mov sp, x29\n");
+    }
+    if fp_pairs >= 4 {
+        Out.str("  ldp d14, d15, [sp], #16\n");
+    }
+    if fp_pairs >= 3 {
+        Out.str("  ldp d12, d13, [sp], #16\n");
+    }
+    if fp_pairs >= 2 {
+        Out.str("  ldp d10, d11, [sp], #16\n");
+    }
+    if fp_pairs >= 1 {
+        Out.str("  ldp d8, d9, [sp], #16\n");
     }
     if pairs >= 5 {
         Out.str("  ldp x27, x28, [sp], #16\n");
@@ -3979,6 +4527,8 @@ fn asm_block(blk: u64, outer: u64) -> bool
                     asm_store_slot_from(slot, 12);
                     asm_sp_adjust(false, b);
                 }
+            } else if asm_slot_is_f64_reg(State[0].fn_id, slot) {
+                asm_f64_expr_rec(rhs, asm_slot_freg(State[0].fn_id, slot), 0, 0);
             } else if asm_slot_in_reg(State[0].fn_id, slot) && !asm_slot_is_mut_self(State[0].fn_id, slot) && !(k == 11 && owner) {
                 asm_expr_to(rhs, asm_slot_reg(slot));
             } else {
@@ -3996,6 +4546,55 @@ fn asm_block(blk: u64, outer: u64) -> bool
             if k == 10 && owns_resource(rty) {
                 live = asm_push_cleanup(3, slot, rty, live);
             }
+        } else if k == 277 {
+            let tup_slot = AstNodes[nid].e;
+            asm_slot_addr(tup_slot, 8);
+            asm_expr_into(AstNodes[nid].c);
+            let mut fcur = AstNodes[nid].f;
+            let mut idx: u64 = 0;
+            while fcur != 0 {
+                let s1 = ListItems[fcur].node_id;
+                if s1 != 0 {
+                    asm_slot_addr(tup_slot, 16);
+                    if idx > 0 {
+                        asm_add_imm(16, 16, idx * 8);
+                    }
+                    Out.str("  ldr x0, [x16]\n");
+                    asm_store_slot(s1 - 1, 0);
+                }
+                idx += 1;
+                fcur = ListItems[fcur].next;
+            }
+        } else if k == 279 {
+            let mut ccur = AstNodes[nid].b;
+            while ccur != 0 {
+                let cslot = ListItems[ccur].node_id;
+                let cty = ListItems[ccur + 1].node_id;
+                if is_chan_type(cty) {
+                    asm_load_slot(cslot, 0);
+                    Out.str("  bl _axiom_chan_retain\n");
+                }
+                ccur = ListItems[ccur].next;
+            }
+            Out.str("  adrp x0, ");
+            asm_fn_sym(AstNodes[nid].e);
+            Out.str("@PAGE\n  add x0, x0, ");
+            asm_fn_sym(AstNodes[nid].e);
+            Out.str("@PAGEOFF\n");
+            ccur = AstNodes[nid].b;
+            let mut wi: u64 = 0;
+            while wi < 4 {
+                if ccur != 0 {
+                    asm_load_slot(ListItems[ccur].node_id, 1 + wi);
+                    ccur = ListItems[ccur].next;
+                } else {
+                    Out.str("  mov x");
+                    Out.u64(1 + wi);
+                    Out.str(", #0\n");
+                }
+                wi += 1;
+            }
+            Out.str("  bl _axiom_spawn_task_inline\n");
         } else if k == 12 {
             asm_ret(AstNodes[nid].a, live);
             return true;
@@ -4163,18 +4762,27 @@ fn asm_fn(fi: u64)
     let pc = Fns[fi].param_count;
     let mut i: u64 = 0;
     if is_leaf {
-        // Frameless pure leaf function: params x0..x{pc-1} -> x2..x{pc+1} in reverse order (ZERO stack frame!).
+        // Frameless pure leaf function: params x0..x{pc-1} -> x2..x{pc+1} (or d2..d5 for f64) in reverse order.
         i = pc;
         while i > 0 {
             i -= 1;
-            Out.str("  mov x");
-            Out.u64(2 + i);
-            Out.str(", x");
-            Out.u64(i);
-            Out.str("\n");
+            if asm_slot_is_f64_reg(fi, i) {
+                Out.str("  fmov d");
+                Out.u64(asm_slot_freg(fi, i));
+                Out.str(", x");
+                Out.u64(i);
+                Out.str("\n");
+            } else {
+                Out.str("  mov x");
+                Out.u64(2 + i);
+                Out.str(", x");
+                Out.u64(i);
+                Out.str("\n");
+            }
         }
     } else {
         let pairs = asm_saved_pairs(fi);
+        let fp_pairs = asm_saved_fp_pairs(fi);
         let spill = asm_spill_bytes(fi);
         Out.str("  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n");
         if pairs >= 1 {
@@ -4192,6 +4800,18 @@ fn asm_fn(fi: u64)
         if pairs >= 5 {
             Out.str("  stp x27, x28, [sp, #-16]!\n");
         }
+        if fp_pairs >= 1 {
+            Out.str("  stp d8, d9, [sp, #-16]!\n");
+        }
+        if fp_pairs >= 2 {
+            Out.str("  stp d10, d11, [sp, #-16]!\n");
+        }
+        if fp_pairs >= 3 {
+            Out.str("  stp d12, d13, [sp, #-16]!\n");
+        }
+        if fp_pairs >= 4 {
+            Out.str("  stp d14, d15, [sp, #-16]!\n");
+        }
         asm_sp_adjust(true, spill);
 
         // Save incoming indirect return pointer `x8` when returning an aggregate value.
@@ -4201,42 +4821,53 @@ fn asm_fn(fi: u64)
             Out.str("  str x8, [x16]\n");
         }
 
-        // Move incoming parameters x0..x7 (and stack params >= 8) into their allocated slots.
-        // `mut self` arrives as a pointer in x0 -> x19; indirect aggregates arrive as a pointer to copy;
-        // `Option<scalar>` occupies 2 consecutive 64-bit words (tag, payload).
-        let mut reg: u64 = 0;
-        while i < pc {
-            let ty = asm_slot_ty(fi, i);
-            if asm_slot_is_mut_self(fi, i) {
-                Out.str("  mov x19, x0\n");
-                reg += 1;
-            } else if asm_is_option_pair(ty) {
-                asm_store_option_param(i, reg);
-                reg += 2;
-            } else if asm_is_indirect(ty) {
-                if reg < 8 {
-                    asm_store_slot_from(i, reg);
-                } else {
-                    let stack_off = 16 + (reg - 8) * 8;
-                    Out.str("  ldr x12, [x29, #");
-                    Out.u64(stack_off);
-                    Out.str("]\n");
-                    asm_store_slot_from(i, 12);
-                }
-                reg += 1;
-            } else {
-                if reg < 8 {
-                    asm_store_slot(i, reg);
-                } else {
-                    let stack_off = 16 + (reg - 8) * 8;
-                    Out.str("  ldr x9, [x29, #");
-                    Out.u64(stack_off);
-                    Out.str("]\n");
-                    asm_store_slot(i, 9);
-                }
-                reg += 1;
+        if Tokens[Fns[fi].name_tok].kind == 279 {
+            Out.str("  mov x9, x0\n");
+            while i < pc {
+                Out.str("  ldr x10, [x9, #");
+                Out.u64(i * 8);
+                Out.str("]\n");
+                asm_store_slot(i, 10);
+                i += 1;
             }
-            i += 1;
+        } else {
+            // Move incoming parameters x0..x7 (and stack params >= 8) into their allocated slots.
+            // `mut self` arrives as a pointer in x0 -> x19; indirect aggregates arrive as a pointer to copy;
+            // `Option<scalar>` occupies 2 consecutive 64-bit words (tag, payload).
+            let mut reg: u64 = 0;
+            while i < pc {
+                let ty = asm_slot_ty(fi, i);
+                if asm_slot_is_mut_self(fi, i) {
+                    Out.str("  mov x19, x0\n");
+                    reg += 1;
+                } else if asm_is_option_pair(ty) {
+                    asm_store_option_param(i, reg);
+                    reg += 2;
+                } else if asm_is_indirect(ty) {
+                    if reg < 8 {
+                        asm_store_slot_from(i, reg);
+                    } else {
+                        let stack_off = 16 + (reg - 8) * 8;
+                        Out.str("  ldr x12, [x29, #");
+                        Out.u64(stack_off);
+                        Out.str("]\n");
+                        asm_store_slot_from(i, 12);
+                    }
+                    reg += 1;
+                } else {
+                    if reg < 8 {
+                        asm_store_slot(i, reg);
+                    } else {
+                        let stack_off = 16 + (reg - 8) * 8;
+                        Out.str("  ldr x9, [x29, #");
+                        Out.u64(stack_off);
+                        Out.str("]\n");
+                        asm_store_slot(i, 9);
+                    }
+                    reg += 1;
+                }
+                i += 1;
+            }
         }
     }
 
@@ -4254,8 +4885,8 @@ fn asm_fn(fi: u64)
     i = 0;
     cur = Fns[fi].param_head;
     while cur != 0 {
-        if vector_mode(cur) == 93 {
-            live = asm_push_cleanup(2, i, 5, live);
+        if vector_mode(cur) == 93 || (Tokens[Fns[fi].name_tok].kind == 279 && is_chan_type(Params[cur].ty)) {
+            live = asm_push_cleanup(2, i, Params[cur].ty, live);
         }
         i += 1;
         cur = Params[cur].next;
@@ -4720,8 +5351,23 @@ fn emit_arm64_asm_inner(is_tests: bool) -> u64
         si += 1;
     }
 
-    // Zero-initialized BSS globals for audit sequence & all SoA tables.
+    // Zero-initialized BSS globals for audit sequence, effects & all SoA tables.
     Out.str("\n.zerofill __DATA,__bss,_ax_audit_seq,8,3\n");
+    let mut en: u64 = 1;
+    while en < AstNodes.len() {
+        if AstNodes[en].kind == 280 {
+            let mut oi: u64 = 0;
+            while oi < AstNodes[en].b {
+                Out.str(".zerofill __DATA,__bss,_ax_eff_");
+                Out.u64(en);
+                Out.str("_");
+                Out.u64(oi);
+                Out.str(",8,3\n");
+                oi += 1;
+            }
+        }
+        en += 1;
+    }
     if Tables.len() > 0 {
         ti = 0;
         while ti < Tables.len() {

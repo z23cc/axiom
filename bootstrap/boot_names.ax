@@ -181,7 +181,7 @@ pub fn index_names()
         } else if k == 33 && depth > 0 {
             depth -= 1;
         } else if depth == 0 && Tokens[i + 1].kind == 20
-            && (k == 2 || k == 12 || k == 16 || k == 29 || k == 80 || k == 92) {
+            && (k == 2 || k == 12 || k == 16 || k == 29 || k == 80 || k == 92 || k == 274 || k == 280) {
             let decl = i + 1;
             check_plain(decl);
             let mi = Tokens[decl].module_id;
