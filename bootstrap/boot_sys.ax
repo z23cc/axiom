@@ -24,6 +24,10 @@ extern fn axiom_self_read_stdin_bytes(count: u64) -> str;
 extern fn axiom_self_write_stdout_raw(s: str) -> u64;
 extern fn axiom_self_list_ax_files(path: str) -> str;
 extern fn axiom_self_parse_f64_bits(src: str, start: u64, end: u64) -> u64;
+extern fn axiom_self_fork_begin() -> u64;
+extern fn axiom_self_fork_child_exit(code: u64) -> u64;
+extern fn axiom_self_fork_wait_out() -> str;
+extern fn axiom_self_fork_last_status() -> u64;
 
 pub fn sys_set_cache(enable: bool) uses { Ffi } {
     let mut v: u64 = 0;
@@ -95,4 +99,20 @@ pub fn sys_list_ax(path: str) -> str uses { Ffi } {
 
 pub fn sys_parse_f64_bits(src: str, start: u64, end: u64) -> u64 uses { Ffi } {
     sanitize(axiom_self_parse_f64_bits(src, start, end))
+}
+
+pub fn sys_fork_begin() -> u64 uses { Ffi } {
+    sanitize(axiom_self_fork_begin())
+}
+
+pub fn sys_fork_child_exit(code: u64) uses { Ffi } {
+    let _r = sanitize(axiom_self_fork_child_exit(code));
+}
+
+pub fn sys_fork_wait_out() -> str uses { Ffi } {
+    sanitize(axiom_self_fork_wait_out())
+}
+
+pub fn sys_fork_status() -> u64 uses { Ffi } {
+    sanitize(axiom_self_fork_last_status())
 }

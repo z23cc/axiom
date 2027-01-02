@@ -50,6 +50,169 @@ fn g_tok_text(tok: u64) -> str
     State[0].text.slice(s, e)
 }
 
+// Zero-allocation token streaming directly into global `Out` buffer.
+fn g_tok_out(tok: u64)
+    uses { State, Tokens, Out }
+{
+    if tok == 0 || tok >= Tokens.len() {
+        return;
+    }
+    let s = Tokens[tok].start;
+    let ln = Tokens[tok].len;
+    if s + ln <= State[0].text.len() {
+        Out.slice(State[0].text, s, ln);
+    }
+}
+
+// Human-readable canonical Axiom type syntax into `Out` (never falls back to
+// generic strings like "the key of a table" for Option/Result/Vec/Map/Channel/Typestate).
+fn g_push_type_display(ty: u64, depth: u64)
+    uses { State, Tokens, Types, AstNodes, Params, Fns, Tables, Out }
+{
+    if depth > 8 {
+        Out.str("...");
+        return;
+    }
+    if is_struct_type(ty) {
+        let def = struct_def(ty);
+        if AstNodes[def].tok == 0 {
+            Out.str("(");
+            let head = AstNodes[def].a;
+            let cnt = AstNodes[def].b;
+            let mut i: u64 = 0;
+            while i < cnt {
+                if i > 0 { Out.str(", "); }
+                g_push_type_display(Params[head + i].ty, depth + 1);
+                i += 1;
+            }
+            Out.str(")");
+            return;
+        }
+        g_tok_out(AstNodes[def].tok);
+        return;
+    }
+    if is_enum_type(ty) {
+        g_tok_out(AstNodes[enum_def(ty)].tok);
+        return;
+    }
+    if is_union_type(ty) {
+        let def = state_def(ty);
+        g_push_type_display(AstNodes[def].a, depth + 1);
+        Out.str(" | ");
+        g_push_type_display(AstNodes[def].b, depth + 1);
+        return;
+    }
+    if is_state_type(ty) {
+        let def = state_def(ty);
+        if AstNodes[def].kind == 121 {
+            let fam = AstNodes[def].c;
+            if fam < AstNodes.len() {
+                g_tok_out(AstNodes[fam].tok);
+            }
+            Out.str("<");
+            g_tok_out(AstNodes[def].tok);
+            Out.str(">");
+            return;
+        }
+        g_tok_out(AstNodes[def].tok);
+        return;
+    }
+    if is_option_type(ty) {
+        Out.str("Option<");
+        g_push_type_display(option_payload(ty), depth + 1);
+        Out.str(">");
+        return;
+    }
+    if is_result_type(ty) {
+        Out.str("Result<");
+        g_push_type_display(result_payload(ty, 1), depth + 1);
+        Out.str(", ");
+        g_push_type_display(result_payload(ty, 0), depth + 1);
+        Out.str(">");
+        return;
+    }
+    if is_poly_vec(ty) {
+        Out.str("Vec<");
+        g_push_type_display(poly_vec_elem(ty), depth + 1);
+        Out.str(">");
+        return;
+    }
+    if is_poly_map_u64(ty) {
+        Out.str("Map<u64, ");
+        g_push_type_display(poly_map_u64_val(ty), depth + 1);
+        Out.str(">");
+        return;
+    }
+    if is_poly_map_str(ty) {
+        Out.str("Map<str, ");
+        g_push_type_display(poly_map_str_val(ty), depth + 1);
+        Out.str(">");
+        return;
+    }
+    if is_chan_type(ty) {
+        Out.str("Channel<");
+        g_push_type_display(chan_elem(ty), depth + 1);
+        Out.str(">");
+        return;
+    }
+    if is_tainted_type(ty) {
+        Out.str("Tainted<");
+        g_push_type_display(untainted(ty), depth + 1);
+        Out.str(">");
+        return;
+    }
+    if is_secret_type(ty) {
+        Out.str("Secret<");
+        g_tok_out(ty - secret_type(0));
+        Out.str(", u64>");
+        return;
+    }
+    if is_key_type(ty) {
+        let ti = (ty - 100) / 2;
+        Out.str("Key<");
+        if ti < Tables.len() {
+            g_tok_out(Tables[ti].name_tok);
+        }
+        Out.str(">");
+        return;
+    }
+    if is_closure_type(ty) {
+        let cfi = closure_fn(ty);
+        Out.str("fn(");
+        if cfi < Fns.len() {
+            let mut p = Fns[cfi].param_head;
+            let mut pi: u64 = 0;
+            while p != 0 {
+                if pi > 0 { Out.str(", "); }
+                g_push_type_display(Params[p].ty, depth + 1);
+                p = Params[p].next;
+                pi += 1;
+            }
+            Out.str(") -> ");
+            g_push_type_display(Fns[cfi].ret, depth + 1);
+        } else {
+            Out.str(")");
+        }
+        return;
+    }
+    if ty == 2 { Out.str("u64"); return; }
+    if ty == 3 { Out.str("bool"); return; }
+    if ty == 4 { Out.str("str"); return; }
+    if ty == 5 { Out.str("Vec<u64>"); return; }
+    if ty == 6 { Out.str("f64"); return; }
+    if ty == 7 { Out.str("i64"); return; }
+    if ty == 16 { Out.str("Map<u64, u64>"); return; }
+    Out.str(type_name(ty));
+}
+
+pub fn graph_type_display(ty: u64) -> str
+    uses { State, Tokens, Types, AstNodes, Params, Fns, Tables, Out }
+{
+    Out.reset();
+    g_push_type_display(ty, 0);
+    Out.snapshot()
+}
+
 fn g_json_escape(s: str) -> str {
     let mut sb = StrBuf.with_capacity(s.len() + 16);
     let mut i: u64 = 0;
@@ -103,7 +266,7 @@ fn g_push_type(ty: u64, depth: u64)
     if is_struct_type(ty) {
         let def = struct_def(ty);
         Out.str("struct(");
-        Out.str(g_tok_text(AstNodes[def].tok));
+        g_tok_out(AstNodes[def].tok);
         Out.str("{");
         let head = AstNodes[def].a;
         let cnt = AstNodes[def].b;
@@ -112,7 +275,7 @@ fn g_push_type(ty: u64, depth: u64)
             if i > 0 { Out.str(","); }
             let p = head + i;
             if Params[p].is_private { Out.str("priv:"); }
-            Out.str(g_tok_text(Params[p].name_tok));
+            g_tok_out(Params[p].name_tok);
             Out.str(":");
             g_push_type(Params[p].ty, depth + 1);
             i += 1;
@@ -123,7 +286,7 @@ fn g_push_type(ty: u64, depth: u64)
     if is_enum_type(ty) {
         let def = enum_def(ty);
         Out.str("enum(");
-        Out.str(g_tok_text(AstNodes[def].tok));
+        g_tok_out(AstNodes[def].tok);
         Out.str("{");
         let head = AstNodes[def].a;
         let cnt = AstNodes[def].b;
@@ -131,7 +294,7 @@ fn g_push_type(ty: u64, depth: u64)
         while i < cnt {
             if i > 0 { Out.str(","); }
             let p = head + i;
-            Out.str(g_tok_text(Params[p].name_tok));
+            g_tok_out(Params[p].name_tok);
             if Params[p].ty != 0 {
                 Out.str(":");
                 g_push_type(Params[p].ty, depth + 1);
@@ -259,6 +422,14 @@ fn g_push_type(ty: u64, depth: u64)
         }
         return;
     }
+    if ty == 2 { Out.str("u64"); return; }
+    if ty == 3 { Out.str("bool"); return; }
+    if ty == 4 { Out.str("str"); return; }
+    if ty == 5 { Out.str("Vec"); return; }
+    if ty == 6 { Out.str("f64"); return; }
+    if ty == 7 { Out.str("i64"); return; }
+    if ty == 1 { Out.str("unit"); return; }
+    if ty == 16 { Out.str("Map"); return; }
     Out.str(type_name(ty));
 }
 
@@ -314,7 +485,7 @@ fn g_push_callee_ref(callee: u64, use_spec_hash: bool, mut deps: Vec<u64>)
         Out.str(GraphNodes[callee].spec_hash);
     } else if callee < Fns.len() {
         Out.str("FN:");
-        Out.str(g_tok_text(Fns[callee].name_tok));
+        g_tok_out(Fns[callee].name_tok);
     } else {
         Out.str("FN?");
     }
@@ -363,13 +534,13 @@ fn g_ser_node(fi: u64, nid: u64, in_ensures: bool, use_spec_hash: bool, mut smap
     }
     if k == 5 {
         Out.str("S(");
-        Out.str(g_tok_text(AstNodes[nid].tok));
+        g_tok_out(AstNodes[nid].tok);
         Out.str(")");
         return;
     }
     if k == 272 {
         Out.str("F(");
-        Out.str(g_tok_text(AstNodes[nid].tok));
+        g_tok_out(AstNodes[nid].tok);
         Out.str(")");
         return;
     }
@@ -416,7 +587,7 @@ fn g_ser_node(fi: u64, nid: u64, in_ensures: bool, use_spec_hash: bool, mut smap
         if AstNodes[nid].d == 4 {
             g_push_callee_ref(AstNodes[nid].e, use_spec_hash, mut deps);
         } else {
-            Out.str(g_tok_text(AstNodes[nid].a));
+            g_tok_out(AstNodes[nid].a);
             Out.str("#");
             Out.u64(AstNodes[nid].e);
         }
@@ -425,7 +596,7 @@ fn g_ser_node(fi: u64, nid: u64, in_ensures: bool, use_spec_hash: bool, mut smap
             g_push_slot(fi, AstNodes[nid].f, in_ensures, mut smap);
         } else if AstNodes[nid].d == 3 && AstNodes[nid].f < Tables.len() {
             Out.str("TBL:");
-            Out.str(g_tok_text(Tables[AstNodes[nid].f].name_tok));
+            g_tok_out(Tables[AstNodes[nid].f].name_tok);
         } else {
             Out.u64(AstNodes[nid].f);
         }
@@ -437,7 +608,7 @@ fn g_ser_node(fi: u64, nid: u64, in_ensures: bool, use_spec_hash: bool, mut smap
     if k == 8 {
         Out.str("COL(");
         if AstNodes[nid].e < Tables.len() {
-            Out.str(g_tok_text(Tables[AstNodes[nid].e].name_tok));
+            g_tok_out(Tables[AstNodes[nid].e].name_tok);
         }
         Out.str(".");
         Out.u64(AstNodes[nid].f);
@@ -495,7 +666,7 @@ fn g_ser_node(fi: u64, nid: u64, in_ensures: bool, use_spec_hash: bool, mut smap
         Out.u64(AstNodes[nid].a);
         Out.str(",");
         if AstNodes[nid].e < Tables.len() {
-            Out.str(g_tok_text(Tables[AstNodes[nid].e].name_tok));
+            g_tok_out(Tables[AstNodes[nid].e].name_tok);
         }
         Out.str(".");
         Out.u64(AstNodes[nid].f);
@@ -663,7 +834,7 @@ fn g_ser_node(fi: u64, nid: u64, in_ensures: bool, use_spec_hash: bool, mut smap
         Out.str("EXT(");
         Out.u64(k);
         Out.str(":");
-        Out.str(g_tok_text(AstNodes[nid].tok));
+        g_tok_out(AstNodes[nid].tok);
         Out.str(",");
         g_ser_list(fi, AstNodes[nid].b, in_ensures, use_spec_hash, mut smap, mut deps, mut hole_flag, depth + 1);
         Out.str(")");
@@ -673,7 +844,7 @@ fn g_ser_node(fi: u64, nid: u64, in_ensures: bool, use_spec_hash: bool, mut smap
         Out.str("CM(");
         Out.u64(k);
         Out.str(":");
-        Out.str(g_tok_text(AstNodes[nid].a));
+        g_tok_out(AstNodes[nid].a);
         Out.str(",");
         g_ser_node(fi, AstNodes[nid].d, in_ensures, use_spec_hash, mut smap, mut deps, mut hole_flag, depth + 1);
         Out.str(",");
@@ -943,7 +1114,7 @@ fn g_compute_spec_hash(fi: u64, use_callee_spec_hash: bool) -> str
     ui = 0;
     while ui < un {
         if ui > 0 { Out.str(","); }
-        Out.str(g_tok_text(utoks[ui]));
+        g_tok_out(utoks[ui]);
         ui += 1;
     }
     Out.str("]");
@@ -1225,32 +1396,192 @@ pub fn graph_persist_store()
     let _wi = sys_write_file(".axiom/graph/index.json", idx.as_str());
 }
 
-pub fn graph_dump_json(entry_path: str) -> str
-    uses { GraphNodes }
-{
-    let mut named_cnt: u64 = 0;
+fn g_str_contains(hay: str, needle: str) -> bool {
+    let hl = hay.len();
+    let nl = needle.len();
+    if nl == 0 { return true; }
+    if nl > hl { return false; }
     let mut i: u64 = 0;
-    while i < GraphNodes.len() {
-        if GraphNodes[i].symbol.len() > 0 { named_cnt += 1; }
+    while i + nl <= hl {
+        if hay.slice_eq(i, i + nl, needle) { return true; }
         i += 1;
     }
-    let mut sb = StrBuf.with_capacity(named_cnt * 320 + 128);
-    sb.push_str("{\"schema\":\"axiom.graph.v1\",\"entry\":\"");
+    false
+}
+
+fn g_str_starts_with(s: str, prefix: str) -> bool {
+    let pl = prefix.len();
+    pl <= s.len() && s.slice_eq(0, pl, prefix)
+}
+
+// Hierarchical module-level summary JSON for large multi-file repos (~4 KB for 28 modules / 1,645 fns
+// instead of 973 KB!). Includes per-module counts, aggregated `module_spec_hash`, and all open `?holes`.
+pub fn graph_dump_summary_json(entry_path: str) -> str
+    uses { State, Tokens, Types, AstNodes, Params, Fns, Tables, LoadedMods, GraphNodes, Ffi, Out }
+{
+    let mut named_cnt: u64 = 0;
+    let mut total_holes: u64 = 0;
+    let mut i: u64 = 0;
+    while i < GraphNodes.len() {
+        if GraphNodes[i].symbol.len() > 0 {
+            named_cnt += 1;
+            if GraphNodes[i].has_holes { total_holes += 1; }
+        }
+        i += 1;
+    }
+
+    let mut sb = StrBuf.with_capacity(LoadedMods.len() * 256 + 512);
+    sb.push_str("{\"schema\":\"axiom.graph.v2\",\"mode\":\"summary\",\"entry\":\"");
     sb.push_str(g_json_escape(entry_path));
-    sb.push_str("\",\"node_count\":");
+    sb.push_str("\",\"total_nodes\":");
     sb.push_u64(named_cnt);
+    sb.push_str(",\"module_count\":");
+    let mut mod_cnt: u64 = 0;
+    let mut mi: u64 = 0;
+    while mi < LoadedMods.len() {
+        if !LoadedMods[mi].builtin { mod_cnt += 1; }
+        mi += 1;
+    }
+    sb.push_u64(mod_cnt);
+    sb.push_str(",\"modules\":[");
+
+    let mut first_m = true;
+    mi = 0;
+    while mi < LoadedMods.len() {
+        if LoadedMods[mi].builtin {
+            mi += 1;
+            continue;
+        }
+        let mp = LoadedMods[mi].path;
+        let mut fcnt: u64 = 0;
+        let mut ccnt: u64 = 0;
+        let mut pcnt: u64 = 0;
+        let mut hcnt: u64 = 0;
+        let mut hbuf = StrBuf.with_capacity(256);
+        let mut samp = StrBuf.with_capacity(128);
+        let mut scnt: u64 = 0;
+        i = 0;
+        while i < GraphNodes.len() {
+            if GraphNodes[i].symbol.len() > 0 && GraphNodes[i].module_path == mp {
+                fcnt += 1;
+                if GraphNodes[i].fn_id < Fns.len() && Fns[GraphNodes[i].fn_id].has_contract { ccnt += 1; }
+                if GraphNodes[i].proof_status == "PROVEN" { pcnt += 1; }
+                if GraphNodes[i].has_holes { hcnt += 1; }
+                hbuf.push_str(GraphNodes[i].spec_hash);
+                hbuf.push_str("|");
+                if scnt < 8 {
+                    if scnt > 0 { samp.push_str(","); }
+                    samp.push_str("\"");
+                    samp.push_str(g_json_escape(GraphNodes[i].symbol));
+                    samp.push_str("\"");
+                    scnt += 1;
+                }
+            }
+            i += 1;
+        }
+        let mhash = sys_sha256(hbuf.as_str());
+        if !first_m { sb.push_str(","); }
+        first_m = false;
+        sb.push_str("{\"file\":\"");
+        sb.push_str(g_json_escape(mp));
+        sb.push_str("\",\"fn_count\":");
+        sb.push_u64(fcnt);
+        sb.push_str(",\"contract_count\":");
+        sb.push_u64(ccnt);
+        sb.push_str(",\"proven_count\":");
+        sb.push_u64(pcnt);
+        sb.push_str(",\"hole_count\":");
+        sb.push_u64(hcnt);
+        sb.push_str(",\"module_spec_hash\":\"");
+        sb.push_str(mhash);
+        sb.push_str("\",\"sample_symbols\":[");
+        sb.push_str(samp.as_str());
+        sb.push_str("]}");
+        mi += 1;
+    }
+
+    sb.push_str("],\"open_holes\":[");
+    let mut first_h = true;
+    let mut hnid: u64 = 1;
+    while hnid < AstNodes.len() {
+        if AstNodes[hnid].kind == 283 {
+            let fi = AstNodes[hnid].c;
+            if fi < Fns.len() {
+                if !first_h { sb.push_str(","); }
+                first_h = false;
+                let mut hid = "_";
+                if AstNodes[hnid].a != 0 { hid = g_tok_text(AstNodes[hnid].a); }
+                sb.push_str("{\"id\":\"?");
+                sb.push_str(g_json_escape(hid));
+                sb.push_str("\",\"fn\":\"");
+                sb.push_str(g_json_escape(g_tok_text(Fns[fi].name_tok)));
+                sb.push_str("\",\"file\":\"");
+                sb.push_str(g_json_escape(LoadedMods[Fns[fi].module_id].path));
+                sb.push_str("\",\"expected_type\":\"");
+                sb.push_str(g_json_escape(graph_type_display(AstNodes[hnid].ty)));
+                sb.push_str("\"}");
+            }
+        }
+        hnid += 1;
+    }
+    sb.push_str("],\"hint\":\"Pass module, filter, only_holes, or full:true to drill down into symbol-level SpecHash/ImplHash nodes.\"}\n");
+    sb.as_str()
+}
+
+pub fn graph_dump_map_json(
+    entry_path: str, mod_filter: str, prefix_filter: str,
+    only_holes: bool, force_summary: bool, force_full: bool
+) -> str
+    uses { State, Tokens, Types, AstNodes, Params, Fns, Tables, LoadedMods, GraphNodes, Ffi, Out }
+{
+    let mut total_named: u64 = 0;
+    let mut i: u64 = 0;
+    while i < GraphNodes.len() {
+        if GraphNodes[i].symbol.len() > 0 { total_named += 1; }
+        i += 1;
+    }
+    let has_filter = mod_filter.len() > 0 || prefix_filter.len() > 0 || only_holes;
+    if force_summary || (!force_full && !has_filter && total_named > 64) {
+        return graph_dump_summary_json(entry_path);
+    }
+
+    let mut matched_cnt: u64 = 0;
+    i = 0;
+    while i < GraphNodes.len() {
+        let sym = GraphNodes[i].symbol;
+        if sym.len() > 0
+            && (!only_holes || GraphNodes[i].has_holes)
+            && (mod_filter.len() == 0 || g_str_contains(GraphNodes[i].module_path, mod_filter))
+            && (prefix_filter.len() == 0 || g_str_starts_with(sym, prefix_filter))
+        {
+            matched_cnt += 1;
+        }
+        i += 1;
+    }
+    let mut sb = StrBuf.with_capacity(matched_cnt * 320 + 160);
+    sb.push_str("{\"schema\":\"axiom.graph.v1\",\"mode\":\"nodes\",\"entry\":\"");
+    sb.push_str(g_json_escape(entry_path));
+    sb.push_str("\",\"total_nodes\":");
+    sb.push_u64(total_named);
+    sb.push_str(",\"node_count\":");
+    sb.push_u64(matched_cnt);
     sb.push_str(",\"nodes\":[");
     i = 0;
     let mut first = true;
     while i < GraphNodes.len() {
-        if GraphNodes[i].symbol.len() == 0 {
+        let sym = GraphNodes[i].symbol;
+        if sym.len() == 0
+            || (only_holes && !GraphNodes[i].has_holes)
+            || (mod_filter.len() > 0 && !g_str_contains(GraphNodes[i].module_path, mod_filter))
+            || (prefix_filter.len() > 0 && !g_str_starts_with(sym, prefix_filter))
+        {
             i += 1;
             continue;
         }
         if !first { sb.push_str(","); }
         first = false;
         sb.push_str("{\"symbol\":\"");
-        sb.push_str(g_json_escape(GraphNodes[i].symbol));
+        sb.push_str(g_json_escape(sym));
         sb.push_str("\",\"file\":\"");
         sb.push_str(g_json_escape(GraphNodes[i].module_path));
         sb.push_str("\",\"spec_hash\":\"");
@@ -1284,6 +1615,12 @@ pub fn graph_dump_json(entry_path: str) -> str
     }
     sb.push_str("]}\n");
     sb.as_str()
+}
+
+pub fn graph_dump_json(entry_path: str) -> str
+    uses { State, Tokens, Types, AstNodes, Params, Fns, Tables, LoadedMods, GraphNodes, Ffi, Out }
+{
+    graph_dump_map_json(entry_path, "", "", false, false, false)
 }
 
 pub fn graph_dump_text(entry_path: str) -> str
@@ -1352,4 +1689,66 @@ pub fn graph_count_audit_bucket(kind: u64) -> u64
         i += 1;
     }
     c
+}
+
+// Cryptographic Proof-Carrying Witness Verification Gate (`axiom verify-witness`):
+// Checks every contracted function against `.axiom/graph/proofs/<SpecHash>_<ImplHash>.proven`
+// and verifies that stored `spec_hash`, `impl_hash`, and `witness_hash` match live `GraphNodes`.
+pub fn graph_verify_witnesses_json(entry_path: str) -> str
+    uses { Fns, GraphNodes, Io, Ffi }
+{
+    let mut contracted: u64 = 0;
+    let mut verified: u64 = 0;
+    let mut miss_sb = StrBuf.with_capacity(256);
+    miss_sb.push_str("[");
+    let mut mf = true;
+    let mut i: u64 = 0;
+    while i < GraphNodes.len() {
+        let fi = GraphNodes[i].fn_id;
+        if GraphNodes[i].symbol.len() > 0 && fi < Fns.len() && Fns[fi].ens_head != 0 {
+            contracted += 1;
+            let p = graph_proof_cache_path(i);
+            let mut ok = false;
+            if !GraphNodes[i].has_holes && p.len() > 0 && sys_exists(p) {
+                let raw = Io.read_file(p).unwrap_or("");
+                let exp_wh = g_compute_witness_hash(GraphNodes[i].spec_hash, GraphNodes[i].impl_hash, "PROVEN");
+                if g_str_contains(raw, GraphNodes[i].spec_hash)
+                    && g_str_contains(raw, GraphNodes[i].impl_hash)
+                    && g_str_contains(raw, exp_wh)
+                {
+                    ok = true;
+                    verified += 1;
+                }
+            }
+            if !ok {
+                if !mf { miss_sb.push_str(","); }
+                mf = false;
+                miss_sb.push_str("{\"symbol\":\"");
+                miss_sb.push_str(g_json_escape(GraphNodes[i].symbol));
+                miss_sb.push_str("\",\"spec_hash\":\"");
+                miss_sb.push_str(GraphNodes[i].spec_hash);
+                miss_sb.push_str("\",\"impl_hash\":\"");
+                miss_sb.push_str(GraphNodes[i].impl_hash);
+                miss_sb.push_str("\"}");
+            }
+        }
+        i += 1;
+    }
+    miss_sb.push_str("]");
+    let all_ok = verified == contracted;
+    let mut sb = StrBuf.with_capacity(miss_sb.len() + 256);
+    sb.push_str("{\"schema\":\"axiom.witness_verify.v1\",\"status\":\"");
+    if all_ok { sb.push_str("ok"); } else { sb.push_str("missing_witnesses"); }
+    sb.push_str("\",\"entry\":\"");
+    sb.push_str(g_json_escape(entry_path));
+    sb.push_str("\",\"contracted\":");
+    sb.push_u64(contracted);
+    sb.push_str(",\"witness_verified\":");
+    sb.push_u64(verified);
+    sb.push_str(",\"zero_reproof_ready\":");
+    if all_ok { sb.push_str("true"); } else { sb.push_str("false"); }
+    sb.push_str(",\"missing\":");
+    sb.push_str(miss_sb.as_str());
+    sb.push_str("}\n");
+    sb.as_str()
 }

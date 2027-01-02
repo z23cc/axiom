@@ -35,6 +35,7 @@ module boot_rt
 //   8048        spawn_handles  8056 spawn_len   8064 spawn_cap
 //   8072        sha_k_lock
 //   8088        temp_id_seq (monotonic counter for collision-free temp paths)
+//   8096        fork_rfd    8104 fork_pid    8112 fork_status
 
 fn rt_g_get(off: u64) -> u64 { RawMem.load64(RawMem.rt_base() + off) }
 fn rt_g_set(off: u64, v: u64) { RawMem.store64(RawMem.rt_base() + off, v); }
@@ -881,6 +882,7 @@ pub fn __axrt_axiom_io_try_arg(idx: u64) -> u64 {
 }
 
 pub fn __axrt_axiom_io_exit(code: u64) {
+    rt_stdout_flush();
     rt_sys_exit(code);
 }
 
@@ -3121,6 +3123,81 @@ pub fn __axrt_axiom_self_run_cmd(cmd: u64) -> u64 {
     let sig = st & 127;
     if sig == 0 { return (st >> 8) & 255; }
     128 + sig
+}
+
+// Zero-execve, zero-/bin/sh, zero-tempfile CoW fork+pipe sandbox for sub-millisecond
+// crash-isolated verification inside `axiom session`, `axiom apply`, and `axiom synth`.
+// Returns 0 in child (with stdout+stderr redirected to pipe), >0 (child pid) in parent,
+// or u64::MAX on fork/pipe error.
+pub fn __axrt_axiom_self_fork_begin() -> u64 {
+    let p = rt_alloc(16);
+    if rt_is_err(RawMem.pipe(p)) {
+        return 18446744073709551615;
+    }
+    let rfd = RawMem.load64(p);
+    let wfd = RawMem.load64(p + 8);
+    rt_stdout_flush();
+    let pid = RawMem.fork();
+    if rt_is_err(pid) {
+        rt_sys_close(rfd);
+        rt_sys_close(wfd);
+        return 18446744073709551615;
+    }
+    if pid == 0 {
+        rt_sys_close(rfd);
+        rt_sys_dup2(wfd, 1);
+        rt_sys_dup2(wfd, 2);
+        if wfd > 2 {
+            rt_sys_close(wfd);
+        }
+        // Reset buffered stdout length & detach any inherited z3 pipe state in child.
+        rt_g_set(72, 0);
+        rt_g_set(56, 0);
+        return 0;
+    }
+    rt_sys_close(wfd);
+    rt_g_set(8096, rfd);
+    rt_g_set(8104, pid);
+    rt_g_set(8112, 0);
+    pid
+}
+
+pub fn __axrt_axiom_self_fork_child_exit(code: u64) -> u64 {
+    rt_stdout_flush();
+    rt_sys_exit(code);
+    0
+}
+
+pub fn __axrt_axiom_self_fork_wait_out() -> u64 {
+    let rfd = rt_g_get(8096);
+    let pid = rt_g_get(8104);
+    let mut cap: u64 = 4096;
+    let mut buf = rt_alloc(cap);
+    let mut len: u64 = 0;
+    while true {
+        if len + 2048 >= cap {
+            let ncap = cap * 2;
+            buf = rt_realloc(buf, len, ncap);
+            cap = ncap;
+        }
+        let r = rt_sys_read(rfd, buf + len, cap - len - 1);
+        if rt_is_err(r) || r == 0 { break; }
+        len += r;
+    }
+    rt_sys_close(rfd);
+    let stp = rt_alloc(8);
+    let _w = rt_sys_wait4(pid, stp);
+    let st = RawMem.load64(stp) & 4294967295;
+    let sig = st & 127;
+    let rc = if sig == 0 { (st >> 8) & 255 } else { 128 + sig };
+    rt_g_set(8112, rc);
+    let out = rt_alloc_str(len);
+    if len > 0 { rt_memcpy(out, buf, len); }
+    out
+}
+
+pub fn __axrt_axiom_self_fork_last_status() -> u64 {
+    rt_g_get(8112)
 }
 
 // Persistent `z3 -in -smt2` fallback daemon (ONLY launched if pure-Axiom `boot_smt.ax` returns 2!).

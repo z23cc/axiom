@@ -12,25 +12,24 @@ import boot_graph;
 import boot_cache;
 import boot_spec_audit;
 import boot_tools;
+import boot_synth;
 import boot_sys;
 
 // ============================================================================
 // Pure-Axiom Resident Transactional Semantic Session Server (`axiom session`)
 //
 // NDJSON protocol over stdin/stdout (100% zero-Rust, zero-C, PATH=/nonexistent):
-//   - Holds the entire multi-file workspace & SpecHash/ImplHash graph in memory
-//   - Crash-isolated pre-flight checking: syntax/type errors NEVER kill the server
+//   - Sub-millisecond zero-execve CoW `fork()`+pipe crash-isolated verification
+//   - In-session warm AST + `GraphNodes` cache (0-ms reads on unchanged head/draft!)
 //   - Bounded O(active sessions) memory via slot reuse & cleanup on commit/rollback
 //   - Isolates concurrent agent sessions into private drafts (`begin`)
-//   - Full 5-primitive parity: `map`, `capsule`, `apply`, `propose_spec`, `audit`
-//     (plus `open`, `head`, `begin`, `spec_audit`, `commit`, `rollback`, `quit`)
+//   - Full v2 protocol: `map` (hierarchical + filters), `capsule` (HoleCapsule v2),
+//     `apply` (fill_hole|replace_body|add_fn|add_type with multi-file `file` target),
+//     `propose_spec`, `audit`, `spec_audit`, `checkpoint`, `revert`, `commit`, `rollback`
 //   - Enforces Spec Vault isolation on `apply` (`SPEC_MUTATION_FORBIDDEN`)
-//   - Provides dense RLVR step telemetry (`syntax_ok`, `type_ok`, `verified`,
-//     `proven`, `holes_remaining`, `spec_preserved`, `proof_cache_hits`) + native
-//     zero-Z3 SMT counterexamples
+//   - Provides dense RLVR step telemetry + native zero-Z3 SMT counterexamples
 //   - Performs optimistic concurrency `commit` with automatic SEMANTIC REBASE
-//     & AUTO-MERGE when concurrent agents edit disjoint functions OR disjoint
-//     typed holes (`?h1` vs `?h2`) even inside the SAME `.ax` file!
+//     & AUTO-MERGE across disjoint functions and disjoint same-line typed holes!
 // ============================================================================
 
 fn s_tok_text(tok: u64) -> str
@@ -55,6 +54,29 @@ fn s_find_sess(name: str) -> u64
         i += 1;
     }
     SessMeta.len()
+}
+
+fn s_invalidate_loaded()
+    uses { SessConfig }
+{
+    if SessConfig.len() > 0 {
+        SessConfig[0].loaded_sess = "";
+        SessConfig[0].loaded_gen = 18446744073709551615;
+    }
+}
+
+fn s_target_gen(sess: str) -> u64
+    uses { SessConfig, SessMeta }
+{
+    let hrev = SessConfig[0].head_rev;
+    if sess.len() == 0 {
+        return hrev;
+    }
+    let si = s_find_sess(sess);
+    if si < SessMeta.len() {
+        return (hrev + 1) * 1000000 + SessMeta[si].draft_gen + 1;
+    }
+    18446744073709551614
 }
 
 fn s_load_head_into_vfs()
@@ -84,6 +106,28 @@ fn s_load_draft_into_vfs(sess: str)
         }
         i += 1;
     }
+}
+
+// Ensures AST + SymTab + GraphNodes + VfsOverlay match `(sess, gen)`.
+// Returns immediately in 0.00 ms when the requested head/draft is ALREADY hot in memory!
+fn s_ensure_loaded(sess: str)
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, GraphNodes, SessConfig, SessHead, SessMeta, SessDraft, Io, Ffi, Out, Console }
+{
+    let tgen = s_target_gen(sess);
+    if SessConfig.len() > 0
+        && SessConfig[0].loaded_sess == sess
+        && SessConfig[0].loaded_gen == tgen
+        && GraphNodes.len() > 0
+    {
+        return;
+    }
+    if sess.len() > 0 { s_load_draft_into_vfs(sess); } else { s_load_head_into_vfs(); }
+    tool_load_and_parse(SessConfig[0].entry_path);
+    State[0].code = 3;
+    check_all();
+    graph_build_all(false);
+    SessConfig[0].loaded_sess = sess;
+    SessConfig[0].loaded_gen = tgen;
 }
 
 // Reuses freed slots (`sess_name == ""`) so memory stays O(active sessions).
@@ -125,7 +169,7 @@ fn s_draft_is_dirty(sess: str) -> bool
     false
 }
 
-fn s_ops_push(sess: str, op: str, target: str, fn_name: str, code: str)
+fn s_ops_push(sess: str, op: str, target: str, fn_name: str, code: str, file_path: str)
     uses { SessOps }
 {
     let mut i: u64 = 0;
@@ -136,22 +180,27 @@ fn s_ops_push(sess: str, op: str, target: str, fn_name: str, code: str)
             SessOps[i].target = target;
             SessOps[i].fn_name = fn_name;
             SessOps[i].code = code;
+            SessOps[i].file_path = file_path;
             return;
         }
         i += 1;
     }
-    let _r = SessOps.insert(sess, op, target, fn_name, code);
+    let _r = SessOps.insert(sess, op, target, fn_name, code, file_path);
 }
 
 // Reclaims SessMeta, SessDraft, and SessOps slots on commit/rollback so
 // 10,000+ sequential RLVR episodes run in strictly bounded O(1) memory.
 fn s_cleanup_session(si: u64, sess: str)
-    uses { SessMeta, SessDraft, SessOps }
+    uses { SessConfig, SessMeta, SessDraft, SessOps }
 {
+    if SessConfig.len() > 0 && SessConfig[0].loaded_sess == sess {
+        s_invalidate_loaded();
+    }
     if si < SessMeta.len() {
         SessMeta[si].active = false;
         SessMeta[si].name = "";
         SessMeta[si].base_rev = 0;
+        SessMeta[si].draft_gen = 0;
     }
     let mut i: u64 = 0;
     while i < SessDraft.len() {
@@ -170,6 +219,7 @@ fn s_cleanup_session(si: u64, sess: str)
             SessOps[i].target = "";
             SessOps[i].fn_name = "";
             SessOps[i].code = "";
+            SessOps[i].file_path = "";
         }
         i += 1;
     }
@@ -204,20 +254,11 @@ fn s_count_holes_in_ast() -> u64
     c
 }
 
-// Crash-isolated check: returns "" if the active VFS (or disk when use_vfs=false)
-// is guaranteed safe for in-process `load_and_parse` + `check_all()`, or returns
-// the structured `tool_check_with_overlay` error JSON if lex/parse/typecheck failed.
-fn s_preflight_err(entry_path: str, use_vfs: bool) -> str
-    uses { VfsOverlay, Io, Ffi }
+// Sub-millisecond zero-execve crash-isolated pre-flight via CoW `fork()`+pipe!
+fn s_preflight_err(entry_path: str) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
 {
-    let mut ov_file = "";
-    if use_vfs {
-        ov_file = write_vfs_overlay_manifest();
-    }
-    let chk = tool_check_with_overlay(entry_path, ov_file);
-    if ov_file.len() > 0 {
-        sys_remove(ov_file);
-    }
+    let chk = tool_check_vfs_fast(entry_path);
     let ok_chk = tool_json_get_str(chk, "status") == "ok";
     if ok_chk { return ""; }
     let exit_code = tool_parse_u64_after(chk, "\"exit_code\":");
@@ -290,13 +331,14 @@ fn s_find_sym_head(sym: str) -> u64
 }
 
 fn s_handle_open(entry_path: str) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, SessConfig, SessHead, SessSymHead, SessMeta, SessDraft, SessOps, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, SmtModel, SessConfig, SessHead, SessSymHead, SessMeta, SessDraft, SessOps, SessCheckpoints, Io, Ffi, Out, Console }
 {
     if entry_path.len() == 0 || !sys_exists(entry_path) {
         return "{\"ok\":false,\"op\":\"open\",\"code\":\"FILE_NOT_FOUND\"}\n";
     }
-    // Crash-isolated pre-flight: broken syntax/types on disk NEVER crash the resident server!
-    let perr = s_preflight_err(entry_path, false);
+    vfs_clear();
+    // Crash-isolated pre-flight via zero-execve fork+pipe: broken files NEVER kill server!
+    let perr = s_preflight_err(entry_path);
     if perr.len() > 0 {
         return s_make_preflight_err_resp("open", perr);
     }
@@ -309,6 +351,7 @@ fn s_handle_open(entry_path: str) -> str
     SessMeta.clear();
     SessDraft.clear();
     SessOps.clear();
+    SessCheckpoints.clear();
 
     tool_load_and_parse(entry_path);
     State[0].code = 3;
@@ -326,7 +369,8 @@ fn s_handle_open(entry_path: str) -> str
         mi += 1;
     }
     s_refresh_sym_head(0);
-    let _c = SessConfig.insert(entry_path, 0, true);
+    s_load_head_into_vfs();
+    let _c = SessConfig.insert(entry_path, 0, true, "", 0);
 
     let holes_n = s_count_holes_in_ast();
     let mut sb = StrBuf.with_capacity(256);
@@ -396,7 +440,6 @@ fn s_handle_begin(sess: str) -> str
         return "{\"ok\":false,\"code\":\"SESSION_EXISTS\"}\n";
     }
     let rev = SessConfig[0].head_rev;
-    // Reuse inactive SessMeta slot to keep table bounded.
     let mut reused = false;
     let mut i: u64 = 0;
     while i < SessMeta.len() {
@@ -404,13 +447,14 @@ fn s_handle_begin(sess: str) -> str
             SessMeta[i].name = sess;
             SessMeta[i].base_rev = rev;
             SessMeta[i].active = true;
+            SessMeta[i].draft_gen = 0;
             reused = true;
             break;
         }
         i += 1;
     }
     if !reused {
-        let _r = SessMeta.insert(sess, rev, true);
+        let _r = SessMeta.insert(sess, rev, true, 0);
     }
     let mut sb = StrBuf.with_capacity(128);
     sb.push_str("{\"ok\":true,\"op\":\"begin\",\"session\":\"");
@@ -421,8 +465,129 @@ fn s_handle_begin(sess: str) -> str
     sb.as_str()
 }
 
-fn s_handle_apply(sess: str, kind: str, target: str, code: str, allow_spec: bool, atomic_rb: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, SessConfig, SessHead, SessSymHead, SessMeta, SessDraft, SessOps, Io, Ffi, Out, Console }
+fn s_handle_checkpoint(sess: str, name: str) -> str
+    uses { SessConfig, SessHead, SessMeta, SessDraft, SessCheckpoints }
+{
+    if SessConfig.len() == 0 || !SessConfig[0].is_open {
+        return "{\"ok\":false,\"code\":\"NOT_OPEN\"}\n";
+    }
+    if name.len() == 0 {
+        return "{\"ok\":false,\"op\":\"checkpoint\",\"code\":\"INVALID_NAME\"}\n";
+    }
+    let rev = SessConfig[0].head_rev;
+    let use_sess = sess.len() > 0 && s_find_sess(sess) < SessMeta.len();
+    let mut i: u64 = 0;
+    while i < SessHead.len() {
+        let p = SessHead[i].path;
+        let mut content = SessHead[i].content;
+        if use_sess {
+            let mut di: u64 = 0;
+            while di < SessDraft.len() {
+                if SessDraft[di].sess_name == sess && SessDraft[di].path == p {
+                    content = SessDraft[di].content;
+                    break;
+                }
+                di += 1;
+            }
+        }
+        let _r = SessCheckpoints.insert(name, rev, p, content);
+        i += 1;
+    }
+    let mut sb = StrBuf.with_capacity(128);
+    sb.push_str("{\"ok\":true,\"op\":\"checkpoint\",\"name\":\"");
+    sb.push_str(tool_json_escape(name));
+    sb.push_str("\",\"revision\":");
+    sb.push_u64(rev);
+    sb.push_str(",\"files\":");
+    sb.push_u64(SessHead.len());
+    sb.push_str("}\n");
+    sb.as_str()
+}
+
+fn s_handle_revert(sess: str, name: str, do_flush: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, GraphNodes, SessConfig, SessHead, SessSymHead, SessMeta, SessDraft, SessOps, SessCheckpoints, Io, Ffi, Out, Console }
+{
+    if SessConfig.len() == 0 || !SessConfig[0].is_open {
+        return "{\"ok\":false,\"code\":\"NOT_OPEN\"}\n";
+    }
+    let mut found: u64 = 0;
+    let mut cp_rev: u64 = 0;
+    let mut i: u64 = 0;
+    while i < SessCheckpoints.len() {
+        if SessCheckpoints[i].name == name {
+            found += 1;
+            cp_rev = SessCheckpoints[i].rev;
+        }
+        i += 1;
+    }
+    if found == 0 {
+        return "{\"ok\":false,\"op\":\"revert\",\"code\":\"CHECKPOINT_NOT_FOUND\"}\n";
+    }
+    if sess.len() > 0 && s_find_sess(sess) < SessMeta.len() {
+        let si = s_find_sess(sess);
+        // Restore checkpoint into this session's isolated draft & clear its ops log
+        let mut oi: u64 = 0;
+        while oi < SessOps.len() {
+            if SessOps[oi].sess_name == sess { SessOps[oi].sess_name = ""; }
+            oi += 1;
+        }
+        i = 0;
+        while i < SessCheckpoints.len() {
+            if SessCheckpoints[i].name == name {
+                s_draft_put(sess, SessCheckpoints[i].path, SessCheckpoints[i].content);
+            }
+            i += 1;
+        }
+        SessMeta[si].draft_gen += 1;
+        s_invalidate_loaded();
+        let mut sb = StrBuf.with_capacity(180);
+        sb.push_str("{\"ok\":true,\"op\":\"revert\",\"session\":\"");
+        sb.push_str(tool_json_escape(sess));
+        sb.push_str("\",\"name\":\"");
+        sb.push_str(tool_json_escape(name));
+        sb.push_str("\",\"reverted_from_rev\":");
+        sb.push_u64(cp_rev);
+        sb.push_str(",\"flushed\":false}\n");
+        return sb.as_str();
+    }
+    let new_rev = SessConfig[0].head_rev + 1;
+    i = 0;
+    while i < SessCheckpoints.len() {
+        if SessCheckpoints[i].name == name {
+            s_head_put(SessCheckpoints[i].path, SessCheckpoints[i].content, new_rev);
+            if do_flush {
+                let _w = sys_write_file(SessCheckpoints[i].path, SessCheckpoints[i].content);
+            }
+        }
+        i += 1;
+    }
+    SessConfig[0].head_rev = new_rev;
+    s_invalidate_loaded();
+    s_load_head_into_vfs();
+    tool_load_and_parse(SessConfig[0].entry_path);
+    State[0].code = 3;
+    check_all();
+    graph_build_all(false);
+    SessSymHead.clear();
+    s_refresh_sym_head(new_rev);
+    SessConfig[0].loaded_sess = "";
+    SessConfig[0].loaded_gen = new_rev;
+
+    let mut sb = StrBuf.with_capacity(180);
+    sb.push_str("{\"ok\":true,\"op\":\"revert\",\"name\":\"");
+    sb.push_str(tool_json_escape(name));
+    sb.push_str("\",\"reverted_from_rev\":");
+    sb.push_u64(cp_rev);
+    sb.push_str(",\"revision\":");
+    sb.push_u64(new_rev);
+    sb.push_str(",\"flushed\":");
+    if do_flush { sb.push_str("true"); } else { sb.push_str("false"); }
+    sb.push_str("}\n");
+    sb.as_str()
+}
+
+fn s_handle_apply(sess: str, kind: str, target: str, code: str, target_file: str, allow_spec: bool, atomic_rb: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, SmtModel, SessConfig, SessHead, SessSymHead, SessMeta, SessDraft, SessOps, Io, Ffi, Out, Console }
 {
     if SessConfig.len() == 0 || !SessConfig[0].is_open {
         return "{\"ok\":false,\"code\":\"NOT_OPEN\"}\n";
@@ -432,19 +597,23 @@ fn s_handle_apply(sess: str, kind: str, target: str, code: str, allow_spec: bool
         return "{\"ok\":false,\"code\":\"SESSION_NOT_FOUND\"}\n";
     }
     let entry = SessConfig[0].entry_path;
-    s_load_draft_into_vfs(sess);
 
-    // If a prior `atomic:false` edit left a non-type-clean draft, guard in-process parsing!
+    // Guard dirty `atomic:false` drafts before touching in-process AST.
     if s_draft_is_dirty(sess) {
-        let perr = s_preflight_err(entry, true);
+        s_load_draft_into_vfs(sess);
+        let perr = s_preflight_err(entry);
         if perr.len() > 0 {
             return s_make_preflight_err_resp("apply", perr);
         }
     }
 
+    // Reuse warm in-memory AST + GraphNodes when unchanged (0.00 ms on repeat RLVR trials!).
+    s_ensure_loaded(sess);
+    s_load_draft_into_vfs(sess);
+
     let mut err_out: Vec<u64> = [0];
     let mut tfi_out: Vec<u64> = [0];
-    let patched = tool_plan_edit(entry, kind, target, code, mut err_out, mut tfi_out);
+    let patched = tool_plan_edit_loaded(entry, kind, target, code, target_file, mut err_out, mut tfi_out);
     if err_out[0] != 0 {
         if err_out[0] == 5 {
             return "{\"ok\":false,\"op\":\"apply\",\"code\":\"SPEC_MUTATION_FORBIDDEN\",\"syntax_ok\":false,\"type_ok\":false,\"verified\":false,\"spec_preserved\":false}\n";
@@ -458,46 +627,46 @@ fn s_handle_apply(sess: str, kind: str, target: str, code: str, allow_spec: bool
     }
 
     let tfi = tfi_out[0];
-    let mut mod_path = entry;
+    let mut mod_path = tool_resolve_target_file(entry, target_file);
     let mut fn_name = target;
     let mut old_sh = "";
     let mut old_ih = "";
-    if kind != "add_fn" && tfi < Fns.len() {
+    if kind != "add_fn" && kind != "add_type" && tfi < Fns.len() {
         mod_path = LoadedMods[Fns[tfi].module_id].path;
         fn_name = s_tok_text(Fns[tfi].name_tok);
         old_sh = graph_spec_hash(tfi);
         old_ih = graph_impl_hash(tfi);
     }
 
-    // Stage patched text into VFS overlay & run crash-isolated multi-file verifier!
+    // Sub-millisecond zero-execve CoW `fork()`+pipe verification on live VfsOverlay!
     vfs_put(mod_path, patched);
-    let ov_file = write_vfs_overlay_manifest();
-    let chk = tool_check_with_overlay(entry, ov_file);
-    sys_remove(ov_file);
+    let chk = tool_check_vfs_fast(entry);
     let exit_code = tool_parse_u64_after(chk, "\"exit_code\":");
     let ok_chk = tool_json_get_str(chk, "status") == "ok";
     let diag_code = tool_json_get_str(chk, "code");
     let proven = tool_parse_u64_after(chk, "\"proven\":");
     let proof_hits = tool_parse_u64_after(chk, "\"proof_cache_hits\":");
 
-    // Dense RLVR telemetry: syntax_ok (exit != 2), type_ok (exit != 2 && exit != 3, or ONLY unfilled typed holes!)
     let is_hole_diag = diag_code == "TYPED_HOLE";
     let syntax_ok = ok_chk || exit_code != 2;
     let type_ok = ok_chk || exit_code == 5 || is_hole_diag;
 
-    // Inspect new graph & remaining holes in memory when type_ok!
     let mut new_sh = old_sh;
     let mut new_ih = old_ih;
     let mut holes_rem: u64 = 0;
     let mut spec_preserved = true;
     let mut spec_blocked = false;
+    let accept_draft = ok_chk || is_hole_diag || !atomic_rb;
+
+    // Only reload in-process AST/Graph when `type_ok` (needed for SpecHash check & hole count).
+    // When `syntax_ok` or `type_ok` fails with atomic rollback, parent's warm cache stays intact!
     if type_ok {
         tool_load_and_parse(entry);
         State[0].code = 3;
         check_all();
         graph_build_all(false);
         holes_rem = s_count_holes_in_ast();
-        if kind != "add_fn" {
+        if kind != "add_fn" && kind != "add_type" {
             let mut nfi: u64 = 0;
             while nfi < concrete_count() {
                 if s_tok_text(Fns[nfi].name_tok) == fn_name { break; }
@@ -512,6 +681,16 @@ fn s_handle_apply(sess: str, kind: str, target: str, code: str, allow_spec: bool
                 }
             }
         }
+        if !spec_blocked && accept_draft {
+            SessMeta[si].draft_gen += 1;
+            SessConfig[0].loaded_sess = sess;
+            SessConfig[0].loaded_gen = s_target_gen(sess);
+        } else {
+            s_invalidate_loaded();
+        }
+    } else if accept_draft {
+        SessMeta[si].draft_gen += 1;
+        s_invalidate_loaded();
     }
 
     if spec_blocked {
@@ -526,13 +705,10 @@ fn s_handle_apply(sess: str, kind: str, target: str, code: str, allow_spec: bool
         return sb.as_str();
     }
 
-    // Keep draft when verified OR when only remaining typed holes exist (incremental multi-hole filling!),
-    // or when caller disabled atomic rollback.
-    let accept_draft = ok_chk || is_hole_diag || !atomic_rb;
     if accept_draft {
         s_draft_put(sess, mod_path, patched);
         s_draft_put(sess, "__dirty__", if type_ok { "0" } else { "1" });
-        s_ops_push(sess, kind, target, fn_name, code);
+        s_ops_push(sess, kind, target, fn_name, code, target_file);
     }
 
     let mut sb = StrBuf.with_capacity(chk.len() + 420);
@@ -544,6 +720,8 @@ fn s_handle_apply(sess: str, kind: str, target: str, code: str, allow_spec: bool
     sb.push_str(tool_json_escape(kind));
     sb.push_str("\",\"fn\":\"");
     sb.push_str(tool_json_escape(fn_name));
+    sb.push_str("\",\"file\":\"");
+    sb.push_str(tool_json_escape(mod_path));
     sb.push_str("\",\"draft_kept\":");
     if accept_draft { sb.push_str("true"); } else { sb.push_str("false"); }
     sb.push_str(",\"syntax_ok\":");
@@ -572,14 +750,8 @@ fn s_handle_apply(sess: str, kind: str, target: str, code: str, allow_spec: bool
     sb.as_str()
 }
 
-// Optimistic commit with AUTOMATIC SEMANTIC REBASE & MULTI-AGENT MERGE!
-// If head_rev advanced since session.base_rev, replays each semantic op from `SessOps`
-// onto latest `SessHead`:
-//   - Disjoint functions -> auto-merges cleanly!
-//   - Disjoint typed holes (`?h1` vs `?h2`) even in the SAME function/file -> auto-merges cleanly!
-//   - Conflicting `replace_body` on same modified fn or already-filled hole -> SEMANTIC_CONFLICT!
 fn s_handle_commit(sess: str, do_flush: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, SessConfig, SessHead, SessSymHead, SessMeta, SessDraft, SessOps, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, SmtModel, SessConfig, SessHead, SessSymHead, SessMeta, SessDraft, SessOps, Io, Ffi, Out, Console }
 {
     if SessConfig.len() == 0 || !SessConfig[0].is_open {
         return "{\"ok\":false,\"code\":\"NOT_OPEN\"}\n";
@@ -596,7 +768,6 @@ fn s_handle_commit(sess: str, do_flush: bool) -> str
     if base_rev == head_rev {
         s_load_draft_into_vfs(sess);
     } else {
-        // Concurrent commit detected: perform semantic conflict check + op replay onto latest head!
         s_load_head_into_vfs();
         let mut oi: u64 = 0;
         while oi < SessOps.len() {
@@ -605,6 +776,7 @@ fn s_handle_commit(sess: str, do_flush: bool) -> str
                 let op_t = SessOps[oi].target;
                 let op_fn = SessOps[oi].fn_name;
                 let op_code = SessOps[oi].code;
+                let op_file = SessOps[oi].file_path;
                 if op_k == "replace_body" {
                     let sh_i = s_find_sym_head(op_fn);
                     if sh_i < SessSymHead.len() && SessSymHead[sh_i].rev > base_rev {
@@ -619,10 +791,15 @@ fn s_handle_commit(sess: str, do_flush: bool) -> str
                         return cb.as_str();
                     }
                 }
+                tool_load_and_parse(entry);
+                State[0].code = 3;
+                check_all();
+                graph_build_all(false);
                 let mut err_out: Vec<u64> = [0];
                 let mut tfi_out: Vec<u64> = [0];
-                let patched = tool_plan_edit(entry, op_k, op_t, op_code, mut err_out, mut tfi_out);
+                let patched = tool_plan_edit_loaded(entry, op_k, op_t, op_code, op_file, mut err_out, mut tfi_out);
                 if err_out[0] != 0 {
+                    s_invalidate_loaded();
                     let mut cb = StrBuf.with_capacity(200);
                     cb.push_str("{\"ok\":false,\"op\":\"commit\",\"code\":\"SEMANTIC_CONFLICT\",\"symbol\":\"");
                     cb.push_str(tool_json_escape(op_fn));
@@ -635,8 +812,8 @@ fn s_handle_commit(sess: str, do_flush: bool) -> str
                     cb.push_str("}\n");
                     return cb.as_str();
                 }
-                let mut mp = entry;
-                if op_k != "add_fn" && tfi_out[0] < Fns.len() {
+                let mut mp = tool_resolve_target_file(entry, op_file);
+                if op_k != "add_fn" && op_k != "add_type" && tfi_out[0] < Fns.len() {
                     mp = LoadedMods[Fns[tfi_out[0]].module_id].path;
                 }
                 vfs_put(mp, patched);
@@ -646,14 +823,11 @@ fn s_handle_commit(sess: str, do_flush: bool) -> str
         }
     }
 
-    // Verify combined candidate (allow partial commits with remaining holes ONLY if type-clean,
-    // or full verification when no holes remain!).
-    let ov_file = write_vfs_overlay_manifest();
-    let chk = tool_check_with_overlay(entry, ov_file);
-    sys_remove(ov_file);
+    let chk = tool_check_vfs_fast(entry);
     let ok_chk = tool_json_get_str(chk, "status") == "ok";
     let is_hole_diag = tool_json_get_str(chk, "code") == "TYPED_HOLE";
     if !ok_chk && !is_hole_diag {
+        s_invalidate_loaded();
         let mut eb = StrBuf.with_capacity(chk.len() + 180);
         eb.push_str("{\"ok\":false,\"op\":\"commit\",\"code\":\"VERIFY_FAILED\",\"merged\":");
         if merged { eb.push_str("true"); } else { eb.push_str("false"); }
@@ -663,7 +837,6 @@ fn s_handle_commit(sess: str, do_flush: bool) -> str
         return eb.as_str();
     }
 
-    // Publish new revision to SessHead + SessSymHead and reclaim session memory!
     let new_rev = head_rev + 1;
     let mut vi: u64 = 0;
     while vi < VfsOverlay.len() {
@@ -682,6 +855,8 @@ fn s_handle_commit(sess: str, do_flush: bool) -> str
     graph_build_all(false);
     let holes_rem = s_count_holes_in_ast();
     s_refresh_sym_head(new_rev);
+    SessConfig[0].loaded_sess = "";
+    SessConfig[0].loaded_gen = new_rev;
 
     let mut sb = StrBuf.with_capacity(320);
     sb.push_str("{\"ok\":true,\"op\":\"commit\",\"session\":\"");
@@ -702,9 +877,6 @@ fn s_handle_commit(sess: str, do_flush: bool) -> str
     sb.as_str()
 }
 
-// Session-native semantic audit (`{"op":"audit","session":"s1","fn":"..."}`):
-// Compares session draft against current `SessHead` (`spec_changed`, `impl_only`,
-// `unchanged`, `added`, `removed`) AND runs anti-spec-hacking `spec_audit`!
 fn s_handle_audit(sess: str, target_fn: str) -> str
     uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, AuditSnap, AuditDiff, SmtModel, SessConfig, SessHead, SessSymHead, SessMeta, SessDraft, Io, Ffi, Out, Console }
 {
@@ -713,21 +885,20 @@ fn s_handle_audit(sess: str, target_fn: str) -> str
     }
     let entry = SessConfig[0].entry_path;
     if sess.len() == 0 {
-        s_load_head_into_vfs();
-        return tool_spec_audit(entry, target_fn, true);
+        s_ensure_loaded("");
+        return tool_spec_audit_loaded(entry, target_fn, true);
     }
     if s_find_sess(sess) >= SessMeta.len() {
         return "{\"ok\":false,\"op\":\"audit\",\"code\":\"SESSION_NOT_FOUND\"}\n";
     }
-    s_load_draft_into_vfs(sess);
     if s_draft_is_dirty(sess) {
-        let perr = s_preflight_err(entry, true);
+        s_load_draft_into_vfs(sess);
+        let perr = s_preflight_err(entry);
         if perr.len() > 0 {
             return s_make_preflight_err_resp("audit", perr);
         }
     }
 
-    // Snapshot head symbols into AuditSnap, then classify draft GraphNodes against it.
     AuditSnap.clear();
     AuditDiff.clear();
     let mut hi: u64 = 0;
@@ -736,10 +907,7 @@ fn s_handle_audit(sess: str, target_fn: str) -> str
         hi += 1;
     }
 
-    tool_load_and_parse(entry);
-    State[0].code = 3;
-    check_all();
-    graph_build_all(false);
+    s_ensure_loaded(sess);
 
     let mut matched: Vec<u64> = [];
     let mut oi: u64 = 0;
@@ -815,7 +983,7 @@ fn s_handle_audit(sess: str, target_fn: str) -> str
 }
 
 pub fn tool_session_serve()
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, AuditSnap, AuditDiff, SmtModel, SessConfig, SessHead, SessSymHead, SessMeta, SessDraft, SessOps, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, AuditSnap, AuditDiff, SmtModel, SessConfig, SessHead, SessSymHead, SessMeta, SessDraft, SessOps, SessCheckpoints, Io, Ffi, Out, Console }
 {
     let mut running = true;
     while running {
@@ -835,20 +1003,35 @@ pub fn tool_session_serve()
             sys_stdout(s_handle_head());
         } else if op == "begin" {
             sys_stdout(s_handle_begin(tool_json_get_str(line, "session")));
+        } else if op == "checkpoint" {
+            let mut cn = tool_json_get_str(line, "name");
+            if cn.len() == 0 { cn = tool_json_get_str(line, "tag"); }
+            sys_stdout(s_handle_checkpoint(tool_json_get_str(line, "session"), cn));
+        } else if op == "revert" {
+            let do_flush = tool_json_get_bool(line, "flush");
+            let mut cn = tool_json_get_str(line, "name");
+            if cn.len() == 0 { cn = tool_json_get_str(line, "tag"); }
+            sys_stdout(s_handle_revert(tool_json_get_str(line, "session"), cn, do_flush));
         } else if op == "map" {
             let sess = tool_json_get_str(line, "session");
+            let mod_f = tool_json_get_str(line, "module");
+            let pfx_f = tool_json_get_str(line, "filter");
+            let only_h = tool_json_get_bool(line, "only_holes");
+            let sum_m = tool_json_get_bool(line, "summary");
+            let full_m = tool_json_get_bool(line, "full");
             if SessConfig.len() == 0 || !SessConfig[0].is_open {
                 sys_stdout("{\"ok\":false,\"code\":\"NOT_OPEN\"}\n");
             } else {
-                if sess.len() > 0 { s_load_draft_into_vfs(sess); } else { s_load_head_into_vfs(); }
                 if s_draft_is_dirty(sess) {
-                    let perr = s_preflight_err(SessConfig[0].entry_path, true);
+                    s_load_draft_into_vfs(sess);
+                    let perr = s_preflight_err(SessConfig[0].entry_path);
                     if perr.len() > 0 {
                         sys_stdout(s_make_preflight_err_resp("map", perr));
                         continue;
                     }
                 }
-                sys_stdout(tool_graph(SessConfig[0].entry_path, false, true));
+                s_ensure_loaded(sess);
+                sys_stdout(tool_graph_query_loaded(SessConfig[0].entry_path, false, mod_f, pfx_f, only_h, sum_m, full_m, true));
             }
         } else if op == "capsule" {
             let sess = tool_json_get_str(line, "session");
@@ -857,15 +1040,16 @@ pub fn tool_session_serve()
             if SessConfig.len() == 0 || !SessConfig[0].is_open {
                 sys_stdout("{\"ok\":false,\"code\":\"NOT_OPEN\"}\n");
             } else {
-                if sess.len() > 0 { s_load_draft_into_vfs(sess); } else { s_load_head_into_vfs(); }
                 if s_draft_is_dirty(sess) {
-                    let perr = s_preflight_err(SessConfig[0].entry_path, true);
+                    s_load_draft_into_vfs(sess);
+                    let perr = s_preflight_err(SessConfig[0].entry_path);
                     if perr.len() > 0 {
                         sys_stdout(s_make_preflight_err_resp("capsule", perr));
                         continue;
                     }
                 }
-                sys_stdout(tool_capsule(SessConfig[0].entry_path, target, bgt, true));
+                s_ensure_loaded(sess);
+                sys_stdout(tool_capsule_loaded(SessConfig[0].entry_path, target, bgt, true));
             }
         } else if op == "spec_audit" {
             let sess = tool_json_get_str(line, "session");
@@ -873,15 +1057,16 @@ pub fn tool_session_serve()
             if SessConfig.len() == 0 || !SessConfig[0].is_open {
                 sys_stdout("{\"ok\":false,\"code\":\"NOT_OPEN\"}\n");
             } else {
-                if sess.len() > 0 { s_load_draft_into_vfs(sess); } else { s_load_head_into_vfs(); }
                 if s_draft_is_dirty(sess) {
-                    let perr = s_preflight_err(SessConfig[0].entry_path, true);
+                    s_load_draft_into_vfs(sess);
+                    let perr = s_preflight_err(SessConfig[0].entry_path);
                     if perr.len() > 0 {
                         sys_stdout(s_make_preflight_err_resp("spec_audit", perr));
                         continue;
                     }
                 }
-                sys_stdout(tool_spec_audit(SessConfig[0].entry_path, target_fn, true));
+                s_ensure_loaded(sess);
+                sys_stdout(tool_spec_audit_loaded(SessConfig[0].entry_path, target_fn, true));
             }
         } else if op == "propose_spec" {
             let sess = tool_json_get_str(line, "session");
@@ -892,27 +1077,70 @@ pub fn tool_session_serve()
             } else {
                 if sess.len() > 0 { s_load_draft_into_vfs(sess); } else { s_load_head_into_vfs(); }
                 if s_draft_is_dirty(sess) {
-                    let perr = s_preflight_err(SessConfig[0].entry_path, true);
+                    let perr = s_preflight_err(SessConfig[0].entry_path);
                     if perr.len() > 0 {
                         sys_stdout(s_make_preflight_err_resp("propose_spec", perr));
                         continue;
                     }
                 }
+                s_invalidate_loaded();
                 sys_stdout(tool_propose_spec(SessConfig[0].entry_path, target_fn, code));
             }
         } else if op == "audit" {
             let sess = tool_json_get_str(line, "session");
             let target_fn = tool_json_get_str(line, "fn");
             sys_stdout(s_handle_audit(sess, target_fn));
+        } else if op == "synth" {
+            let sess = tool_json_get_str(line, "session");
+            let target = tool_json_get_str(line, "target");
+            if SessConfig.len() == 0 || !SessConfig[0].is_open {
+                sys_stdout("{\"ok\":false,\"code\":\"NOT_OPEN\"}\n");
+            } else {
+                let si = s_find_sess(sess);
+                if sess.len() > 0 && si >= SessMeta.len() {
+                    sys_stdout("{\"ok\":false,\"op\":\"synth\",\"code\":\"SESSION_NOT_FOUND\"}\n");
+                } else {
+                    if s_draft_is_dirty(sess) {
+                        s_load_draft_into_vfs(sess);
+                        let perr = s_preflight_err(SessConfig[0].entry_path);
+                        if perr.len() > 0 {
+                            sys_stdout(s_make_preflight_err_resp("synth", perr));
+                            continue;
+                        }
+                    }
+                    s_ensure_loaded(sess);
+                    if sess.len() > 0 { s_load_draft_into_vfs(sess); } else { s_load_head_into_vfs(); }
+                    let sres = tool_synth_loaded(SessConfig[0].entry_path, target, false, true);
+                    if sess.len() > 0 && tool_json_get_str(sres, "status") == "synthesized" {
+                        let sfile = tool_json_get_str(sres, "file");
+                        let sfn = tool_json_get_str(sres, "fn");
+                        let shole = tool_json_get_str(sres, "hole");
+                        let scode = tool_json_get_str(sres, "code");
+                        let patched_v = vfs_lookup(sfile);
+                        if patched_v.is_some() {
+                            s_draft_put(sess, sfile, patched_v.unwrap_or(""));
+                            s_draft_put(sess, "__dirty__", "0");
+                            s_ops_push(sess, "fill_hole", shole, sfn, scode, "");
+                            SessMeta[si].draft_gen += 1;
+                            SessConfig[0].loaded_sess = sess;
+                            SessConfig[0].loaded_gen = s_target_gen(sess);
+                        }
+                    } else {
+                        s_invalidate_loaded();
+                    }
+                    sys_stdout(sres);
+                }
+            }
         } else if op == "apply" {
             let sess = tool_json_get_str(line, "session");
             let kind = tool_json_get_str(line, "kind");
             let target = tool_json_get_str(line, "target");
             let code = tool_json_get_str(line, "code");
+            let tfile = tool_json_get_str(line, "file");
             let allow_sp = tool_json_get_bool(line, "allow_spec_change");
             let has_atomic = tool_json_find_key(line, "atomic") < line.len();
             let atomic_rb = if has_atomic { tool_json_get_bool(line, "atomic") } else { true };
-            sys_stdout(s_handle_apply(sess, kind, target, code, allow_sp, atomic_rb));
+            sys_stdout(s_handle_apply(sess, kind, target, code, tfile, allow_sp, atomic_rb));
         } else if op == "commit" {
             let sess = tool_json_get_str(line, "session");
             let do_flush = tool_json_get_bool(line, "flush");

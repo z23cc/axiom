@@ -1,0 +1,789 @@
+module boot_synth
+
+import boot_state;
+import boot_subset;
+import boot_loader;
+import boot_lexer;
+import boot_parser;
+import boot_checker;
+import boot_prover;
+import boot_smt;
+import boot_graph;
+import boot_cache;
+import boot_tools;
+import boot_sys;
+
+// ============================================================================
+// Pure-Axiom Zero-LLM Symbolic Hole Synthesizer (`axiom synth`)
+//
+// Two-tier verifiable synthesis engine powered by Axiom's 0.6-ms zero-execve
+// CoW `fork()`+pipe SMT oracle (ZERO external LLM, ZERO external Z3):
+//
+//   Tier A — Deterministic Contract-Directed Synthesis (< 2 ms, 0 search):
+//     - Direct scalar equality: `ensures |r| { r == <expr> }`
+//     - Piecewise conditional: `ensures |r| { if c { r == e1 } else { r == e2 } }`
+//     - Struct & Typestate constructors (single-field, multi-field, and nested
+//       structs like `Transaction<Prepared> { debit: new Debit { ... } }`)
+//       synthesized directly by solving `r.f == <expr>` equalities in `ensures`!
+//     - `Option<T>` / `Result<T, E>` constructors (`Some`, `None`, `Ok`, `Err`)
+//
+//   Tier B — Sub-Millisecond CEGIS Enumeration:
+//     - Extracts contract constants + pairwise differences (e.g. `n + 5` vs `+ 2`
+//       -> synthesizes `?delta = 3` in multi-file `dep_lib::inc2(n) + ?delta`!)
+//     - Enumerates type-filtered in-scope bindings, small literals, unary/binary
+//       expressions, and standard ITE templates (`max`, `min`, `clamp_sub`,
+//       `sat_sub`, `abs_diff`, `abs`), verifying every candidate via
+//       `tool_check_vfs_fast` under locked `SpecHash`!
+// ============================================================================
+
+fn sy_tok_text(tok: u64) -> str
+    uses { State, Tokens }
+{
+    if tok == 0 || tok >= Tokens.len() { return ""; }
+    let s = Tokens[tok].start;
+    let e = s + Tokens[tok].len;
+    if e > State[0].text.len() { return ""; }
+    State[0].text.slice(s, e)
+}
+
+fn sy_strip_q(s: str) -> str {
+    if s.len() > 0 && s.byte_at_or(0, 0) == 63 {
+        return s.slice(1, s.len());
+    }
+    s
+}
+
+fn sy_param_name(fi: u64, slot: u64) -> str
+    uses { State, Tokens, Params, Fns }
+{
+    let mut p = Fns[fi].param_head;
+    let mut idx: u64 = 0;
+    while p != 0 {
+        if idx == slot {
+            return sy_tok_text(Params[p].name_tok);
+        }
+        idx += 1;
+        p = Params[p].next;
+    }
+    ""
+}
+
+fn sy_op_str(op: u64) -> str {
+    if op == 40 { return "+"; }
+    if op == 41 { return "-"; }
+    if op == 42 { return "*"; }
+    if op == 43 { return "/"; }
+    if op == 44 { return "%"; }
+    if op == 60 { return "=="; }
+    if op == 61 { return "!="; }
+    if op == 62 { return "<"; }
+    if op == 63 { return "<="; }
+    if op == 64 { return ">"; }
+    if op == 65 { return ">="; }
+    if op == 66 { return "&&"; }
+    if op == 67 { return "||"; }
+    if op == 206 { return "+%"; }
+    if op == 207 { return "-%"; }
+    if op == 208 { return "*%"; }
+    ""
+}
+
+// Check whether AST expression `nid` references variable slot `slot`.
+fn sy_uses_slot(nid: u64, slot: u64, depth: u64) -> bool
+    uses { AstNodes }
+{
+    if nid == 0 || depth > 32 { return false; }
+    let k = AstNodes[nid].kind;
+    if k == 2 || k == 43 || k == 123 || k == 124 || k == 251 {
+        return AstNodes[nid].e == slot;
+    }
+    if k == 6 || k == 32 || k == 151 || k == 190 || k == 191 || k == 192 || k == 250 {
+        return sy_uses_slot(AstNodes[nid].a, slot, depth + 1);
+    }
+    if k == 3 {
+        return sy_uses_slot(AstNodes[nid].b, slot, depth + 1)
+            || sy_uses_slot(AstNodes[nid].c, slot, depth + 1);
+    }
+    if k == 25 {
+        return sy_uses_slot(AstNodes[nid].a, slot, depth + 1)
+            || sy_uses_slot(AstNodes[nid].b, slot, depth + 1)
+            || sy_uses_slot(AstNodes[nid].c, slot, depth + 1);
+    }
+    false
+}
+
+fn sy_emit_struct_chain(fi: u64, nid: u64)
+    uses { State, Tokens, AstNodes, Params, Fns, Out }
+{
+    if nid == 0 { return; }
+    let nm = sy_param_name(fi, AstNodes[nid].e);
+    if nm.len() > 0 { Out.str(nm); } else { Out.str("x"); }
+    let mut cur = nid;
+    while cur != 0 {
+        Out.str(".");
+        let ft = AstNodes[cur].a;
+        if ft != 0 && ft < Tokens.len() {
+            Out.slice(State[0].text, Tokens[ft].start, Tokens[ft].len);
+        }
+        cur = AstNodes[cur].b;
+    }
+}
+
+fn sy_emit_state_field(fi: u64, nid: u64)
+    uses { State, Tokens, AstNodes, Params, Fns, Out }
+{
+    if nid == 0 { return; }
+    let nm = sy_param_name(fi, AstNodes[nid].e);
+    if nm.len() > 0 { Out.str(nm); } else { Out.str("x"); }
+    Out.str(".");
+    let ft = AstNodes[nid].a;
+    if ft != 0 && ft < Tokens.len() {
+        Out.slice(State[0].text, Tokens[ft].start, Tokens[ft].len);
+    }
+    let ct = AstNodes[nid].c;
+    if is_struct_type(ct) {
+        let def = struct_def(ct);
+        // Named user struct payload inside single-field typestate (e.g. `tx.debit.before`):
+        // anonymous multi-field typestate payload structs have `AstNodes[def].tok == 0`.
+        if AstNodes[def].tok != 0 {
+            Out.str(".");
+            let sub_tok = Params[AstNodes[def].a + AstNodes[nid].f].name_tok;
+            Out.slice(State[0].text, Tokens[sub_tok].start, Tokens[sub_tok].len);
+        }
+    }
+}
+
+// Pretty-print a checked contract AST expression directly into valid Axiom source syntax in `Out`.
+fn sy_emit_expr(fi: u64, nid: u64, depth: u64) -> bool
+    uses { State, Tokens, AstNodes, Params, Fns, Out }
+{
+    if nid == 0 || depth > 32 { return false; }
+    let k = AstNodes[nid].kind;
+    if k == 1 {
+        Out.u64(AstNodes[nid].a);
+        return true;
+    }
+    if k == 9 {
+        if AstNodes[nid].a == 1 { Out.str("true"); } else { Out.str("false"); }
+        return true;
+    }
+    if k == 2 || k == 124 || k == 251 {
+        let nm = sy_param_name(fi, AstNodes[nid].e);
+        if nm.len() == 0 { return false; }
+        Out.str(nm);
+        return true;
+    }
+    if k == 43 {
+        sy_emit_struct_chain(fi, nid);
+        return true;
+    }
+    if k == 123 {
+        sy_emit_state_field(fi, nid);
+        return true;
+    }
+    if k == 6 {
+        Out.str("!(");
+        let ok = sy_emit_expr(fi, AstNodes[nid].a, depth + 1);
+        Out.str(")");
+        return ok;
+    }
+    if k == 32 {
+        Out.str("(-");
+        let ok = sy_emit_expr(fi, AstNodes[nid].a, depth + 1);
+        Out.str(")");
+        return ok;
+    }
+    if k == 250 {
+        return sy_emit_expr(fi, AstNodes[nid].a, depth + 1);
+    }
+    if k == 150 {
+        Out.str("None");
+        return true;
+    }
+    if k == 151 {
+        Out.str("Some(");
+        let ok = sy_emit_expr(fi, AstNodes[nid].a, depth + 1);
+        Out.str(")");
+        return ok;
+    }
+    if k == 190 {
+        Out.str("Ok(");
+        let ok = sy_emit_expr(fi, AstNodes[nid].a, depth + 1);
+        Out.str(")");
+        return ok;
+    }
+    if k == 191 {
+        Out.str("Err(");
+        let ok = sy_emit_expr(fi, AstNodes[nid].a, depth + 1);
+        Out.str(")");
+        return ok;
+    }
+    if k == 3 {
+        let ops = sy_op_str(AstNodes[nid].a);
+        if ops.len() == 0 { return false; }
+        if depth > 0 { Out.str("("); }
+        let ok1 = sy_emit_expr(fi, AstNodes[nid].b, depth + 1);
+        Out.str(" "); Out.str(ops); Out.str(" ");
+        let ok2 = sy_emit_expr(fi, AstNodes[nid].c, depth + 1);
+        if depth > 0 { Out.str(")"); }
+        return ok1 && ok2;
+    }
+    if k == 25 {
+        Out.str("if ");
+        let okc = sy_emit_expr(fi, AstNodes[nid].a, depth + 1);
+        Out.str(" { ");
+        let ok1 = sy_emit_expr(fi, AstNodes[nid].b, depth + 1);
+        Out.str(" } else { ");
+        let ok2 = sy_emit_expr(fi, AstNodes[nid].c, depth + 1);
+        Out.str(" }");
+        return okc && ok1 && ok2;
+    }
+    false
+}
+
+fn sy_expr_to_str(fi: u64, nid: u64) -> str
+    uses { State, Tokens, AstNodes, Params, Fns, Out }
+{
+    Out.reset();
+    if sy_emit_expr(fi, nid, 0) {
+        return Out.snapshot();
+    }
+    ""
+}
+
+// Compute canonical field path key (e.g. "ROOT", "ROOT_f0", "ROOT_f0_f1") of a result-rooted field access `nid`.
+fn sy_res_field_key_chain(nid: u64)
+    uses { AstNodes, Out }
+{
+    let mut cur = nid;
+    while cur != 0 {
+        if is_struct_type(AstNodes[cur].c) {
+            Out.str("_f");
+            Out.u64(AstNodes[cur].f);
+        }
+        cur = AstNodes[cur].b;
+    }
+}
+
+fn sy_res_field_key(nid: u64, res_slot: u64) -> str
+    uses { AstNodes, Out }
+{
+    let k = AstNodes[nid].kind;
+    if (k == 2 || k == 124 || k == 251) && AstNodes[nid].e == res_slot {
+        return "ROOT";
+    }
+    if (k == 43 || k == 123) && AstNodes[nid].e == res_slot {
+        Out.reset();
+        Out.str("ROOT");
+        if k == 43 || is_struct_type(AstNodes[nid].c) {
+            sy_res_field_key_chain(nid);
+        }
+        return Out.snapshot();
+    }
+    ""
+}
+
+// Search `Fns[fi].ens_head` for an equality `<key> == <rhs>` (where `<rhs>` does not use `res_slot`).
+fn sy_find_ens_eq_for_key(fi: u64, res_slot: u64, want_key: str) -> str
+    uses { State, Tokens, AstNodes, ListItems, Params, Fns, Out }
+{
+    let mut cur = Fns[fi].ens_head;
+    while cur != 0 {
+        let cl = ListItems[cur].node_id;
+        if AstNodes[cl].kind == 3 && AstNodes[cl].a == 60 {
+            let lb = AstNodes[cl].b;
+            let rc = AstNodes[cl].c;
+            if sy_res_field_key(lb, res_slot) == want_key && !sy_uses_slot(rc, res_slot, 0) {
+                let s = sy_expr_to_str(fi, rc);
+                if s.len() > 0 { return s; }
+            }
+            if sy_res_field_key(rc, res_slot) == want_key && !sy_uses_slot(lb, res_slot, 0) {
+                let s = sy_expr_to_str(fi, lb);
+                if s.len() > 0 { return s; }
+            }
+        }
+        cur = ListItems[cur].next;
+    }
+    ""
+}
+
+// Recursively synthesize a `struct` / `typestate` / scalar expression for `ty` at path `path_key`
+// from `ensures |r| { ... }` equalities!
+fn sy_synth_from_ens(fi: u64, res_slot: u64, ty: u64, path_key: str, depth: u64) -> str
+    uses { State, Tokens, AstNodes, ListItems, Params, Fns, Out }
+{
+    if depth > 4 { return ""; }
+
+    // 1. Direct equality at this exact path (handles scalar `r == e`, single-field typestate
+    //    `entry.seat == ticket.seat`, `Option` `r == Some(x)`, etc.!)
+    let direct = sy_find_ens_eq_for_key(fi, res_slot, path_key);
+
+    if is_state_type(ty) && !is_union_type(ty) {
+        let def = state_def(ty);
+        let fam = AstNodes[def].c;
+        let payload = AstNodes[def].d;
+        let mut sb = StrBuf.with_capacity(128);
+        sb.push_str("new ");
+        sb.push_str(sy_tok_text(AstNodes[fam].tok));
+        sb.push_str(".");
+        sb.push_str(sy_tok_text(AstNodes[def].tok));
+        sb.push_str(" { ");
+        if AstNodes[def].b == 1 {
+            let fname = sy_tok_text(Params[AstNodes[def].a].name_tok);
+            let fval = if direct.len() > 0 && !is_struct_type(payload) {
+                direct
+            } else {
+                sy_synth_from_ens(fi, res_slot, payload, path_key, depth + 1)
+            };
+            if fval.len() == 0 { return ""; }
+            sb.push_str(fname);
+            if fval != fname {
+                sb.push_str(": ");
+                sb.push_str(fval);
+            }
+        } else {
+            let head = AstNodes[def].a;
+            let cnt = AstNodes[def].b;
+            let mut i: u64 = 0;
+            while i < cnt {
+                if i > 0 { sb.push_str(", "); }
+                let fname = sy_tok_text(Params[head + i].name_tok);
+                let mut subk = StrBuf.with_capacity(path_key.len() + 8);
+                subk.push_str(path_key); subk.push_str("_f"); subk.push_u64(i);
+                let fval = sy_synth_from_ens(fi, res_slot, Params[head + i].ty, subk.as_str(), depth + 1);
+                if fval.len() == 0 { return ""; }
+                sb.push_str(fname);
+                if fval != fname {
+                    sb.push_str(": ");
+                    sb.push_str(fval);
+                }
+                i += 1;
+            }
+        }
+        sb.push_str(" }");
+        return sb.as_str();
+    }
+
+    if is_struct_type(ty) && AstNodes[struct_def(ty)].tok != 0 {
+        if direct.len() > 0 { return direct; }
+        let def = struct_def(ty);
+        let sname = sy_tok_text(AstNodes[def].tok);
+        let head = AstNodes[def].a;
+        let cnt = AstNodes[def].b;
+        let mut sb = StrBuf.with_capacity(128);
+        sb.push_str("new ");
+        sb.push_str(sname);
+        sb.push_str(" { ");
+        let mut i: u64 = 0;
+        while i < cnt {
+            if i > 0 { sb.push_str(", "); }
+            let fname = sy_tok_text(Params[head + i].name_tok);
+            let mut subk = StrBuf.with_capacity(path_key.len() + 8);
+            subk.push_str(path_key); subk.push_str("_f"); subk.push_u64(i);
+            let fval = sy_synth_from_ens(fi, res_slot, Params[head + i].ty, subk.as_str(), depth + 1);
+            if fval.len() == 0 { return ""; }
+            sb.push_str(fname);
+            if fval != fname {
+                sb.push_str(": ");
+                sb.push_str(fval);
+            }
+            i += 1;
+        }
+        sb.push_str(" }");
+        return sb.as_str();
+    }
+
+    if direct.len() > 0 {
+        return direct;
+    }
+
+    // 2. Piecewise conditional in `ensures`: `if cond { r == e1 } else { r == e2 }`!
+    if path_key == "ROOT" {
+        let mut cur = Fns[fi].ens_head;
+        while cur != 0 {
+            let cl = ListItems[cur].node_id;
+            if AstNodes[cl].kind == 25 {
+                let cond_s = sy_expr_to_str(fi, AstNodes[cl].a);
+                let tb = AstNodes[cl].b;
+                let eb = AstNodes[cl].c;
+                let mut e1 = "";
+                let mut e2 = "";
+                if AstNodes[tb].kind == 3 && AstNodes[tb].a == 60 {
+                    if sy_res_field_key(AstNodes[tb].b, res_slot) == "ROOT" && !sy_uses_slot(AstNodes[tb].c, res_slot, 0) {
+                        e1 = sy_expr_to_str(fi, AstNodes[tb].c);
+                    } else if sy_res_field_key(AstNodes[tb].c, res_slot) == "ROOT" && !sy_uses_slot(AstNodes[tb].b, res_slot, 0) {
+                        e1 = sy_expr_to_str(fi, AstNodes[tb].b);
+                    }
+                }
+                if AstNodes[eb].kind == 3 && AstNodes[eb].a == 60 {
+                    if sy_res_field_key(AstNodes[eb].b, res_slot) == "ROOT" && !sy_uses_slot(AstNodes[eb].c, res_slot, 0) {
+                        e2 = sy_expr_to_str(fi, AstNodes[eb].c);
+                    } else if sy_res_field_key(AstNodes[eb].c, res_slot) == "ROOT" && !sy_uses_slot(AstNodes[eb].b, res_slot, 0) {
+                        e2 = sy_expr_to_str(fi, AstNodes[eb].b);
+                    }
+                }
+                if cond_s.len() > 0 && e1.len() > 0 && e2.len() > 0 {
+                    let mut sb = StrBuf.with_capacity(cond_s.len() + e1.len() + e2.len() + 24);
+                    sb.push_str("if "); sb.push_str(cond_s);
+                    sb.push_str(" { "); sb.push_str(e1);
+                    sb.push_str(" } else { "); sb.push_str(e2); sb.push_str(" }");
+                    return sb.as_str();
+                }
+            }
+            cur = ListItems[cur].next;
+        }
+    }
+    ""
+}
+
+fn sy_collect_consts(nid: u64, mut out_c: Vec<u64>, depth: u64)
+    uses { AstNodes }
+{
+    if nid == 0 || depth > 24 || out_c.len() >= 12 { return; }
+    let k = AstNodes[nid].kind;
+    if k == 1 {
+        let v = AstNodes[nid].a;
+        if v <= 10000 {
+            let mut i: u64 = 0;
+            let mut has = false;
+            while i < out_c.len() { if out_c[i] == v { has = true; break; } i += 1; }
+            if !has { out_c.push(v); }
+        }
+        return;
+    }
+    if k == 3 {
+        sy_collect_consts(AstNodes[nid].b, mut out_c, depth + 1);
+        sy_collect_consts(AstNodes[nid].c, mut out_c, depth + 1);
+        return;
+    }
+    if k == 6 || k == 32 || k == 151 || k == 190 || k == 191 || k == 250 {
+        sy_collect_consts(AstNodes[nid].a, mut out_c, depth + 1);
+        return;
+    }
+    if k == 25 {
+        sy_collect_consts(AstNodes[nid].a, mut out_c, depth + 1);
+        sy_collect_consts(AstNodes[nid].b, mut out_c, depth + 1);
+        sy_collect_consts(AstNodes[nid].c, mut out_c, depth + 1);
+    }
+}
+
+fn sy_test_candidate(
+    entry_path: str, hole_id: str, mod_path: str, orig_mod_src: str,
+    fn_name: str, old_sh: str, cand: str, allow_partial: bool
+) -> bool
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
+{
+    if cand.len() == 0 { return false; }
+    let mut err_out: Vec<u64> = [0];
+    let mut tfi_out: Vec<u64> = [0];
+    let patched = tool_plan_edit_loaded(entry_path, "fill_hole", hole_id, cand, "", mut err_out, mut tfi_out);
+    if err_out[0] != 0 { return false; }
+    vfs_put(mod_path, patched);
+    let chk = if allow_partial {
+        tool_verify_fn_vfs_fast(entry_path, fn_name)
+    } else {
+        tool_check_vfs_fast(entry_path)
+    };
+    let ok = tool_json_get_str(chk, "status") == "ok";
+    if !ok {
+        vfs_put(mod_path, orig_mod_src);
+        return false;
+    }
+    // Leave patched content in VFS on success; caller checks SpecHash lock!
+    true
+}
+
+// Synthesize and formally verify a target typed hole `?hole` directly on live `VfsOverlay` + warm AST!
+// Returns JSON with `status: "synthesized" | "unsynthesized" | "error"`.
+pub fn tool_synth_loaded(entry_path: str, target_hole: str, write_back: bool, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
+{
+    let want = sy_strip_q(target_hole);
+    let mut hnid: u64 = 1;
+    let mut found_h: u64 = 0;
+    let mut total_holes: u64 = 0;
+    while hnid < AstNodes.len() {
+        if AstNodes[hnid].kind == 283 {
+            total_holes += 1;
+            if found_h == 0 {
+                let mut hid = "_";
+                if AstNodes[hnid].a != 0 { hid = sy_tok_text(AstNodes[hnid].a); }
+                if want.len() == 0 || want == "_" || hid == want {
+                    found_h = hnid;
+                }
+            }
+        }
+        hnid += 1;
+    }
+    if found_h == 0 {
+        return "{\"schema\":\"axiom.synth.v1\",\"status\":\"error\",\"code\":\"HOLE_NOT_FOUND\",\"verified\":false,\"written\":false}\n";
+    }
+
+    let fi = AstNodes[found_h].c;
+    let hty = AstNodes[found_h].ty;
+    let hole_id = if AstNodes[found_h].a != 0 { sy_tok_text(AstNodes[found_h].a) } else { "_" };
+    let fn_name = sy_tok_text(Fns[fi].name_tok);
+    let old_sh = graph_spec_hash(fi);
+    let mod_path = LoadedMods[Fns[fi].module_id].path;
+    let ov_cur = vfs_lookup(mod_path);
+    let orig_mod = if ov_cur.is_some() { ov_cur.unwrap_or("") } else { Io.read_file(mod_path).unwrap_or("") };
+    let allow_partial = total_holes > 1;
+
+    // Collect in-scope variable token indices matching `hty`.
+    let mut match_vars: Vec<u64> = [];
+    let mut sc = AstNodes[found_h].b;
+    while sc != 0 && match_vars.len() < 6 {
+        let sy = ListItems[sc].node_id;
+        if SymTab[sy].ty == hty {
+            match_vars.push(SymTab[sy].name_tok);
+        }
+        sc = ListItems[sc].next;
+    }
+
+    // Collect small constants from function contracts + called callee contracts (for delta synthesis!).
+    let mut consts: Vec<u64> = [0, 1, 2, 3];
+    let mut rc = Fns[fi].req_head;
+    while rc != 0 { sy_collect_consts(ListItems[rc].node_id, mut consts, 0); rc = ListItems[rc].next; }
+    let mut ec = Fns[fi].ens_head;
+    while ec != 0 { sy_collect_consts(ListItems[ec].node_id, mut consts, 0); ec = ListItems[ec].next; }
+    let mut fn_scan = Fns[fi].first_node;
+    while fn_scan < Fns[fi].last_node {
+        if AstNodes[fn_scan].kind == 4 && AstNodes[fn_scan].e < Fns.len() {
+            let mut cec = Fns[AstNodes[fn_scan].e].ens_head;
+            while cec != 0 { sy_collect_consts(ListItems[cec].node_id, mut consts, 0); cec = ListItems[cec].next; }
+        }
+        fn_scan += 1;
+    }
+    // Add pairwise positive differences `|c1 - c2|` among contract constants (solves `inc2(n) + ?delta` -> `3`!).
+    let base_clen = consts.len();
+    let mut ci: u64 = 0;
+    while ci < base_clen && consts.len() < 20 {
+        let mut cj = ci + 1;
+        while cj < base_clen && consts.len() < 20 {
+            let d = if consts[ci] >= consts[cj] { consts[ci] - consts[cj] } else { consts[cj] - consts[ci] };
+            let mut has_d = false;
+            let mut ck: u64 = 0;
+            while ck < consts.len() { if consts[ck] == d { has_d = true; break; } ck += 1; }
+            if !has_d { consts.push(d); }
+            cj += 1;
+        }
+        ci += 1;
+    }
+
+    let mut tried: u64 = 0;
+    let mut won = false;
+    let mut won_code = "";
+    let mut strategy = "NONE";
+
+    // ---- TIER A: Deterministic Contract-Directed Synthesis (< 2 ms, 0 search!) ----
+    if Fns[fi].ens_head != 0 && Fns[fi].ens_tok != 0 && hty == Fns[fi].ret {
+        let res_slot = Fns[fi].param_count;
+        let cand_a = sy_synth_from_ens(fi, res_slot, hty, "ROOT", 0);
+        if cand_a.len() > 0 {
+            tried += 1;
+            if sy_test_candidate(entry_path, hole_id, mod_path, orig_mod, fn_name, old_sh, cand_a, allow_partial) {
+                won = true;
+                won_code = cand_a;
+                strategy = "CONTRACT_DIRECT";
+            }
+        }
+    }
+
+    // ---- TIER B: Sub-Millisecond CEGIS Enumeration (when Tier A didn't directly match) ----
+    if !won && hty == 3 {
+        // Bool hole templates
+        let mut bi: u64 = 0;
+        while bi < 2 && !won {
+            let bc = if bi == 0 { "true" } else { "false" };
+            tried += 1;
+            if sy_test_candidate(entry_path, hole_id, mod_path, orig_mod, fn_name, old_sh, bc, allow_partial) {
+                won = true; won_code = bc; strategy = "CEGIS_ENUM";
+            }
+            bi += 1;
+        }
+        let mut vi: u64 = 0;
+        while vi < match_vars.len() && !won {
+            let vn = sy_tok_text(match_vars[vi]);
+            tried += 1;
+            if sy_test_candidate(entry_path, hole_id, mod_path, orig_mod, fn_name, old_sh, vn, allow_partial) {
+                won = true; won_code = vn; strategy = "CEGIS_ENUM";
+            }
+            if !won {
+                let mut nb = StrBuf.with_capacity(vn.len() + 2);
+                nb.push_str("!"); nb.push_str(vn);
+                tried += 1;
+                if sy_test_candidate(entry_path, hole_id, mod_path, orig_mod, fn_name, old_sh, nb.as_str(), allow_partial) {
+                    won = true; won_code = nb.as_str(); strategy = "CEGIS_ENUM";
+                }
+            }
+            vi += 1;
+        }
+    }
+
+    if !won && (hty == 2 || hty == 7) {
+        // 1. In-scope matching variables
+        let mut vi: u64 = 0;
+        while vi < match_vars.len() && !won {
+            let vn = sy_tok_text(match_vars[vi]);
+            tried += 1;
+            if sy_test_candidate(entry_path, hole_id, mod_path, orig_mod, fn_name, old_sh, vn, allow_partial) {
+                won = true; won_code = vn; strategy = "CEGIS_ENUM";
+            }
+            vi += 1;
+        }
+        // 2. Contract constants & pairwise differences (`0, 1, 2, 3, ..., |c1-c2|`)
+        let mut k_i: u64 = 0;
+        while k_i < consts.len() && !won {
+            let mut csb = StrBuf.with_capacity(24);
+            csb.push_u64(consts[k_i]);
+            let cs = csb.as_str();
+            tried += 1;
+            if sy_test_candidate(entry_path, hole_id, mod_path, orig_mod, fn_name, old_sh, cs, allow_partial) {
+                won = true; won_code = cs; strategy = "CEGIS_ENUM";
+            }
+            k_i += 1;
+        }
+        // 3. Single-var + constant / scaling (`v + c`, `v - c`, `v * 2`, `if v >= 0 { v } else { -v }`)
+        vi = 0;
+        while vi < match_vars.len() && !won {
+            let vn = sy_tok_text(match_vars[vi]);
+            if hty == 7 {
+                let mut ab = StrBuf.with_capacity(vn.len() * 3 + 32);
+                ab.push_str("if "); ab.push_str(vn); ab.push_str(" >= 0 { "); ab.push_str(vn); ab.push_str(" } else { -"); ab.push_str(vn); ab.push_str(" }");
+                tried += 1;
+                if sy_test_candidate(entry_path, hole_id, mod_path, orig_mod, fn_name, old_sh, ab.as_str(), allow_partial) {
+                    won = true; won_code = ab.as_str(); strategy = "CEGIS_ENUM"; break;
+                }
+            }
+            let mut m2 = StrBuf.with_capacity(vn.len() + 8);
+            m2.push_str(vn); m2.push_str(" * 2");
+            tried += 1;
+            if sy_test_candidate(entry_path, hole_id, mod_path, orig_mod, fn_name, old_sh, m2.as_str(), allow_partial) {
+                won = true; won_code = m2.as_str(); strategy = "CEGIS_ENUM"; break;
+            }
+            let mut cj: u64 = 1;
+            while cj < consts.len() && cj < 8 && !won {
+                if consts[cj] > 0 {
+                    let mut pb = StrBuf.with_capacity(vn.len() + 16);
+                    pb.push_str(vn); pb.push_str(" + "); pb.push_u64(consts[cj]);
+                    tried += 1;
+                    if sy_test_candidate(entry_path, hole_id, mod_path, orig_mod, fn_name, old_sh, pb.as_str(), allow_partial) {
+                        won = true; won_code = pb.as_str(); strategy = "CEGIS_ENUM"; break;
+                    }
+                    let mut mb = StrBuf.with_capacity(vn.len() + 16);
+                    mb.push_str(vn); mb.push_str(" - "); mb.push_u64(consts[cj]);
+                    tried += 1;
+                    if sy_test_candidate(entry_path, hole_id, mod_path, orig_mod, fn_name, old_sh, mb.as_str(), allow_partial) {
+                        won = true; won_code = mb.as_str(); strategy = "CEGIS_ENUM"; break;
+                    }
+                }
+                cj += 1;
+            }
+            vi += 1;
+        }
+        // 4. Two-variable binary & ITE templates (`a+b`, `a-b`, `max`, `min`, `sat_sub`, `abs_diff`, `clamp_sub`)
+        vi = 0;
+        while vi < match_vars.len() && !won {
+            let va = sy_tok_text(match_vars[vi]);
+            let mut vj = vi + 1;
+            while vj < match_vars.len() && !won {
+                let vb = sy_tok_text(match_vars[vj]);
+                let mut t_idx: u64 = 0;
+                while t_idx < 10 && !won {
+                    let mut tb = StrBuf.with_capacity(va.len() * 3 + vb.len() * 3 + 48);
+                    if t_idx == 0 { tb.push_str(va); tb.push_str(" + "); tb.push_str(vb); }
+                    else if t_idx == 1 { tb.push_str(va); tb.push_str(" - "); tb.push_str(vb); }
+                    else if t_idx == 2 { tb.push_str(vb); tb.push_str(" - "); tb.push_str(va); }
+                    else if t_idx == 3 { tb.push_str("if "); tb.push_str(va); tb.push_str(" >= "); tb.push_str(vb); tb.push_str(" { "); tb.push_str(va); tb.push_str(" } else { "); tb.push_str(vb); tb.push_str(" }"); }
+                    else if t_idx == 4 { tb.push_str("if "); tb.push_str(va); tb.push_str(" <= "); tb.push_str(vb); tb.push_str(" { "); tb.push_str(va); tb.push_str(" } else { "); tb.push_str(vb); tb.push_str(" }"); }
+                    else if t_idx == 5 { tb.push_str("if "); tb.push_str(va); tb.push_str(" >= "); tb.push_str(vb); tb.push_str(" { "); tb.push_str(va); tb.push_str(" - "); tb.push_str(vb); tb.push_str(" } else { 0 }"); }
+                    else if t_idx == 6 { tb.push_str("if "); tb.push_str(va); tb.push_str(" >= "); tb.push_str(vb); tb.push_str(" { "); tb.push_str(va); tb.push_str(" - "); tb.push_str(vb); tb.push_str(" } else { "); tb.push_str(vb); tb.push_str(" - "); tb.push_str(va); tb.push_str(" }"); }
+                    else if t_idx == 7 { tb.push_str("if "); tb.push_str(vb); tb.push_str(" <= "); tb.push_str(va); tb.push_str(" { "); tb.push_str(va); tb.push_str(" - "); tb.push_str(vb); tb.push_str(" } else { "); tb.push_str(va); tb.push_str(" }"); }
+                    else if t_idx == 8 { tb.push_str("if "); tb.push_str(va); tb.push_str(" <= "); tb.push_str(vb); tb.push_str(" { "); tb.push_str(vb); tb.push_str(" - "); tb.push_str(va); tb.push_str(" } else { "); tb.push_str(vb); tb.push_str(" }"); }
+                    else { tb.push_str(va); tb.push_str(" * "); tb.push_str(vb); }
+                    tried += 1;
+                    if sy_test_candidate(entry_path, hole_id, mod_path, orig_mod, fn_name, old_sh, tb.as_str(), allow_partial) {
+                        won = true; won_code = tb.as_str(); strategy = "CEGIS_ENUM"; break;
+                    }
+                    t_idx += 1;
+                }
+                vj += 1;
+            }
+            vi += 1;
+        }
+    }
+
+    let mut written = false;
+    let mut new_ih = "";
+    if won {
+        let patched_now = vfs_lookup(mod_path).unwrap_or("");
+        // Enforce Spec Vault invariant BEFORE any write-back!
+        tool_load_and_parse(entry_path);
+        State[0].code = 3;
+        check_all();
+        graph_build_all(false);
+        let mut spec_ok = false;
+        let mut nfi: u64 = 0;
+        while nfi < concrete_count() {
+            if sy_tok_text(Fns[nfi].name_tok) == fn_name {
+                if graph_spec_hash(nfi) == old_sh {
+                    spec_ok = true;
+                    new_ih = graph_impl_hash(nfi);
+                }
+                break;
+            }
+            nfi += 1;
+        }
+        if !spec_ok {
+            vfs_put(mod_path, orig_mod);
+            won = false;
+            won_code = "";
+            strategy = "SPEC_VIOLATION_ABORTED";
+        } else if write_back && patched_now.len() > 0 {
+            written = sys_write_file(mod_path, patched_now);
+        }
+    }
+
+    let mut sb = StrBuf.with_capacity(512);
+    sb.push_str("{\"schema\":\"axiom.synth.v1\",\"status\":\"");
+    if won { sb.push_str("synthesized"); } else { sb.push_str("unsynthesized"); }
+    sb.push_str("\",\"strategy\":\"");
+    sb.push_str(strategy);
+    sb.push_str("\",\"hole\":\"?");
+    sb.push_str(tool_json_escape(hole_id));
+    sb.push_str("\",\"fn\":\"");
+    sb.push_str(tool_json_escape(fn_name));
+    sb.push_str("\",\"file\":\"");
+    sb.push_str(tool_json_escape(mod_path));
+    sb.push_str("\",\"code\":\"");
+    sb.push_str(tool_json_escape(won_code));
+    sb.push_str("\",\"candidates_tried\":");
+    sb.push_u64(tried);
+    sb.push_str(",\"verified\":");
+    if won { sb.push_str("true"); } else { sb.push_str("false"); }
+    sb.push_str(",\"written\":");
+    if written { sb.push_str("true"); } else { sb.push_str("false"); }
+    sb.push_str(",\"spec_hash\":\"");
+    sb.push_str(old_sh);
+    sb.push_str("\",\"new_impl_hash\":\"");
+    sb.push_str(new_ih);
+    sb.push_str("\"}\n");
+    if json_mode {
+        return sb.as_str();
+    }
+    sb.as_str()
+}
+
+pub fn tool_synth(entry_path: str, target_hole: str, write_back: bool, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
+{
+    cache_init(true);
+    vfs_clear();
+    tool_load_and_parse(entry_path);
+    State[0].code = 3;
+    check_all();
+    graph_build_all(false);
+    let res = tool_synth_loaded(entry_path, target_hole, write_back, json_mode);
+    vfs_clear();
+    res
+}

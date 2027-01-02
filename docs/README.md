@@ -32,10 +32,10 @@ Inspect any module's API doc comments directly via `./axiom doc stdlib/<module>.
 
 ## Work with AI agents & verification
 
-- [Post-Text Agent Substrate](post-text-substrate.md): dual-tier `SpecHash × ImplHash × WitnessHash` semantic graph (`./axiom graph`, `./axiom audit`), anti-spec-hacking distinguishing traces (`./axiom spec-audit`), contract-only Hole Capsules (`./axiom capsule`), VFS-overlay Spec-Vault `apply` / `propose-spec`, multi-agent transactional `./axiom session`, 5-tool `./axiom mcp --v2`, and the millisecond RLVR gym ([sdk/axiom_rlvr.py](../sdk/axiom_rlvr.py)).
+- [Post-Text Agent Substrate](post-text-substrate.md): dual-tier `SpecHash × ImplHash × WitnessHash` hierarchical semantic graph (`./axiom graph`, `./axiom audit`, `./axiom verify-witness`), 16-var zero-Z3 structured distinguishing-trace audit (`./axiom spec-audit`), schema-complete `HoleCapsule v2` (`./axiom capsule`), zero-LLM symbolic hole synthesizer (`./axiom synth`), VFS-overlay Spec-Vault `apply` / `propose-spec`, sub-ms CoW `fork()`+pipe transactional `./axiom session` (with `checkpoint`/`revert`), 5-tool `./axiom mcp --v2`, RLVR gym ([sdk/axiom_rlvr.py](../sdk/axiom_rlvr.py)), and Hybrid Treefinement search ([sdk/axiom_search.py](../sdk/axiom_search.py)).
 - [AI Tools & MCP](ai-tools.md): language-specific pitfalls, structured JSON diagnostics, and MCP server usage.
 - [Agent Primer](primer.md): compact language summary (also emitted by `./axiom primer`).
-- Benchmarks: native performance ([benchmarks/run_bench.sh](../benchmarks/run_bench.sh)), Track-C AI self-healing ([benchmarks/run_ai_bench.py](../benchmarks/run_ai_bench.py)), and Track-D Post-Text & LLM A/B evaluation ([benchmarks/run_llm_eval.py](../benchmarks/run_llm_eval.py)).
+- Benchmarks: native performance ([benchmarks/run_bench.sh](../benchmarks/run_bench.sh)), Track-C AI self-healing ([benchmarks/run_ai_bench.py](../benchmarks/run_ai_bench.py)), Track-D Post-Text & LLM A/B ([benchmarks/run_llm_eval.py](../benchmarks/run_llm_eval.py)), and Track-E Active Synthesis & Substrate v2 ([benchmarks/run_track_e.py](../benchmarks/run_track_e.py)).
 
 ## Compiler & project background
 
@@ -51,4 +51,5 @@ make build
 make test-fast
 python3 benchmarks/run_ai_bench.py
 python3 benchmarks/run_llm_eval.py
+python3 benchmarks/run_track_e.py
 ```

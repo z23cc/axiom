@@ -26,7 +26,7 @@ sh bootstrap/check.sh "$PWD/target/bootstrap/axiomc-native"
 
 ### Pure Self-Hosting Architecture (`boot_rt.ax`, `boot_smt.ax`, `--exe-arm64`, `--exe-x86_64`)
 
-The self-hosting compiler (`axiomc_self.ax`, 28 modules) compiles
+The self-hosting compiler (`axiomc_self.ax`, 29 modules, including `boot_graph.ax`, `boot_spec_audit.ax`, `boot_synth.ax`, and `boot_session.ax`) compiles
 itself and the full language—including **100% (18/18) of the standard library**
 (`std_bytes`, `std_codec`, `std_collections`, `std_compact`, `std_crypto`, `std_ffi`, `std_gguf`,
 `std_http`, `std_json`, `std_json_value`, `std_kv`, `std_math` with all 18 pure
@@ -57,7 +57,7 @@ and zero external `z3`** on Stage 1–3:
   Darwin arm64, Linux x86_64, Linux arm64, and Windows x86_64 PE32+.
 - **Built-in Pure-Axiom Multi-Variable SMT Solver (`boot_smt.ax`)**:
   Sound decision procedure for quantifier-free Boolean + multi-variable linear integer
-  arithmetic (up to 8 Int vars, 8 Bool vars, `ite`, constant multiplication, `Option<Int>`,
+  arithmetic (up to 16 Int vars, 16 Bool vars, `ite`, constant multiplication, ADT records, `Option<Int>`,
   and `define-fun` expansion) using exact 128-bit signed arithmetic, Boolean constant folding,
   unit-equality substitution, Fourier-Motzkin elimination with GCD floor tightening, early
   conflict pruning, and AST-verified concrete integer model extraction. Proves all 8 compiler

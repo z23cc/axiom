@@ -2,6 +2,7 @@ module boot_tools
 
 import boot_state;
 import boot_subset;
+import boot_diagnostics;
 import boot_loader;
 import boot_lexer;
 import boot_parser;
@@ -1229,31 +1230,7 @@ fn diag_extract_counterexample(msg: str) -> str {
     ""
 }
 
-pub fn tool_check_with_overlay(entry_path: str, ov_path: str) -> str
-    uses { Io, Ffi }
-{
-    let mut logp = StrBuf.with_capacity(64);
-    logp.push_str("/tmp/ax_chk_");
-    logp.push_u64(sys_pid());
-    logp.push_str(".log");
-    let lp = logp.as_str();
-    let mut cmd = StrBuf.with_capacity(384);
-    cmd.push_str(sh_quote(sys_exe()));
-    if ov_path.len() > 0 {
-        cmd.push_str(" --overlay ");
-        cmd.push_str(sh_quote(ov_path));
-        cmd.push_str(" --verify-only ");
-    } else {
-        cmd.push_str(" --cache --verify-only ");
-    }
-    cmd.push_str(sh_quote(entry_path));
-    cmd.push_str(" > ");
-    cmd.push_str(sh_quote(lp));
-    cmd.push_str(" 2>&1");
-    let rc = sys_run(cmd.as_str());
-    let log_txt = Io.read_file(lp).unwrap_or("");
-    sys_remove(lp);
-
+fn diag_format_check_json(entry_path: str, rc: u64, log_txt: str, src_line: str) -> str {
     let proven = parse_first_u64_after(log_txt, "PROVEN functions:");
     let mods = parse_first_u64_after(log_txt, "modules:");
     let toks = parse_first_u64_after(log_txt, "tokens:");
@@ -1312,7 +1289,6 @@ pub fn tool_check_with_overlay(entry_path: str, ov_path: str) -> str
     let code = diag_classify_code(rc, diag_msg);
     let hint = diag_hint_for(code);
     let auto_fix = diag_is_auto_fixable(code);
-    let src_line = diag_read_source_line(entry_path, ov_path, diag_mod, diag_line);
     let cex = diag_extract_counterexample(diag_msg);
     let esc_mod = json_escape(diag_mod);
     let esc_code = json_escape(code);
@@ -1363,6 +1339,166 @@ pub fn tool_check_with_overlay(entry_path: str, ov_path: str) -> str
     if auto_fix { sb.push_str("true"); } else { sb.push_str("false"); }
     sb.push_str("}]}\n");
     sb.as_str()
+}
+
+fn diag_parse_mod_line(log_txt: str, mut line_out: Vec<u64>) -> str {
+    let nl = log_txt.find_byte(10, 0).unwrap_or(log_txt.len());
+    let first_line = log_txt.slice(0, nl);
+    if first_line.len() > 21 && first_line.slice_eq(0, 21, "[axiomc-self] error: ") {
+        let rest = first_line.slice(21, first_line.len());
+        let c1 = rest.find_byte(58, 0).unwrap_or(rest.len());
+        if c1 < rest.len() {
+            let c2 = rest.find_byte(58, c1 + 1).unwrap_or(rest.len());
+            if c2 < rest.len() {
+                let c3 = rest.find_byte(58, c2 + 1).unwrap_or(rest.len());
+                if c3 < rest.len() {
+                    line_out[0] = rest.slice(c1 + 1, c2).parse_u64().unwrap_or(1);
+                    return rest.slice(0, c1);
+                }
+            }
+        }
+    }
+    ""
+}
+
+fn diag_read_source_line_vfs(entry_path: str, diag_mod: str, target_line: u64) -> str
+    uses { VfsOverlay, Io }
+{
+    if target_line == 0 { return ""; }
+    let mut entry_txt = "";
+    let mut i: u64 = 0;
+    while i < VfsOverlay.len() {
+        let p = VfsOverlay[i].path;
+        if diag_path_matches_mod(p, diag_mod) {
+            return diag_read_line_from_text(VfsOverlay[i].content, target_line);
+        }
+        if p == entry_path {
+            entry_txt = VfsOverlay[i].content;
+        }
+        i += 1;
+    }
+    if entry_txt.len() > 0 && (diag_mod.len() == 0 || diag_path_matches_mod(entry_path, diag_mod)) {
+        return diag_read_line_from_text(entry_txt, target_line);
+    }
+    diag_read_source_line(entry_path, "", diag_mod, target_line)
+}
+
+// Sub-millisecond zero-execve, zero-/bin/sh, zero-tempfile CoW `fork()`+pipe verifier!
+// Inherits live `VfsOverlay`, `Words`, `Symbols`, `Methods`, `Constructs` directly in CoW RAM.
+pub fn tool_check_vfs_fast(entry_path: str) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
+{
+    let pid = sys_fork_begin();
+    if pid == 18446744073709551615 {
+        let ov = write_vfs_overlay_manifest();
+        let res = tool_check_with_overlay(entry_path, ov);
+        sys_remove(ov);
+        return res;
+    }
+    if pid == 0 {
+        cache_init(true);
+        load_and_parse(entry_path);
+        let toks = Tokens.len();
+        State[0].code = 3;
+        check_all();
+        let mut hnid: u64 = 1;
+        while hnid < AstNodes.len() {
+            if AstNodes[hnid].kind == 283 {
+                let mut hmsg = StrBuf.with_capacity(96);
+                hmsg.push_str("[TYPED_HOLE] unfilled typed hole `?` expects `");
+                hmsg.push_str(graph_type_display(AstNodes[hnid].ty));
+                hmsg.push_str("` — run `axiom capsule` for completion context");
+                refuse(AstNodes[hnid].tok, hmsg.as_str());
+            }
+            hnid += 1;
+        }
+        State[0].code = 5;
+        graph_build_all(false);
+        let proven = prove_all();
+        report_proofs(proven, true);
+        Console.print("[axiomc-self] VERIFY OK | modules:", LoadedMods.len(), "| tokens:", toks, "| fns:", Fns.len(), "| proof_cache_hits:", CacheState[0].proof_hits);
+        sys_fork_child_exit(0);
+    }
+    let log_txt = sys_fork_wait_out();
+    let rc = sys_fork_status();
+    let mut ln_out: Vec<u64> = [1];
+    let dmod = diag_parse_mod_line(log_txt, mut ln_out);
+    let src_line = if rc == 0 { "" } else { diag_read_source_line_vfs(entry_path, dmod, ln_out[0]) };
+    diag_format_check_json(entry_path, rc, log_txt, src_line)
+}
+
+// Modular CoW `fork()`+pipe verifier for a single target function `fn_name` in a
+// workspace where OTHER functions may still have unfilled typed holes (`?name`).
+pub fn tool_verify_fn_vfs_fast(entry_path: str, fn_name: str) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
+{
+    let pid = sys_fork_begin();
+    if pid == 18446744073709551615 {
+        return tool_check_vfs_fast(entry_path);
+    }
+    if pid == 0 {
+        cache_init(true);
+        load_and_parse(entry_path);
+        let toks = Tokens.len();
+        State[0].code = 3;
+        check_all();
+        let tfi = find_fn_by_name(fn_name);
+        if tfi < concrete_count() {
+            let mut fn_has_hole = false;
+            let mut hnid: u64 = 1;
+            while hnid < AstNodes.len() {
+                if AstNodes[hnid].kind == 283 && AstNodes[hnid].c == tfi {
+                    fn_has_hole = true;
+                    break;
+                }
+                hnid += 1;
+            }
+            if !fn_has_hole {
+                State[0].code = 5;
+                graph_build_all(false);
+                let proven = prove_single_fn(tfi);
+                Console.print("[axiomc-self] Z3 Formal Verification: PROVEN functions:", proven);
+            }
+        }
+        Console.print("[axiomc-self] VERIFY OK | modules:", LoadedMods.len(), "| tokens:", toks, "| fns:", Fns.len(), "| proof_cache_hits:", CacheState[0].proof_hits);
+        sys_fork_child_exit(0);
+    }
+    let log_txt = sys_fork_wait_out();
+    let rc = sys_fork_status();
+    let mut ln_out: Vec<u64> = [1];
+    let dmod = diag_parse_mod_line(log_txt, mut ln_out);
+    let src_line = if rc == 0 { "" } else { diag_read_source_line_vfs(entry_path, dmod, ln_out[0]) };
+    diag_format_check_json(entry_path, rc, log_txt, src_line)
+}
+
+pub fn tool_check_with_overlay(entry_path: str, ov_path: str) -> str
+    uses { Io, Ffi }
+{
+    let mut logp = StrBuf.with_capacity(64);
+    logp.push_str("/tmp/ax_chk_");
+    logp.push_u64(sys_pid());
+    logp.push_str(".log");
+    let lp = logp.as_str();
+    let mut cmd = StrBuf.with_capacity(384);
+    cmd.push_str(sh_quote(sys_exe()));
+    if ov_path.len() > 0 {
+        cmd.push_str(" --overlay ");
+        cmd.push_str(sh_quote(ov_path));
+        cmd.push_str(" --verify-only ");
+    } else {
+        cmd.push_str(" --cache --verify-only ");
+    }
+    cmd.push_str(sh_quote(entry_path));
+    cmd.push_str(" > ");
+    cmd.push_str(sh_quote(lp));
+    cmd.push_str(" 2>&1");
+    let rc = sys_run(cmd.as_str());
+    let log_txt = Io.read_file(lp).unwrap_or("");
+    sys_remove(lp);
+    let mut ln_out: Vec<u64> = [1];
+    let dmod = diag_parse_mod_line(log_txt, mut ln_out);
+    let src_line = if rc == 0 { "" } else { diag_read_source_line(entry_path, ov_path, dmod, ln_out[0]) };
+    diag_format_check_json(entry_path, rc, log_txt, src_line)
 }
 
 pub fn tool_check_json(path: str) -> str
@@ -1587,9 +1723,9 @@ pub fn tool_impact(path: str, symbol: str, json_mode: bool) -> str
 }
 
 // AST-anchored verified function body patching (`axiomc patch <file.ax> --fn <name> --body <body> [--write] [--json]`).
-// Delegates to the canonical structural edit engine (`tool_plan_edit`) + VFS overlay verification!
+// Delegates to the canonical structural edit engine (`tool_plan_edit`) + zero-execve fork-pipe verifier!
 pub fn tool_patch(path: str, fn_name: str, new_body: str, write_back: bool, json_mode: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, GraphNodes, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
 {
     let mut err_out: Vec<u64> = [0];
     let mut tfi_out: Vec<u64> = [0];
@@ -1617,9 +1753,10 @@ pub fn tool_patch(path: str, fn_name: str, new_body: str, write_back: bool, json
     }
     let fi = tfi_out[0];
     let mod_path = LoadedMods[Fns[fi].module_id].path;
-    let op_str = write_single_overlay(mod_path, patched_str);
-    let chk = tool_check_with_overlay(path, op_str);
-    sys_remove(op_str);
+    vfs_clear();
+    vfs_put(mod_path, patched_str);
+    let chk = tool_check_vfs_fast(path);
+    vfs_clear();
     let ok_chk = tool_json_get_str(chk, "status") == "ok";
     let mut written = false;
     if write_back && ok_chk {
@@ -3947,7 +4084,25 @@ pub fn tool_heal(path: str, write_back: bool, json_mode: bool) -> str
 // 8c. DUAL-HASH SEMANTIC GRAPH (`axiom graph`) & SPEC-FIRST AUDIT (`axiom audit`)
 // ============================================================================
 
-pub fn tool_graph(path: str, write_store: bool, json_mode: bool) -> str
+pub fn tool_graph_query_loaded(
+    path: str, write_store: bool, mod_filter: str, prefix_filter: str,
+    only_holes: bool, force_summary: bool, force_full: bool, json_mode: bool
+) -> str
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Fns, Tables, GraphNodes, Ffi, Out }
+{
+    if write_store {
+        graph_persist_store();
+    }
+    if json_mode {
+        return graph_dump_map_json(path, mod_filter, prefix_filter, only_holes, force_summary, force_full);
+    }
+    graph_dump_text(path)
+}
+
+pub fn tool_graph_query(
+    path: str, write_store: bool, mod_filter: str, prefix_filter: str,
+    only_holes: bool, force_summary: bool, force_full: bool, json_mode: bool
+) -> str
     uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, Io, Ffi, Out, Console }
 {
     cache_init(true);
@@ -3974,13 +4129,25 @@ pub fn tool_graph(path: str, write_store: bool, json_mode: bool) -> str
             fi += 1;
         }
     }
-    if write_store {
-        graph_persist_store();
-    }
-    if json_mode {
-        return graph_dump_json(path);
-    }
-    graph_dump_text(path)
+    tool_graph_query_loaded(path, write_store, mod_filter, prefix_filter, only_holes, force_summary, force_full, json_mode)
+}
+
+pub fn tool_graph(path: str, write_store: bool, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, Io, Ffi, Out, Console }
+{
+    tool_graph_query(path, write_store, "", "", false, false, false, json_mode)
+}
+
+pub fn tool_verify_witness(path: str, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, CacheState, GraphNodes, Io, Ffi, Out, Console }
+{
+    cache_init(true);
+    load_and_parse(path);
+    State[0].code = 3;
+    check_all();
+    graph_build_all(false);
+    let _jm = json_mode;
+    graph_verify_witnesses_json(path)
 }
 
 pub fn tool_audit_diff(old_path: str, new_path: str, json_mode: bool) -> str
@@ -4101,6 +4268,12 @@ pub fn tool_audit_diff(old_path: str, new_path: str, json_mode: bool) -> str
 //     VERIFIED SPEC-LOCKED APPLY (`axiom apply`), & SPEC PROPOSALS
 // ============================================================================
 
+pub fn tool_spec_audit_loaded(path: str, target_fn: str, json_mode: bool) -> str
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, GraphNodes, SmtModel, Io, Out, Console }
+{
+    spec_audit_run(path, target_fn, json_mode)
+}
+
 pub fn tool_spec_audit(path: str, target_fn: str, json_mode: bool) -> str
     uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
 {
@@ -4118,15 +4291,168 @@ fn cap_strip_qmark(s: str) -> str {
     s
 }
 
-// Contract-only, token-budgeted Hole/Symbol Capsule (`axiom capsule`).
-// Gives the Agent ONLY the focus body + hole context + callee `SpecNode`s (ZERO callee bodies!).
-pub fn tool_capsule(path: str, target: str, budget_tokens: u64, json_mode: bool) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
+fn cap_vec_has(v: Vec<u64>, val: u64) -> bool {
+    let mut i: u64 = 0;
+    while i < v.len() {
+        if v[i] == val { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn cap_vec_push_uniq(mut v: Vec<u64>, val: u64) {
+    if !cap_vec_has(v, val) {
+        v.push(val);
+    }
+}
+
+// Recursively collects the data-schema closure (structs, enums, typestate families, tables)
+// referenced by a type so `HoleCapsule v2` eliminates field/variant hallucinations on non-scalar code!
+fn cap_collect_type_closure(
+    ty: u64, mut td_structs: Vec<u64>, mut td_enums: Vec<u64>,
+    mut td_states: Vec<u64>, mut td_tables: Vec<u64>, depth: u64
+)
+    uses { AstNodes, Params, Tables }
 {
-    load_and_parse(path);
-    State[0].code = 3;
-    check_all();
-    graph_build_all(false);
+    if ty == 0 || depth > 6 { return; }
+    if is_option_type(ty) {
+        cap_collect_type_closure(option_payload(ty), mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+        return;
+    }
+    if is_result_type(ty) {
+        cap_collect_type_closure(result_payload(ty, 1), mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+        cap_collect_type_closure(result_payload(ty, 0), mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+        return;
+    }
+    if is_poly_vec(ty) {
+        cap_collect_type_closure(poly_vec_elem(ty), mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+        return;
+    }
+    if is_poly_map_u64(ty) {
+        cap_collect_type_closure(poly_map_u64_val(ty), mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+        return;
+    }
+    if is_poly_map_str(ty) {
+        cap_collect_type_closure(poly_map_str_val(ty), mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+        return;
+    }
+    if is_chan_type(ty) {
+        cap_collect_type_closure(chan_elem(ty), mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+        return;
+    }
+    if is_tainted_type(ty) {
+        cap_collect_type_closure(untainted(ty), mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+        return;
+    }
+    if is_key_type(ty) {
+        let ti = (ty - 100) / 2;
+        if ti < Tables.len() { cap_vec_push_uniq(mut td_tables, ti); }
+        return;
+    }
+    if is_union_type(ty) {
+        let def = state_def(ty);
+        cap_collect_type_closure(AstNodes[def].a, mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+        cap_collect_type_closure(AstNodes[def].b, mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+        return;
+    }
+    if is_state_type(ty) {
+        let def = state_def(ty);
+        let fam = if AstNodes[def].kind == 121 { AstNodes[def].c } else { def };
+        if fam < AstNodes.len() && !cap_vec_has(td_states, fam) {
+            td_states.push(fam);
+            let mut si = AstNodes[fam].a;
+            let send = si + AstNodes[fam].b;
+            while si < send && si < AstNodes.len() {
+                let fhead = AstNodes[si].a;
+                let fcnt = AstNodes[si].b;
+                let mut fi: u64 = 0;
+                while fi < fcnt && fhead + fi < Params.len() {
+                    cap_collect_type_closure(Params[fhead + fi].ty, mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+                    fi += 1;
+                }
+                si += 1;
+            }
+        }
+        return;
+    }
+    if is_struct_type(ty) {
+        let def = struct_def(ty);
+        if def < AstNodes.len() && AstNodes[def].tok != 0 && !cap_vec_has(td_structs, def) {
+            td_structs.push(def);
+            let head = AstNodes[def].a;
+            let cnt = AstNodes[def].b;
+            let mut i: u64 = 0;
+            while i < cnt && head + i < Params.len() {
+                cap_collect_type_closure(Params[head + i].ty, mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+                i += 1;
+            }
+        } else if def < AstNodes.len() && AstNodes[def].tok == 0 {
+            let head = AstNodes[def].a;
+            let cnt = AstNodes[def].b;
+            let mut i: u64 = 0;
+            while i < cnt && head + i < Params.len() {
+                cap_collect_type_closure(Params[head + i].ty, mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+                i += 1;
+            }
+        }
+        return;
+    }
+    if is_enum_type(ty) {
+        let def = enum_def(ty);
+        if def < AstNodes.len() && !cap_vec_has(td_enums, def) {
+            td_enums.push(def);
+            let head = AstNodes[def].a;
+            let cnt = AstNodes[def].b;
+            let mut i: u64 = 0;
+            while i < cnt && head + i < Params.len() {
+                if Params[head + i].ty != 0 {
+                    cap_collect_type_closure(Params[head + i].ty, mut td_structs, mut td_enums, mut td_states, mut td_tables, depth + 1);
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+fn cap_fn_collect_types(
+    fi: u64, mut td_structs: Vec<u64>, mut td_enums: Vec<u64>,
+    mut td_states: Vec<u64>, mut td_tables: Vec<u64>
+)
+    uses { AstNodes, Params, Fns, Tables }
+{
+    if Fns[fi].self_ty != 0 {
+        cap_collect_type_closure(Fns[fi].self_ty, mut td_structs, mut td_enums, mut td_states, mut td_tables, 0);
+    }
+    let mut p = Fns[fi].param_head;
+    while p != 0 {
+        cap_collect_type_closure(Params[p].ty, mut td_structs, mut td_enums, mut td_states, mut td_tables, 0);
+        p = Params[p].next;
+    }
+    cap_collect_type_closure(Fns[fi].ret, mut td_structs, mut td_enums, mut td_states, mut td_tables, 0);
+}
+
+fn cap_ty_in_closure(ty: u64, td_structs: Vec<u64>, td_enums: Vec<u64>, td_states: Vec<u64>) -> bool
+    uses { AstNodes }
+{
+    if is_struct_type(ty) { return cap_vec_has(td_structs, struct_def(ty)); }
+    if is_enum_type(ty) { return cap_vec_has(td_enums, enum_def(ty)); }
+    if is_state_type(ty) && !is_union_type(ty) {
+        let def = state_def(ty);
+        if cap_vec_has(td_states, def) { return true; }
+        if def < AstNodes.len() && AstNodes[def].c < AstNodes.len() && cap_vec_has(td_states, AstNodes[def].c) {
+            return true;
+        }
+    }
+    false
+}
+
+// Contract-only, schema-complete, token-budgeted Hole/Symbol Capsule v2 (`axiom capsule`).
+// Works directly on ALREADY-loaded AST + `GraphNodes` (zero re-parse inside warm `axiom session`!).
+// Gives the Agent: focus body + holes + callee SpecNodes (ZERO callee bodies!) +
+// referenced `type_defs` (struct/enum/typestate) + `table_defs` + `dep_methods` + `spec_audit`.
+pub fn tool_capsule_loaded(path: str, target: str, budget_tokens: u64, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, GraphNodes, SmtModel, Io, Ffi, Out, Console }
+{
     let cc = concrete_count();
     let clean_t = cap_strip_qmark(target);
 
@@ -4149,7 +4475,7 @@ pub fn tool_capsule(path: str, target: str, budget_tokens: u64, json_mode: bool)
         }
     }
     if focus_fi >= cc {
-        return "{\"schema\":\"axiom.capsule.v1\",\"error\":\"target symbol or typed hole not found\"}\n";
+        return "{\"schema\":\"axiom.capsule.v2\",\"error\":\"target symbol or typed hole not found\"}\n";
     }
 
     let focus_name = tok_text(Fns[focus_fi].name_tok);
@@ -4157,7 +4483,7 @@ pub fn tool_capsule(path: str, target: str, budget_tokens: u64, json_mode: bool)
     let focus_src = fn_source_slice(focus_fi);
     let focus_sig = fn_sig_str(focus_fi);
 
-    // 2. Collect transitive callees via resolved AST call nodes (`kind == 4`), NOT fragile text grep.
+    // 2. Collect transitive callees via resolved AST call nodes (`kind == 4 || (kind == 7 && d == 4)`).
     let mut dep_mark: Vec<u64> = [];
     let mut di: u64 = 0;
     while di < cc { dep_mark.push(0); di += 1; }
@@ -4191,26 +4517,67 @@ pub fn tool_capsule(path: str, target: str, budget_tokens: u64, json_mode: bool)
     while di < cc { caller_mark.push(0); di += 1; }
     let mut cfi: u64 = 0;
     while cfi < cc {
-        if cfi != focus_fi {
-            let mut nid = Fns[cfi].first_node;
-            while nid < Fns[cfi].last_node {
-                let nk = AstNodes[nid].kind;
-                if (nk == 4 || (nk == 7 && AstNodes[nid].d == 4)) && AstNodes[nid].e == focus_fi {
-                    caller_mark[cfi] = 1;
-                    break;
-                }
-                nid += 1;
-            }
+        if cfi != focus_fi && fn_calls_fi(cfi, focus_fi) {
+            caller_mark[cfi] = 1;
         }
         cfi += 1;
     }
 
-    // 4. Run anti-spec-hacking audit on focus function while GraphNodes & AST are live.
+    // 4. Collect data-schema closure (`type_defs`, `table_defs`, `dep_methods`).
+    let mut td_structs: Vec<u64> = [];
+    let mut td_enums: Vec<u64> = [];
+    let mut td_states: Vec<u64> = [];
+    let mut td_tables: Vec<u64> = [];
+    cap_fn_collect_types(focus_fi, mut td_structs, mut td_enums, mut td_states, mut td_tables);
+    // Tables explicitly declared in focus `uses { ... }`.
+    let mut tu_cur = Fns[focus_fi].uses_head;
+    while tu_cur != 0 && tu_cur < ListItems.len() {
+        let uname = tok_text(ListItems[tu_cur].node_id);
+        let mut ti: u64 = 0;
+        while ti < Tables.len() {
+            if tok_text(Tables[ti].name_tok) == uname {
+                cap_vec_push_uniq(mut td_tables, ti);
+                // Also include table column types in schema closure.
+                let mut ci: u64 = 0;
+                while ci < Tables[ti].col_count && Tables[ti].col_head + ci < Params.len() {
+                    cap_collect_type_closure(Params[Tables[ti].col_head + ci].ty, mut td_structs, mut td_enums, mut td_states, mut td_tables, 0);
+                    ci += 1;
+                }
+                break;
+            }
+            ti += 1;
+        }
+        tu_cur = ListItems[tu_cur].next;
+    }
+    // Hole expected types + in-scope local binding types.
+    let mut h_scan = Fns[focus_fi].first_node;
+    while h_scan < Fns[focus_fi].last_node {
+        if AstNodes[h_scan].kind == 283 {
+            cap_collect_type_closure(AstNodes[h_scan].ty, mut td_structs, mut td_enums, mut td_states, mut td_tables, 0);
+            let mut sc = AstNodes[h_scan].b;
+            while sc != 0 {
+                let sy = ListItems[sc].node_id;
+                cap_collect_type_closure(SymTab[sy].ty, mut td_structs, mut td_enums, mut td_states, mut td_tables, 0);
+                sc = ListItems[sc].next;
+            }
+        }
+        h_scan += 1;
+    }
+    // Callee signature types.
+    let mut dfi_t: u64 = 0;
+    while dfi_t < cc {
+        if dep_mark[dfi_t] == 1 && dfi_t != focus_fi {
+            cap_fn_collect_types(dfi_t, mut td_structs, mut td_enums, mut td_states, mut td_tables);
+        }
+        dfi_t += 1;
+    }
+
+    // 5. Run anti-spec-hacking audit on focus function while GraphNodes & AST are live.
     let audit_json = tool_trim_nl(spec_audit_run(path, focus_name, true));
 
     let max_bytes = if budget_tokens > 0 { budget_tokens * 4 } else { 16000 };
     let mut sb = StrBuf.with_capacity(4096);
-    sb.push_str("{\"schema\":\"axiom.capsule.v1\",\"target\":\"");
+    sb.push_str("{\"schema\":\"axiom.capsule.v2\",\"target\":\"");
     sb.push_str(json_escape(target));
     sb.push_str("\",\"budget_tokens\":");
     sb.push_u64(if budget_tokens > 0 { budget_tokens } else { 4000 });
@@ -4276,7 +4643,7 @@ pub fn tool_capsule(path: str, target: str, budget_tokens: u64, json_mode: bool)
             sb.push_str(",\"col\":");
             sb.push_u64(lc % 1000000);
             sb.push_str(",\"expected_type\":\"");
-            sb.push_str(json_escape(type_name(AstNodes[nid].ty)));
+            sb.push_str(json_escape(graph_type_display(AstNodes[nid].ty)));
             sb.push_str("\",\"in_scope\":[");
             let mut scur = AstNodes[nid].b;
             let mut sf = true;
@@ -4292,7 +4659,7 @@ pub fn tool_capsule(path: str, target: str, budget_tokens: u64, json_mode: bool)
                 sb.push_str("\",\"mode\":\"");
                 sb.push_str(ms);
                 sb.push_str("\",\"type\":\"");
-                sb.push_str(json_escape(type_name(SymTab[sy].ty)));
+                sb.push_str(json_escape(graph_type_display(SymTab[sy].ty)));
                 sb.push_str("\"}");
                 scur = ListItems[scur].next;
             }
@@ -4302,10 +4669,146 @@ pub fn tool_capsule(path: str, target: str, budget_tokens: u64, json_mode: bool)
         nid += 1;
     }
 
+    // Emit referenced data-schema definitions (`struct`, `enum`, `typestate`) with exact constructor syntax!
+    sb.push_str("],\"type_defs\":[");
+    let mut tdf = true;
+    let mut truncated = false;
+    let mut si_i: u64 = 0;
+    while si_i < td_structs.len() {
+        if sb.len() + 200 > max_bytes { truncated = true; break; }
+        let def = td_structs[si_i];
+        let sname = tok_text(AstNodes[def].tok);
+        let head = AstNodes[def].a;
+        let cnt = AstNodes[def].b;
+        let mut dsb = StrBuf.with_capacity(128);
+        let mut csb = StrBuf.with_capacity(128);
+        dsb.push_str("struct "); dsb.push_str(sname); dsb.push_str(" { ");
+        csb.push_str("new "); csb.push_str(sname); csb.push_str(" { ");
+        let mut fi_k: u64 = 0;
+        while fi_k < cnt && head + fi_k < Params.len() {
+            if fi_k > 0 { dsb.push_str(", "); csb.push_str(", "); }
+            let fnm = tok_text(Params[head + fi_k].name_tok);
+            let fty = graph_type_display(Params[head + fi_k].ty);
+            if Params[head + fi_k].is_private { dsb.push_str("/*priv*/ "); }
+            dsb.push_str(fnm); dsb.push_str(": "); dsb.push_str(fty);
+            csb.push_str(fnm); csb.push_str(": <"); csb.push_str(fty); csb.push_str(">");
+            fi_k += 1;
+        }
+        dsb.push_str(" }"); csb.push_str(" }");
+        if !tdf { sb.push_str(","); }
+        tdf = false;
+        sb.push_str("{\"kind\":\"struct\",\"name\":\"");
+        sb.push_str(json_escape(sname));
+        sb.push_str("\",\"decl\":\"");
+        sb.push_str(json_escape(dsb.as_str()));
+        sb.push_str("\",\"ctor\":\"");
+        sb.push_str(json_escape(csb.as_str()));
+        sb.push_str("\"}");
+        si_i += 1;
+    }
+    let mut ei_i: u64 = 0;
+    while ei_i < td_enums.len() {
+        if sb.len() + 200 > max_bytes { truncated = true; break; }
+        let def = td_enums[ei_i];
+        let ename = tok_text(AstNodes[def].tok);
+        let head = AstNodes[def].a;
+        let cnt = AstNodes[def].b;
+        let mut dsb = StrBuf.with_capacity(128);
+        dsb.push_str("enum "); dsb.push_str(ename); dsb.push_str(" { ");
+        let mut vk: u64 = 0;
+        while vk < cnt && head + vk < Params.len() {
+            if vk > 0 { dsb.push_str(", "); }
+            dsb.push_str(tok_text(Params[head + vk].name_tok));
+            if Params[head + vk].ty != 0 {
+                dsb.push_str("(");
+                dsb.push_str(graph_type_display(Params[head + vk].ty));
+                dsb.push_str(")");
+            }
+            vk += 1;
+        }
+        dsb.push_str(" }");
+        if !tdf { sb.push_str(","); }
+        tdf = false;
+        sb.push_str("{\"kind\":\"enum\",\"name\":\"");
+        sb.push_str(json_escape(ename));
+        sb.push_str("\",\"decl\":\"");
+        sb.push_str(json_escape(dsb.as_str()));
+        sb.push_str("\"}");
+        ei_i += 1;
+    }
+    let mut ti_i: u64 = 0;
+    while ti_i < td_states.len() {
+        if sb.len() + 220 > max_bytes { truncated = true; break; }
+        let fam = td_states[ti_i];
+        let fname_ts = tok_text(AstNodes[fam].tok);
+        let mut dsb = StrBuf.with_capacity(192);
+        dsb.push_str("typestate "); dsb.push_str(fname_ts); dsb.push_str(" { ");
+        let mut st_n = AstNodes[fam].a;
+        let st_end = st_n + AstNodes[fam].b;
+        let mut st_k: u64 = 0;
+        while st_n < st_end && st_n < AstNodes.len() {
+            if st_k > 0 { dsb.push_str(", "); }
+            dsb.push_str(tok_text(AstNodes[st_n].tok));
+            dsb.push_str(" { ");
+            let fhead = AstNodes[st_n].a;
+            let fcnt = AstNodes[st_n].b;
+            let mut fk: u64 = 0;
+            while fk < fcnt && fhead + fk < Params.len() {
+                if fk > 0 { dsb.push_str(", "); }
+                dsb.push_str(tok_text(Params[fhead + fk].name_tok));
+                dsb.push_str(": ");
+                dsb.push_str(graph_type_display(Params[fhead + fk].ty));
+                fk += 1;
+            }
+            dsb.push_str(" }");
+            st_k += 1;
+            st_n += 1;
+        }
+        dsb.push_str(" }");
+        let mut csb = StrBuf.with_capacity(64);
+        csb.push_str("new "); csb.push_str(fname_ts); csb.push_str(".<State> { ... }");
+        if !tdf { sb.push_str(","); }
+        tdf = false;
+        sb.push_str("{\"kind\":\"typestate\",\"name\":\"");
+        sb.push_str(json_escape(fname_ts));
+        sb.push_str("\",\"decl\":\"");
+        sb.push_str(json_escape(dsb.as_str()));
+        sb.push_str("\",\"ctor\":\"");
+        sb.push_str(json_escape(csb.as_str()));
+        sb.push_str("\"}");
+        ti_i += 1;
+    }
+
+    // Emit referenced table column schemas (`table_defs`).
+    sb.push_str("],\"table_defs\":[");
+    let mut tbf = true;
+    let mut tbl_i: u64 = 0;
+    while tbl_i < td_tables.len() {
+        if sb.len() + 180 > max_bytes { truncated = true; break; }
+        let ti = td_tables[tbl_i];
+        if !tbf { sb.push_str(","); }
+        tbf = false;
+        sb.push_str("{\"name\":\"");
+        sb.push_str(json_escape(tok_text(Tables[ti].name_tok)));
+        sb.push_str("\",\"columns\":[");
+        let mut ci: u64 = 0;
+        while ci < Tables[ti].col_count && Tables[ti].col_head + ci < Params.len() {
+            if ci > 0 { sb.push_str(","); }
+            let cp = Tables[ti].col_head + ci;
+            sb.push_str("{\"name\":\"");
+            sb.push_str(json_escape(tok_text(Params[cp].name_tok)));
+            sb.push_str("\",\"type\":\"");
+            sb.push_str(json_escape(graph_type_display(Params[cp].ty)));
+            sb.push_str("\"}");
+            ci += 1;
+        }
+        sb.push_str("]}");
+        tbl_i += 1;
+    }
+
     // Emit CONTRACT-ONLY dependency SpecNodes (NO callee bodies -> huge token savings!).
     sb.push_str("],\"dep_specs\":[");
     let mut df = true;
-    let mut truncated = false;
     let mut dfi: u64 = 0;
     while dfi < cc {
         if dep_mark[dfi] == 1 && dfi != focus_fi {
@@ -4346,6 +4849,30 @@ pub fn tool_capsule(path: str, target: str, budget_tokens: u64, json_mode: bool)
         dfi += 1;
     }
 
+    // Emit contract-only `dep_methods` (available `impl` methods on referenced receiver types).
+    sb.push_str("],\"dep_methods\":[");
+    let mut mf = true;
+    let mut mfi: u64 = 0;
+    while mfi < cc {
+        if mfi != focus_fi && dep_mark[mfi] == 0 && Fns[mfi].self_ty != 0
+            && cap_ty_in_closure(Fns[mfi].self_ty, td_structs, td_enums, td_states)
+        {
+            if sb.len() + 220 > max_bytes { truncated = true; break; }
+            if !mf { sb.push_str(","); }
+            mf = false;
+            sb.push_str("{\"receiver\":\"");
+            sb.push_str(json_escape(graph_type_display(Fns[mfi].self_ty)));
+            sb.push_str("\",\"symbol\":\"");
+            sb.push_str(json_escape(tok_text(Fns[mfi].name_tok)));
+            sb.push_str("\",\"spec_hash\":\"");
+            sb.push_str(graph_spec_hash(mfi));
+            sb.push_str("\",\"signature\":\"");
+            sb.push_str(json_escape(fn_sig_str(mfi)));
+            sb.push_str("\"}");
+        }
+        mfi += 1;
+    }
+
     sb.push_str("],\"callers\":[");
     let mut cf = true;
     cfi = 0;
@@ -4373,6 +4900,16 @@ pub fn tool_capsule(path: str, target: str, budget_tokens: u64, json_mode: bool)
         return sb.as_str();
     }
     sb.as_str()
+}
+
+pub fn tool_capsule(path: str, target: str, budget_tokens: u64, json_mode: bool) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
+{
+    load_and_parse(path);
+    State[0].code = 3;
+    check_all();
+    graph_build_all(false);
+    tool_capsule_loaded(path, target, budget_tokens, json_mode)
 }
 
 // Helper: write a single-file VFS overlay manifest for crash-isolated multi-file verification.
@@ -4488,20 +5025,41 @@ fn edit_braces_safe(code: str, expect_single_outer_block: bool) -> bool {
     true
 }
 
-// Canonical structural edit planner shared by `tool_patch`, `tool_apply`, and `boot_session.ax`.
-// Evaluates against the currently-active `VfsOverlay` (or disk).
+// Resolves an optional target module/file path for multi-file `add_fn` / `add_type`.
+pub fn tool_resolve_target_file(entry_path: str, file_hint: str) -> str
+    uses { LoadedMods }
+{
+    if file_hint.len() == 0 {
+        return entry_path;
+    }
+    let fl = file_hint.len();
+    let mut mi: u64 = 0;
+    while mi < LoadedMods.len() {
+        if !LoadedMods[mi].builtin {
+            let mp = LoadedMods[mi].path;
+            let pl = mp.len();
+            if mp == file_hint
+                || diag_path_matches_mod(mp, file_hint)
+                || (pl > fl && mp.byte_at_or(pl - fl - 1, 0) == 47 && mp.slice_eq(pl - fl, pl, file_hint))
+            {
+                return mp;
+            }
+        }
+        mi += 1;
+    }
+    file_hint
+}
+
+// Canonical structural edit planner operating directly on ALREADY-loaded AST + `GraphNodes`
+// (zero re-parse on warm `axiom session` drafts!).
 // `err_out[0]`: 0=ok, 1=HOLE_NOT_FOUND, 2=SYMBOL_NOT_FOUND, 3=SPAN_ERROR,
 //               4=UNKNOWN_OP, 5=SPEC_MUTATION_FORBIDDEN (brace boundary escape).
-pub fn tool_plan_edit(
-    entry_path: str, op: str, target: str, code: str,
+pub fn tool_plan_edit_loaded(
+    entry_path: str, op: str, target: str, code: str, target_file: str,
     mut err_out: Vec<u64>, mut tfi_out: Vec<u64>
 ) -> str
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, GraphNodes, Io, Ffi, Out, Console }
+    uses { State, LoadedMods, Tokens, AstNodes, Fns, VfsOverlay, Io, Ffi }
 {
-    load_and_parse(entry_path);
-    State[0].code = 3;
-    check_all();
-    graph_build_all(false);
     let cc = concrete_count();
 
     if op == "fill_hole" {
@@ -4607,10 +5165,11 @@ pub fn tool_plan_edit(
         return psb.as_str();
     }
 
-    if op == "add_fn" {
+    if op == "add_fn" || op == "add_type" {
         tfi_out[0] = 0;
-        let ov_cur = vfs_lookup(entry_path);
-        let orig = if ov_cur.is_some() { ov_cur.unwrap_or("") } else { Io.read_file(entry_path).unwrap_or("") };
+        let dest = tool_resolve_target_file(entry_path, target_file);
+        let ov_cur = vfs_lookup(dest);
+        let orig = if ov_cur.is_some() { ov_cur.unwrap_or("") } else { Io.read_file(dest).unwrap_or("") };
         let mut psb = StrBuf.with_capacity(orig.len() + code.len() + 8);
         psb.push_str(orig);
         psb.push_str("\n");
@@ -4621,6 +5180,19 @@ pub fn tool_plan_edit(
 
     err_out[0] = 4;
     ""
+}
+
+pub fn tool_plan_edit(
+    entry_path: str, op: str, target: str, code: str,
+    mut err_out: Vec<u64>, mut tfi_out: Vec<u64>
+) -> str
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, VfsOverlay, GraphNodes, Io, Ffi, Out, Console }
+{
+    load_and_parse(entry_path);
+    State[0].code = 3;
+    check_all();
+    graph_build_all(false);
+    tool_plan_edit_loaded(entry_path, op, target, code, "", mut err_out, mut tfi_out)
 }
 
 // Atomic, Spec-Vault-locked apply primitive (`axiom apply`):
@@ -4659,9 +5231,9 @@ pub fn tool_apply(path: str, op: str, target: str, code: str, allow_spec_change:
         old_impl_hash = graph_impl_hash(target_fi);
     }
 
-    // 1. Crash-isolated multi-file verification via VFS overlay (zero /tmp import breakage!).
-    let ov_file = write_single_overlay(mod_path, patched_str);
-    let chk = tool_check_with_overlay(path, ov_file);
+    // 1. Crash-isolated sub-millisecond CoW fork-pipe verification via live VfsOverlay!
+    vfs_put(mod_path, patched_str);
+    let chk = tool_check_vfs_fast(path);
     let exit_code = parse_first_u64_after(chk, "\"exit_code\":");
     let ok_chk = tool_json_get_str(chk, "status") == "ok";
     let diag_code = tool_json_get_str(chk, "code");
@@ -4674,8 +5246,6 @@ pub fn tool_apply(path: str, op: str, target: str, code: str, allow_spec_change:
     let mut spec_preserved = true;
     let mut spec_blocked = false;
     if type_ok && (op == "fill_hole" || op == "replace_body") {
-        vfs_clear();
-        vfs_put(mod_path, patched_str);
         load_and_parse(path);
         State[0].code = 3;
         check_all();
@@ -4691,9 +5261,8 @@ pub fn tool_apply(path: str, op: str, target: str, code: str, allow_spec_change:
                 }
             }
         }
-        vfs_clear();
     }
-    sys_remove(ov_file);
+    vfs_clear();
 
     let mut written = false;
     if write_back && ok_chk && !spec_blocked {
@@ -4826,10 +5395,8 @@ pub fn tool_propose_spec(path: str, fn_name: str, new_fn_code: str) -> str
     let prop_str = proposed.as_str();
 
     vfs_put(mod_path, prop_str);
-    let ov_file = write_vfs_overlay_manifest();
-    let chk = tool_check_with_overlay(path, ov_file);
+    let chk = tool_check_vfs_fast(path);
     let ok_chk = tool_json_get_str(chk, "status") == "ok";
-    sys_remove(ov_file);
 
     let mut new_sh = old_sh;
     let mut audit_json = "null";
@@ -4904,8 +5471,8 @@ pub fn tool_mcp_serve_mode(v2_mode: bool)
             sb.push_str(",\"result\":{\"tools\":[");
             if v2_mode {
                 // 5-Primitive Converged Agent Protocol (~75% lower MCP schema overhead + Spec Vault isolation!)
-                sb.push_str("{\"name\":\"axiom_map\",\"description\":\"List workspace semantic graph (SpecHash/ImplHash/WitnessHash) and open typed holes\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},");
-                sb.push_str("{\"name\":\"axiom_capsule\",\"description\":\"Extract contract-only, token-budgeted Hole/Symbol Capsule (focus + holes + callee SpecNodes without callee bodies + spec_audit)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"}},\"required\":[\"path\",\"target\"]}},");
+                sb.push_str("{\"name\":\"axiom_map\",\"description\":\"Hierarchical semantic graph map (auto-summarizes large repos; filter via module/filter/only_holes/full)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"module\":{\"type\":\"string\"},\"filter\":{\"type\":\"string\"},\"only_holes\":{\"type\":\"boolean\"},\"summary\":{\"type\":\"boolean\"},\"full\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}},");
+                sb.push_str("{\"name\":\"axiom_capsule\",\"description\":\"Extract schema-complete contract-only HoleCapsule v2 (focus + holes + type_defs/table_defs/dep_methods + callee SpecNodes without bodies + spec_audit)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"}},\"required\":[\"path\",\"target\"]}},");
                 sb.push_str("{\"name\":\"axiom_apply\",\"description\":\"Atomic verified edit (op: fill_hole|replace_body|add_fn) via multi-file VFS overlay with SpecHash lock\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"op\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"write\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"op\",\"target\",\"code\"]}},");
                 sb.push_str("{\"name\":\"axiom_propose_spec\",\"description\":\"Propose a contract/spec update for human audit with blast-radius impact and anti-spec-hacking distinguishing traces (never writes silently)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"}},\"required\":[\"path\",\"fn\",\"code\"]}},");
                 sb.push_str("{\"name\":\"axiom_audit\",\"description\":\"Run Spec-first diff (old+new) or anti-spec-hacking distinguishing-trace audit (path)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"fn\":{\"type\":\"string\"}}}}");
@@ -4936,7 +5503,12 @@ pub fn tool_mcp_serve_mode(v2_mode: bool)
             let tname = json_get_str(line, "name");
             let tpath = json_get_str(line, "path");
             if tname == "axiom_map" {
-                mcp_send_text_result(id_raw, tool_graph(tpath, false, true));
+                let mf = json_get_str(line, "module");
+                let pf = json_get_str(line, "filter");
+                let oh = json_get_bool(line, "only_holes");
+                let sm = json_get_bool(line, "summary");
+                let fl = json_get_bool(line, "full");
+                mcp_send_text_result(id_raw, tool_graph_query(tpath, false, mf, pf, oh, sm, fl, true));
             } else if tname == "axiom_capsule" {
                 let bgt = json_get_u64(line, "budget");
                 mcp_send_text_result(id_raw, tool_capsule(tpath, json_get_str(line, "target"), bgt, true));

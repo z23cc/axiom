@@ -3752,6 +3752,30 @@ pub fn prove_all() -> u64
     proven
 }
 
+// Modularly verify a single concrete function `target_fi` in isolation even while
+// other functions in the workspace still contain unfilled typed holes (`?name`).
+pub fn prove_single_fn(target_fi: u64) -> u64
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, CacheState, GraphNodes, SmtModel, Io, Ffi, Out, Console }
+{
+    if target_fi >= concrete_count() {
+        return 0;
+    }
+    let mut fi: u64 = 0;
+    while fi < concrete_count() {
+        find_places(fi);
+        fi += 1;
+    }
+    if Fns[target_fi].has_contract {
+        check_signed_proof(target_fi);
+    }
+    if Fns[target_fi].ens_head != 0 || Fns[target_fi].proof == 1 {
+        Fns[target_fi].proof = 2;
+        prove(target_fi);
+        return 1;
+    }
+    0
+}
+
 // The other functions have no proof, but a `requires` that nothing satisfies is an error in each.
 fn check_inputs()
     uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, SmtModel, Io, Out, Console }
@@ -4032,31 +4056,144 @@ pub fn report_proofs(proven: u64, verify_only: bool)
 
 // ============================================================================
 // Public SMT contract emitters for `boot_spec_audit.ax` (anti-spec-hacking)
+// Supports BOTH pure scalars AND scalarized `struct`, `typestate`, `Option<T>`,
+// and `Result<T, E>` contracts — 100% pure Axiom QF_LIA + Bool (zero external Z3!).
 // ============================================================================
 
 pub fn prover_is_scalar_ty(ty: u64) -> bool {
     ty == 2 || ty == 3 || ty == 7
 }
 
+fn prover_unwrap_payload(ty: u64) -> u64
+    uses { AstNodes }
+{
+    if is_state_type(ty) && !is_union_type(ty) {
+        return AstNodes[state_def(ty)].d;
+    }
+    ty
+}
+
+pub fn prover_is_flat_auditable_ty(ty: u64, depth: u64) -> bool
+    uses { AstNodes, Params }
+{
+    if depth > 4 { return false; }
+    let p = prover_unwrap_payload(ty);
+    if prover_is_scalar_ty(p) { return true; }
+    if is_struct_type(p) {
+        let def = struct_def(p);
+        let cnt = AstNodes[def].b;
+        if cnt == 0 || cnt > 6 { return false; }
+        let head = AstNodes[def].a;
+        let mut i: u64 = 0;
+        while i < cnt {
+            if !prover_is_flat_auditable_ty(Params[head + i].ty, depth + 1) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    if is_option_type(p) {
+        return prover_is_flat_auditable_ty(option_payload(p), depth + 1);
+    }
+    if is_result_type(p) {
+        return prover_is_flat_auditable_ty(result_payload(p, 1), depth + 1)
+            && prover_is_flat_auditable_ty(result_payload(p, 0), depth + 1);
+    }
+    false
+}
+
+fn prover_count_flat_vars(ty: u64, depth: u64) -> u64
+    uses { AstNodes, Params }
+{
+    if depth > 4 { return 99; }
+    let p = prover_unwrap_payload(ty);
+    if prover_is_scalar_ty(p) { return 1; }
+    if is_struct_type(p) {
+        let def = struct_def(p);
+        let head = AstNodes[def].a;
+        let cnt = AstNodes[def].b;
+        let mut sum: u64 = 0;
+        let mut i: u64 = 0;
+        while i < cnt {
+            sum += prover_count_flat_vars(Params[head + i].ty, depth + 1);
+            i += 1;
+        }
+        return sum;
+    }
+    if is_option_type(p) {
+        return 1 + prover_count_flat_vars(option_payload(p), depth + 1);
+    }
+    if is_result_type(p) {
+        return 1 + prover_count_flat_vars(result_payload(p, 1), depth + 1)
+            + prover_count_flat_vars(result_payload(p, 0), depth + 1);
+    }
+    99
+}
+
+fn prover_flat_expr_ok(nid: u64, lim: u64, depth: u64) -> bool
+    uses { AstNodes, Params }
+{
+    if nid == 0 || depth > 32 { return false; }
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 9 || k == 150 { return true; }
+    if k == 2 || k == 124 || k == 251 {
+        return AstNodes[nid].e < lim && prover_is_flat_auditable_ty(AstNodes[nid].ty, 0);
+    }
+    if k == 43 || k == 123 {
+        return AstNodes[nid].e < lim && prover_is_flat_auditable_ty(AstNodes[nid].ty, 0);
+    }
+    if k == 6 || k == 32 || k == 250 || k == 151 || k == 190 || k == 191 || k == 192 {
+        return prover_flat_expr_ok(AstNodes[nid].a, lim, depth + 1);
+    }
+    if k == 3 {
+        let op = AstNodes[nid].a;
+        if op == 42 || op == 43 || op == 44 || op == 206 || op == 207 || op == 208 || op == 209 || op == 210 {
+            // Allow linear * by constant or / % by constant, reject nonlinear var*var
+            let la = AstNodes[nid].b;
+            let ra = AstNodes[nid].c;
+            if op == 42 && AstNodes[la].kind != 1 && AstNodes[ra].kind != 1 {
+                return false;
+            }
+            if (op == 43 || op == 44) && AstNodes[ra].kind != 1 {
+                return false;
+            }
+        }
+        return prover_flat_expr_ok(AstNodes[nid].b, lim, depth + 1)
+            && prover_flat_expr_ok(AstNodes[nid].c, lim, depth + 1);
+    }
+    if k == 25 {
+        return prover_flat_expr_ok(AstNodes[nid].a, lim, depth + 1)
+            && prover_flat_expr_ok(AstNodes[nid].b, lim, depth + 1)
+            && prover_flat_expr_ok(AstNodes[nid].c, lim, depth + 1);
+    }
+    false
+}
+
 pub fn prover_spec_is_auditable(fi: u64) -> bool
     uses { State, Methods, Tokens, AstNodes, ListItems, Params, Fns }
 {
-    if !prover_is_scalar_ty(Fns[fi].ret) {
+    if !prover_is_flat_auditable_ty(Fns[fi].ret, 0) {
         return false;
     }
-    if Fns[fi].param_count > 6 {
+    if Fns[fi].param_count > 8 {
         return false;
     }
+    let mut total_vars = prover_count_flat_vars(Fns[fi].ret, 0) * 2;
     let mut p = Fns[fi].param_head;
     while p != 0 {
-        if !prover_is_scalar_ty(Params[p].ty) {
+        if !prover_is_flat_auditable_ty(Params[p].ty, 0) {
             return false;
         }
+        total_vars += prover_count_flat_vars(Params[p].ty, 0);
         p = Params[p].next;
+    }
+    if total_vars > 16 {
+        return false;
     }
     let mut cur = Fns[fi].req_head;
     while cur != 0 {
-        if !is_term(ListItems[cur].node_id, Fns[fi].param_count, 0) {
+        if !prover_flat_expr_ok(ListItems[cur].node_id, Fns[fi].param_count, 0) {
             return false;
         }
         cur = ListItems[cur].next;
@@ -4064,7 +4201,7 @@ pub fn prover_spec_is_auditable(fi: u64) -> bool
     let res_lim = if Fns[fi].ens_tok != 0 { Fns[fi].param_count + 1 } else { Fns[fi].param_count };
     cur = Fns[fi].ens_head;
     while cur != 0 {
-        if !is_term(ListItems[cur].node_id, res_lim, 0) {
+        if !prover_flat_expr_ok(ListItems[cur].node_id, res_lim, 0) {
             return false;
         }
         cur = ListItems[cur].next;
@@ -4072,7 +4209,57 @@ pub fn prover_spec_is_auditable(fi: u64) -> bool
     true
 }
 
-pub fn prover_emit_scalar_preamble(fi: u64)
+pub fn prover_emit_flat_decl(prefix: str, ty: u64, depth: u64)
+    uses { AstNodes, Params, Out }
+{
+    if depth > 4 { return; }
+    let p = prover_unwrap_payload(ty);
+    if p == 3 {
+        Out.str("(declare-const "); Out.str(prefix); Out.str(" Bool)\n");
+        return;
+    }
+    if p == 2 {
+        Out.str("(declare-const "); Out.str(prefix); Out.str(" Int)\n(assert (<= 0 ");
+        Out.str(prefix); Out.str(" 18446744073709551615))\n");
+        return;
+    }
+    if p == 7 {
+        Out.str("(declare-const "); Out.str(prefix); Out.str(" Int)\n(assert (<= (- 9223372036854775808) ");
+        Out.str(prefix); Out.str(" 9223372036854775807))\n");
+        return;
+    }
+    if is_struct_type(p) {
+        let def = struct_def(p);
+        let head = AstNodes[def].a;
+        let cnt = AstNodes[def].b;
+        let mut i: u64 = 0;
+        while i < cnt {
+            let mut sub = StrBuf.with_capacity(prefix.len() + 8);
+            sub.push_str(prefix); sub.push_str("_f"); sub.push_u64(i);
+            prover_emit_flat_decl(sub.as_str(), Params[head + i].ty, depth + 1);
+            i += 1;
+        }
+        return;
+    }
+    if is_option_type(p) {
+        Out.str("(declare-const "); Out.str(prefix); Out.str("_some Bool)\n");
+        let mut sub = StrBuf.with_capacity(prefix.len() + 4);
+        sub.push_str(prefix); sub.push_str("_v");
+        prover_emit_flat_decl(sub.as_str(), option_payload(p), depth + 1);
+        return;
+    }
+    if is_result_type(p) {
+        Out.str("(declare-const "); Out.str(prefix); Out.str("_ok Bool)\n");
+        let mut sv = StrBuf.with_capacity(prefix.len() + 4);
+        sv.push_str(prefix); sv.push_str("_v");
+        prover_emit_flat_decl(sv.as_str(), result_payload(p, 1), depth + 1);
+        let mut se = StrBuf.with_capacity(prefix.len() + 4);
+        se.push_str(prefix); se.push_str("_e");
+        prover_emit_flat_decl(se.as_str(), result_payload(p, 0), depth + 1);
+    }
+}
+
+pub fn prover_emit_flat_preamble(fi: u64)
     uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     Guards.clear();
@@ -4083,26 +4270,374 @@ pub fn prover_emit_scalar_preamble(fi: u64)
     let mut p = Fns[fi].param_head;
     let mut slot: u64 = 0;
     while p != 0 {
-        declare_const("s", slot, Params[p].ty);
+        let mut nm = StrBuf.with_capacity(16);
+        nm.push_str("s"); nm.push_u64(slot);
+        prover_emit_flat_decl(nm.as_str(), Params[p].ty, 0);
         slot += 1;
         p = Params[p].next;
     }
 }
 
-pub fn prover_emit_declare(prefix: str, id: u64, ty: u64)
+fn prover_flat_field_suffix(nid: u64)
     uses { AstNodes, Out }
 {
-    declare_const(prefix, id, ty);
+    if nid == 0 { return; }
+    prover_flat_field_suffix(AstNodes[nid].b);
+    if is_option_type(AstNodes[nid].c) {
+        Out.str("_v");
+    } else if is_result_type(AstNodes[nid].c) {
+        if AstNodes[nid].f == 1 { Out.str("_v"); } else { Out.str("_e"); }
+    } else if is_struct_type(AstNodes[nid].c) {
+        Out.str("_f");
+        Out.u64(AstNodes[nid].f);
+    }
 }
 
-pub fn prover_emit_req_facts(fi: u64)
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+fn prover_flat_root_name(fi: u64, slot: u64, res_prefix: str)
+    uses { Fns, Out }
 {
-    smt_facts(Fns[fi].req_head);
+    if res_prefix.len() > 0 && Fns[fi].ens_tok != 0 && slot == Fns[fi].param_count {
+        Out.str(res_prefix);
+    } else {
+        Out.str("s");
+        Out.u64(slot);
+    }
 }
 
-pub fn prover_emit_ens_facts(fi: u64)
-    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+fn prover_flat_emit_leaf_eq(pa: str, pb: str, ty: u64, depth: u64)
+    uses { AstNodes, Params, Out }
 {
-    smt_facts(Fns[fi].ens_head);
+    if depth > 4 { Out.str("true"); return; }
+    let p = prover_unwrap_payload(ty);
+    if prover_is_scalar_ty(p) {
+        Out.str("(= "); Out.str(pa); Out.str(" "); Out.str(pb); Out.str(")");
+        return;
+    }
+    if is_struct_type(p) {
+        let def = struct_def(p);
+        let head = AstNodes[def].a;
+        let cnt = AstNodes[def].b;
+        Out.str("(and true");
+        let mut i: u64 = 0;
+        while i < cnt {
+            Out.str(" ");
+            let mut sa = StrBuf.with_capacity(pa.len() + 8); sa.push_str(pa); sa.push_str("_f"); sa.push_u64(i);
+            let mut sb = StrBuf.with_capacity(pb.len() + 8); sb.push_str(pb); sb.push_str("_f"); sb.push_u64(i);
+            prover_flat_emit_leaf_eq(sa.as_str(), sb.as_str(), Params[head + i].ty, depth + 1);
+            i += 1;
+        }
+        Out.str(")");
+        return;
+    }
+    if is_option_type(p) {
+        let mut sva = StrBuf.with_capacity(pa.len() + 4); sva.push_str(pa); sva.push_str("_v");
+        let mut svb = StrBuf.with_capacity(pb.len() + 4); svb.push_str(pb); svb.push_str("_v");
+        Out.str("(and (= "); Out.str(pa); Out.str("_some "); Out.str(pb); Out.str("_some) (=> ");
+        Out.str(pa); Out.str("_some ");
+        prover_flat_emit_leaf_eq(sva.as_str(), svb.as_str(), option_payload(p), depth + 1);
+        Out.str("))");
+        return;
+    }
+    if is_result_type(p) {
+        let mut sva = StrBuf.with_capacity(pa.len() + 4); sva.push_str(pa); sva.push_str("_v");
+        let mut svb = StrBuf.with_capacity(pb.len() + 4); svb.push_str(pb); svb.push_str("_v");
+        let mut sea = StrBuf.with_capacity(pa.len() + 4); sea.push_str(pa); sea.push_str("_e");
+        let mut seb = StrBuf.with_capacity(pb.len() + 4); seb.push_str(pb); seb.push_str("_e");
+        Out.str("(and (= "); Out.str(pa); Out.str("_ok "); Out.str(pb); Out.str("_ok) (ite ");
+        Out.str(pa); Out.str("_ok ");
+        prover_flat_emit_leaf_eq(sva.as_str(), svb.as_str(), result_payload(p, 1), depth + 1);
+        Out.str(" ");
+        prover_flat_emit_leaf_eq(sea.as_str(), seb.as_str(), result_payload(p, 0), depth + 1);
+        Out.str("))");
+        return;
+    }
+    Out.str("true");
+}
+
+pub fn prover_emit_flat_eq_const(prefix: str, ty: u64, val_str: str, depth: u64)
+    uses { AstNodes, Params, Out }
+{
+    if depth > 4 { Out.str("true"); return; }
+    let p = prover_unwrap_payload(ty);
+    if prover_is_scalar_ty(p) {
+        Out.str("(= "); Out.str(prefix); Out.str(" "); Out.str(val_str); Out.str(")");
+        return;
+    }
+    if is_struct_type(p) {
+        let def = struct_def(p);
+        let head = AstNodes[def].a;
+        let cnt = AstNodes[def].b;
+        Out.str("(and true");
+        let mut i: u64 = 0;
+        while i < cnt {
+            Out.str(" ");
+            let mut sub = StrBuf.with_capacity(prefix.len() + 8); sub.push_str(prefix); sub.push_str("_f"); sub.push_u64(i);
+            let fty = Params[head + i].ty;
+            let fv = if fty == 3 { "false" } else { val_str };
+            prover_emit_flat_eq_const(sub.as_str(), fty, fv, depth + 1);
+            i += 1;
+        }
+        Out.str(")");
+        return;
+    }
+    if is_option_type(p) {
+        Out.str("(not "); Out.str(prefix); Out.str("_some)");
+        return;
+    }
+    if is_result_type(p) {
+        Out.str("(and "); Out.str(prefix); Out.str("_ok ");
+        let mut sv = StrBuf.with_capacity(prefix.len() + 4); sv.push_str(prefix); sv.push_str("_v");
+        let oty = result_payload(p, 1);
+        prover_emit_flat_eq_const(sv.as_str(), oty, if oty == 3 { "false" } else { val_str }, depth + 1);
+        Out.str(")");
+        return;
+    }
+    Out.str("true");
+}
+
+pub fn prover_emit_flat_eq_var(pa: str, pb: str, ty: u64)
+    uses { AstNodes, Params, Out }
+{
+    prover_flat_emit_leaf_eq(pa, pb, ty, 0);
+}
+
+pub fn prover_emit_flat_neq(pa: str, pb: str, ty: u64)
+    uses { AstNodes, Params, Out }
+{
+    Out.str("(not ");
+    prover_flat_emit_leaf_eq(pa, pb, ty, 0);
+    Out.str(")");
+}
+
+fn prover_emit_flat_expr(fi: u64, nid: u64, res_prefix: str)
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    if k == 1 {
+        Out.u64(AstNodes[nid].a);
+        return;
+    }
+    if k == 9 {
+        if AstNodes[nid].a == 1 { Out.str("true"); } else { Out.str("false"); }
+        return;
+    }
+    if k == 2 || k == 124 || k == 251 {
+        prover_flat_root_name(fi, AstNodes[nid].e, res_prefix);
+        return;
+    }
+    if k == 43 || k == 123 {
+        prover_flat_root_name(fi, AstNodes[nid].e, res_prefix);
+        if k == 43 || is_struct_type(AstNodes[nid].c) {
+            prover_flat_field_suffix(nid);
+        }
+        return;
+    }
+    if k == 6 {
+        Out.str("(not ");
+        prover_emit_flat_expr(fi, AstNodes[nid].a, res_prefix);
+        Out.str(")");
+        return;
+    }
+    if k == 32 {
+        Out.str("(- ");
+        prover_emit_flat_expr(fi, AstNodes[nid].a, res_prefix);
+        Out.str(")");
+        return;
+    }
+    if k == 250 {
+        prover_emit_flat_expr(fi, AstNodes[nid].a, res_prefix);
+        return;
+    }
+    if k == 25 {
+        Out.str("(ite ");
+        prover_emit_flat_expr(fi, AstNodes[nid].a, res_prefix);
+        Out.str(" ");
+        prover_emit_flat_expr(fi, AstNodes[nid].b, res_prefix);
+        Out.str(" ");
+        prover_emit_flat_expr(fi, AstNodes[nid].c, res_prefix);
+        Out.str(")");
+        return;
+    }
+    if k == 3 {
+        let op = AstNodes[nid].a;
+        let lb = AstNodes[nid].b;
+        let rc = AstNodes[nid].c;
+        if op == 60 || op == 61 {
+            // Handle `opt == None` / `opt == Some(x)` / `res == Ok(x)` / `res == Err(x)`!
+            let lty = AstNodes[lb].ty;
+            if is_option_type(lty) {
+                if op == 61 { Out.str("(not "); }
+                if AstNodes[rc].kind == 150 {
+                    Out.str("(not "); prover_emit_flat_expr(fi, lb, res_prefix); Out.str("_some)");
+                } else if AstNodes[rc].kind == 151 {
+                    Out.str("(and "); prover_emit_flat_expr(fi, lb, res_prefix); Out.str("_some (= ");
+                    prover_emit_flat_expr(fi, lb, res_prefix); Out.str("_v ");
+                    prover_emit_flat_expr(fi, AstNodes[rc].a, res_prefix); Out.str("))");
+                } else {
+                    Out.str("(= "); prover_emit_flat_expr(fi, lb, res_prefix); Out.str("_some ");
+                    prover_emit_flat_expr(fi, rc, res_prefix); Out.str("_some)");
+                }
+                if op == 61 { Out.str(")"); }
+                return;
+            }
+            if is_result_type(lty) {
+                if op == 61 { Out.str("(not "); }
+                if AstNodes[rc].kind == 190 {
+                    Out.str("(and "); prover_emit_flat_expr(fi, lb, res_prefix); Out.str("_ok (= ");
+                    prover_emit_flat_expr(fi, lb, res_prefix); Out.str("_v ");
+                    prover_emit_flat_expr(fi, AstNodes[rc].a, res_prefix); Out.str("))");
+                } else if AstNodes[rc].kind == 191 {
+                    Out.str("(and (not "); prover_emit_flat_expr(fi, lb, res_prefix); Out.str("_ok) (= ");
+                    prover_emit_flat_expr(fi, lb, res_prefix); Out.str("_e ");
+                    prover_emit_flat_expr(fi, AstNodes[rc].a, res_prefix); Out.str("))");
+                } else {
+                    Out.str("(= "); prover_emit_flat_expr(fi, lb, res_prefix); Out.str("_ok ");
+                    prover_emit_flat_expr(fi, rc, res_prefix); Out.str("_ok)");
+                }
+                if op == 61 { Out.str(")"); }
+                return;
+            }
+            if op == 61 {
+                Out.str("(not (= ");
+                prover_emit_flat_expr(fi, lb, res_prefix);
+                Out.str(" ");
+                prover_emit_flat_expr(fi, rc, res_prefix);
+                Out.str("))");
+                return;
+            }
+        }
+        Out.str(smt_operator(op, AstNodes[nid].ty == 7));
+        prover_emit_flat_expr(fi, lb, res_prefix);
+        Out.str(" ");
+        prover_emit_flat_expr(fi, rc, res_prefix);
+        Out.str(")");
+        return;
+    }
+    Out.str("true");
+}
+
+pub fn prover_emit_flat_req(fi: u64)
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
+{
+    Out.str("(and true");
+    let mut cur = Fns[fi].req_head;
+    while cur != 0 {
+        Out.str(" ");
+        prover_emit_flat_expr(fi, ListItems[cur].node_id, "");
+        cur = ListItems[cur].next;
+    }
+    Out.str(")");
+}
+
+pub fn prover_emit_flat_ens(fi: u64, res_prefix: str)
+    uses { State, Methods, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Io, Out, Console }
+{
+    Out.str("(and true");
+    let mut cur = Fns[fi].ens_head;
+    while cur != 0 {
+        Out.str(" ");
+        prover_emit_flat_expr(fi, ListItems[cur].node_id, res_prefix);
+        cur = ListItems[cur].next;
+    }
+    Out.str(")");
+}
+
+pub fn prover_format_flat_model(prefix: str, ty: u64, depth: u64) -> str
+    uses { State, Tokens, AstNodes, Params, SmtModel }
+{
+    if depth > 4 { return "..."; }
+    if is_state_type(ty) && !is_union_type(ty) {
+        let def = state_def(ty);
+        let fam = AstNodes[def].c;
+        let payload = AstNodes[def].d;
+        let mut sb = StrBuf.with_capacity(64);
+        if fam < AstNodes.len() {
+            let ft = AstNodes[fam].tok;
+            sb.push_slice(State[0].text, Tokens[ft].start, Tokens[ft].start + Tokens[ft].len);
+            sb.push_str("<");
+        }
+        let st = AstNodes[def].tok;
+        sb.push_slice(State[0].text, Tokens[st].start, Tokens[st].start + Tokens[st].len);
+        sb.push_str("> { ");
+        if AstNodes[def].b == 1 {
+            let fn_t = Params[AstNodes[def].a].name_tok;
+            sb.push_slice(State[0].text, Tokens[fn_t].start, Tokens[fn_t].start + Tokens[fn_t].len);
+            sb.push_str(": ");
+            sb.push_str(prover_format_flat_model(prefix, payload, depth + 1));
+        } else {
+            let head = AstNodes[def].a;
+            let cnt = AstNodes[def].b;
+            let mut i: u64 = 0;
+            while i < cnt {
+                if i > 0 { sb.push_str(", "); }
+                let fn_t = Params[head + i].name_tok;
+                sb.push_slice(State[0].text, Tokens[fn_t].start, Tokens[fn_t].start + Tokens[fn_t].len);
+                sb.push_str(": ");
+                let mut sub = StrBuf.with_capacity(prefix.len() + 8);
+                sub.push_str(prefix); sub.push_str("_f"); sub.push_u64(i);
+                sb.push_str(prover_format_flat_model(sub.as_str(), Params[head + i].ty, depth + 1));
+                i += 1;
+            }
+        }
+        sb.push_str(" }");
+        return sb.as_str();
+    }
+    if prover_is_scalar_ty(ty) {
+        return smt_model_val_str(prefix);
+    }
+    if is_struct_type(ty) {
+        let def = struct_def(ty);
+        let head = AstNodes[def].a;
+        let cnt = AstNodes[def].b;
+        let mut sb = StrBuf.with_capacity(64);
+        sb.push_str("{ ");
+        let mut i: u64 = 0;
+        while i < cnt {
+            if i > 0 { sb.push_str(", "); }
+            let fn_t = Params[head + i].name_tok;
+            sb.push_slice(State[0].text, Tokens[fn_t].start, Tokens[fn_t].start + Tokens[fn_t].len);
+            sb.push_str(": ");
+            let mut sub = StrBuf.with_capacity(prefix.len() + 8);
+            sub.push_str(prefix); sub.push_str("_f"); sub.push_u64(i);
+            sb.push_str(prover_format_flat_model(sub.as_str(), Params[head + i].ty, depth + 1));
+            i += 1;
+        }
+        sb.push_str(" }");
+        return sb.as_str();
+    }
+    if is_option_type(ty) {
+        let mut ks = StrBuf.with_capacity(prefix.len() + 8);
+        ks.push_str(prefix); ks.push_str("_some");
+        if smt_model_val_str(ks.as_str()) == "false" {
+            return "None";
+        }
+        let mut kv = StrBuf.with_capacity(prefix.len() + 4);
+        kv.push_str(prefix); kv.push_str("_v");
+        let mut sb = StrBuf.with_capacity(48);
+        sb.push_str("Some(");
+        sb.push_str(prover_format_flat_model(kv.as_str(), option_payload(ty), depth + 1));
+        sb.push_str(")");
+        return sb.as_str();
+    }
+    if is_result_type(ty) {
+        let mut ko = StrBuf.with_capacity(prefix.len() + 8);
+        ko.push_str(prefix); ko.push_str("_ok");
+        if smt_model_val_str(ko.as_str()) == "true" {
+            let mut kv = StrBuf.with_capacity(prefix.len() + 4);
+            kv.push_str(prefix); kv.push_str("_v");
+            let mut sb = StrBuf.with_capacity(48);
+            sb.push_str("Ok(");
+            sb.push_str(prover_format_flat_model(kv.as_str(), result_payload(ty, 1), depth + 1));
+            sb.push_str(")");
+            return sb.as_str();
+        }
+        let mut ke = StrBuf.with_capacity(prefix.len() + 4);
+        ke.push_str(prefix); ke.push_str("_e");
+        let mut sb = StrBuf.with_capacity(48);
+        sb.push_str("Err(");
+        sb.push_str(prover_format_flat_model(ke.as_str(), result_payload(ty, 0), depth + 1));
+        sb.push_str(")");
+        return sb.as_str();
+    }
+    "0"
 }

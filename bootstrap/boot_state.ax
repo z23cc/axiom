@@ -330,6 +330,8 @@ pub table SessConfig {
     entry_path: str,
     head_rev: u64,
     is_open: bool,
+    loaded_sess: str,
+    loaded_gen: u64,
 }
 
 pub table SessHead {
@@ -350,6 +352,7 @@ pub table SessMeta {
     name: str,
     base_rev: u64,
     active: bool,
+    draft_gen: u64,
 }
 
 pub table SessDraft {
@@ -364,4 +367,12 @@ pub table SessOps {
     target: str,
     fn_name: str,
     code: str,
+    file_path: str,
+}
+
+pub table SessCheckpoints {
+    name: str,
+    rev: u64,
+    path: str,
+    content: str,
 }

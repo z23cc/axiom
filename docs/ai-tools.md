@@ -298,20 +298,21 @@ daemon replies and MCP tool errors have their own envelopes.
 
 ## Choose the right check & agent primitive
 
-- **Semantic graph & spec-first diff** — `./axiom graph FILE [--write] --json` computes De Bruijn alpha-equivalent `SpecHash`, `ImplHash`, and `WitnessHash` for every function; `./axiom audit OLD NEW --json` isolates `spec_changed` from `impl_only_changed` (zero upstream re-proof when `SpecHash` is preserved).
-- **Contract-only Hole Capsule** — `./axiom capsule FILE TARGET [--budget N] --json` (MCP v2 `axiom_capsule`) returns only the focus function, typed hole context (including inside linear `typestate` functions), and callee `SpecNode` signatures/contracts without callee bodies.
-- **Spec-Vault-locked edits** — `./axiom apply FILE --op fill_hole|replace_body|add_fn --target T --code C [--write] --json` (MCP v2 `axiom_apply`) verifies the full multi-file workspace via in-memory `VfsOverlay` and rejects unauthorized `SpecHash` changes with `SPEC_MUTATION_FORBIDDEN`.
+- **Hierarchical semantic graph & spec-first diff** — `./axiom graph FILE [--summary|--full|--module M|--filter P|--only-holes|--write] --json` computes De Bruijn alpha-equivalent `SpecHash`, `ImplHash`, and `WitnessHash` (auto-summarizing repos > 64 nodes for >100× smaller map payloads); `./axiom audit OLD NEW --json` isolates `spec_changed` from `impl_only_changed`; `./axiom verify-witness FILE --json` runs a ~2 ms 0-reproof cryptographic witness CI gate.
+- **Schema-complete `HoleCapsule v2`** — `./axiom capsule FILE TARGET [--budget N] --json` (MCP v2 `axiom_capsule`) returns `axiom.capsule.v2` with the focus function, typed hole context, callee `SpecNode` signatures/contracts (zero bodies), plus `type_defs` (`struct`/`enum`/`typestate`), `table_defs`, `dep_methods`, and live `spec_audit`.
+- **Zero-LLM symbolic synthesis & hybrid Treefinement** — `./axiom synth FILE [--target ?hole] [--write] [--json]` (and `session` `{"op":"synth"}`) directly synthesizes and formally verifies contract-directed (`struct`, nested `typestate`, piecewise ITE) and CEGIS holes (`max2`, `abs_diff`, multi-file deltas) with 0 LLM tokens; [sdk/axiom_search.py](../sdk/axiom_search.py) layers counterexample-guided Treefinement on top.
+- **Spec-Vault-locked edits** — `./axiom apply FILE --op fill_hole|replace_body|add_fn|add_type --target T --code C [--write] --json` (MCP v2 `axiom_apply`) verifies via sub-ms CoW `fork()`+pipe on live `VfsOverlay` and hard-rejects unauthorized `SpecHash` changes with `SPEC_MUTATION_FORBIDDEN`.
 - **Isolated contract proposals** — `./axiom propose-spec FILE --fn FN --code CODE` (MCP v2 `axiom_propose_spec`) evaluates proposed contract changes without writing to disk, reporting caller blast radius and anti-spec-hacking findings.
-- **Anti-spec-hacking & distinguishing traces** — `./axiom spec-audit FILE [--fn FN] --json` (MCP v2 `axiom_audit`) runs 100% locally in `boot_smt.ax` (zero Z3) to classify contracts as `TIGHT_CATEGORICAL`, `UNDER_SPECIFIED`, `WEAK_TRIVIAL` (with concrete trivial witness), or `VACUOUS_REQUIRES`, and synthesizes concrete `{ inputs, legal_output_a, legal_output_b }` distinguishing traces when multiple outputs satisfy `ensures`.
-- **Multi-agent transactional sessions** — `./axiom session` keeps the multi-file workspace in memory with isolated agent drafts (`begin`), dense RLVR step telemetry (`apply`), and automatic semantic rebase/merge across concurrent agents editing disjoint functions or disjoint typed holes (`commit`).
+- **Structured anti-spec-hacking & distinguishing traces** — `./axiom spec-audit FILE [--fn FN] --json` (MCP v2 `axiom_audit`) runs 100% locally in `boot_smt.ax` (16-var zero-Z3 SMT with scalarized `struct`/`typestate`/`Option`/`Result`) to classify contracts as `TIGHT_CATEGORICAL`, `UNDER_SPECIFIED`, `WEAK_TRIVIAL`, or `VACUOUS_REQUIRES` with concrete distinguishing traces.
+- **Sub-ms multi-agent transactional sessions** — `./axiom session` keeps the multi-file workspace and warm AST+graph cache in memory with isolated drafts (`begin`), `synth`, multi-file `add_fn`/`add_type` (`file` target), `checkpoint`/`revert`, dense RLVR telemetry (`apply`), and automatic semantic rebase/merge on `commit`.
 - **One-shot self-healing & simulation** — `./axiom heal FILE --write --json`, `./axiom sim FILE --json`, `./axiom fuzz FILE --fn FN --json`, `./axiom cluster-sim FILE --json`, and `./axiom mir FILE --json`.
 
 ## Short agent workflow
 
 1. Start with [`./axiom primer`](primer.md) and `./axiom mcp --v2` (5 tools: `axiom_map`, `axiom_capsule`, `axiom_apply`, `axiom_propose_spec`, `axiom_audit`).
-2. Call `axiom_map` to discover symbols, `SpecHash`es, and open typed holes (`?name`).
-3. Call `axiom_capsule` on a target hole or function to fetch minimal contract-only context plus live `spec_audit`.
-4. Fill holes or update bodies via `axiom_apply` (or `./axiom session` for multi-agent swarms); `SpecHash` remains locked against silent weakening.
-5. For intentional contract changes, submit through `axiom_propose_spec` and review the caller impact and distinguishing-trace report before committing.
+2. Call `axiom_map` (auto-summarized on large repos; drill down with `module`/`filter`/`only_holes`) to discover symbols, `SpecHash`es, and open typed holes (`?name`).
+3. Run `./axiom synth` (or `session` `{"op":"synth"}`) to auto-close deterministic and CEGIS holes with 0 LLM tokens, then call `axiom_capsule` (`HoleCapsule v2`) on remaining holes to fetch schema-complete contract-only context plus live `spec_audit`.
+4. Fill holes or update bodies via `axiom_apply` (or `./axiom session` / [sdk/axiom_search.py](../sdk/axiom_search.py) for counterexample-guided Treefinement); `SpecHash` remains locked against silent weakening.
+5. For intentional contract changes, submit through `axiom_propose_spec` and review the caller impact and distinguishing-trace report before committing; gate CI with `./axiom verify-witness FILE --json`.
 
-See [Post-Text Agent Substrate](post-text-substrate.md) for full protocol details and [sdk/axiom_rlvr.py](../sdk/axiom_rlvr.py) for the RLVR environment wrapper.
+See [Post-Text Agent Substrate](post-text-substrate.md) for full protocol details, [sdk/axiom_rlvr.py](../sdk/axiom_rlvr.py) for the RLVR gym, and [sdk/axiom_search.py](../sdk/axiom_search.py) for the hybrid synthesis engine.

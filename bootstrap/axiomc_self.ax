@@ -25,6 +25,7 @@ import boot_graph;
 import boot_cache;
 import boot_spec_audit;
 import boot_tools;
+import boot_synth;
 import boot_session;
 import boot_lsp;
 
@@ -712,7 +713,7 @@ fn is_low_level_flag(flag: str) -> bool {
 }
 
 fn main() -> u64
-    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, AuditSnap, AuditDiff, SmtModel, SessConfig, SessHead, SessSymHead, SessMeta, SessDraft, SessOps, Io, Ffi, Out, Console }
+    uses { State, Words, Symbols, Types, Methods, Constructs, LoadedMods, Imports, Tokens, LibraryItems, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Guards, Conts, CallTmps, StrPool, CodeBytes, A64Words, FnOffsets, CallSites, ObjFixups, X64Mem, MirFns, MirBlocks, MirInsts, OptNodes, VfsOverlay, CacheState, GraphNodes, AuditSnap, AuditDiff, SmtModel, SessConfig, SessHead, SessSymHead, SessMeta, SessDraft, SessOps, SessCheckpoints, Io, Ffi, Out, Console }
 {
     let args = Io.argc();
     let first = Io.arg(1).unwrap_or("");
@@ -734,14 +735,24 @@ fn main() -> u64
         if is_mode(sub, "graph") {
             let mut json_m = false;
             let mut write_m = false;
+            let mut sum_m = false;
+            let mut full_m = false;
+            let mut only_h = false;
+            let mut mod_f = "";
+            let mut pfx_f = "";
             let mut ai: u64 = 5;
             while ai < args {
                 let a = Io.arg(ai).unwrap_or("");
-                if is_mode(a, "--json") { json_m = true; }
-                if is_mode(a, "--write") { write_m = true; }
-                ai += 1;
+                if is_mode(a, "--json") { json_m = true; ai += 1; }
+                else if is_mode(a, "--write") { write_m = true; ai += 1; }
+                else if is_mode(a, "--summary") { sum_m = true; ai += 1; }
+                else if is_mode(a, "--full") { full_m = true; ai += 1; }
+                else if is_mode(a, "--only-holes") { only_h = true; ai += 1; }
+                else if is_mode(a, "--module") && ai + 1 < args { mod_f = Io.arg(ai + 1).unwrap_or(""); ai += 2; }
+                else if is_mode(a, "--filter") && ai + 1 < args { pfx_f = Io.arg(ai + 1).unwrap_or(""); ai += 2; }
+                else { ai += 1; }
             }
-            sys_stdout(tool_graph(target, write_m, json_m));
+            sys_stdout(tool_graph_query(target, write_m, mod_f, pfx_f, only_h, sum_m, full_m, json_m));
             Io.exit(0);
             return 0;
         }
@@ -752,14 +763,24 @@ fn main() -> u64
         let path = Io.arg(2).unwrap_or("");
         let mut write_m = false;
         let mut json_m = false;
+        let mut sum_m = false;
+        let mut full_m = false;
+        let mut only_h = false;
+        let mut mod_f = "";
+        let mut pfx_f = "";
         let mut ai: u64 = 3;
         while ai < args {
             let a = Io.arg(ai).unwrap_or("");
-            if is_mode(a, "--write") { write_m = true; }
-            if is_mode(a, "--json") { json_m = true; }
-            ai += 1;
+            if is_mode(a, "--write") { write_m = true; ai += 1; }
+            else if is_mode(a, "--json") { json_m = true; ai += 1; }
+            else if is_mode(a, "--summary") { sum_m = true; ai += 1; }
+            else if is_mode(a, "--full") { full_m = true; ai += 1; }
+            else if is_mode(a, "--only-holes") { only_h = true; ai += 1; }
+            else if is_mode(a, "--module") && ai + 1 < args { mod_f = Io.arg(ai + 1).unwrap_or(""); ai += 2; }
+            else if is_mode(a, "--filter") && ai + 1 < args { pfx_f = Io.arg(ai + 1).unwrap_or(""); ai += 2; }
+            else { ai += 1; }
         }
-        sys_stdout(tool_graph(path, write_m, json_m));
+        sys_stdout(tool_graph_query(path, write_m, mod_f, pfx_f, only_h, sum_m, full_m, json_m));
         Io.exit(0);
         return 0;
     }
@@ -769,6 +790,40 @@ fn main() -> u64
         let json_m = args >= 5 && is_mode(Io.arg(4).unwrap_or(""), "--json");
         sys_stdout(tool_audit_diff(old_p, new_p, json_m));
         Io.exit(0);
+        return 0;
+    }
+    if args >= 3 && is_mode(first, "verify-witness") {
+        let path = Io.arg(2).unwrap_or("");
+        let json_m = args >= 4 && is_mode(Io.arg(3).unwrap_or(""), "--json");
+        let res = tool_verify_witness(path, json_m);
+        sys_stdout(res);
+        if tool_json_get_str(res, "status") == "ok" {
+            Io.exit(0);
+        } else {
+            Io.exit(1);
+        }
+        return 0;
+    }
+    if args >= 3 && is_mode(first, "synth") {
+        let path = Io.arg(2).unwrap_or("");
+        let mut target_h = "";
+        let mut write_m = false;
+        let mut json_m = false;
+        let mut ai: u64 = 3;
+        while ai < args {
+            let a = Io.arg(ai).unwrap_or("");
+            if is_mode(a, "--target") && ai + 1 < args { target_h = Io.arg(ai + 1).unwrap_or(""); ai += 2; }
+            else if is_mode(a, "--write") { write_m = true; ai += 1; }
+            else if is_mode(a, "--json") { json_m = true; ai += 1; }
+            else { ai += 1; }
+        }
+        let res = tool_synth(path, target_h, write_m, json_m);
+        sys_stdout(res);
+        if tool_json_get_str(res, "status") == "synthesized" {
+            Io.exit(0);
+        } else {
+            Io.exit(1);
+        }
         return 0;
     }
     if args >= 3 && is_mode(first, "spec-audit") {

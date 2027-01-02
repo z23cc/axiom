@@ -394,7 +394,7 @@ fn smt_small_lit(nk: Vec<u64>, na: Vec<u64>, nb: Vec<u64>, id: u64, mut out_k: V
     false
 }
 
-// Allocate or reuse a dense IntVar slot (0..7) for original variable id `vid`.
+// Allocate or reuse a dense IntVar slot (0..15) for original variable id `vid`.
 fn smt_intern_int_var(
     vid: u64,
     mut nk: Vec<u64>, mut nt: Vec<u64>, mut na: Vec<u64>, mut nb: Vec<u64>, mut nc: Vec<u64>,
@@ -403,16 +403,16 @@ fn smt_intern_int_var(
     let mut ii: u64 = 0;
     let icnt = used[0];
     while ii < icnt {
-        if used[11 + ii] == vid {
+        if used[19 + ii] == vid {
             return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 3, 1, ii, 0, 0);
         }
         ii += 1;
     }
-    if icnt >= 8 {
+    if icnt >= 16 {
         used[2] = 1;
         return 0;
     }
-    used[11 + icnt] = vid;
+    used[19 + icnt] = vid;
     used[0] = icnt + 1;
     smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 3, 1, icnt, 0, 0)
 }
@@ -421,8 +421,8 @@ fn smt_alloc_fresh_int_var(
     mut nk: Vec<u64>, mut nt: Vec<u64>, mut na: Vec<u64>, mut nb: Vec<u64>, mut nc: Vec<u64>,
     mut used: Vec<u64>
 ) -> u64 {
-    let vid = used[20];
-    used[20] = vid + 1;
+    let vid = used[36];
+    used[36] = vid + 1;
     smt_intern_int_var(vid, mut nk, mut nt, mut na, mut nb, mut nc, mut used)
 }
 
@@ -529,7 +529,7 @@ fn smt_lower_mod(
     }
     let r = smt_alloc_fresh_int_var(mut nk, mut nt, mut na, mut nb, mut nc, mut used);
     if r == 0 { return 0; }
-    used[19] = 1; // sound over-approximation flag (UNSAT valid; SAT falls back to Z3)
+    used[35] = 1; // sound over-approximation flag (UNSAT valid; SAT falls back to Z3)
     let zero = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 2, 1, 0, 0, 0);
     let r_ge0 = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 12, 0, zero, r, 0);
     let r_ltm = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 11, 0, r, mod_n, 0);
@@ -614,6 +614,123 @@ fn smt_try_const_s128(nk: Vec<u64>, na: Vec<u64>, nb: Vec<u64>, id: u64, mut out
     false
 }
 
+// Helper: intern a BoolVar with original id `bvid` into `used[3..19]` (max 16 Bool vars).
+fn smt_intern_bool_var(
+    bvid: u64,
+    mut nk: Vec<u64>, mut nt: Vec<u64>, mut na: Vec<u64>, mut nb: Vec<u64>, mut nc: Vec<u64>,
+    mut used: Vec<u64>
+) -> u64 {
+    let mut bi: u64 = 0;
+    let bcnt = used[1];
+    while bi < bcnt {
+        if used[3 + bi] == bvid {
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 4, 0, bi, 0, 0);
+        }
+        bi += 1;
+    }
+    if bcnt >= 16 {
+        used[2] = 1;
+        return 0;
+    }
+    used[3 + bcnt] = bvid;
+    used[1] = bcnt + 1;
+    smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 4, 0, bcnt, 0, 0)
+}
+
+// Parse record selector name `f<digits>_<idx>` -> returns `idx + 1`, or `0` if not a selector.
+fn smt_parse_rec_sel(s: str, st: u64, en: u64) -> u64 {
+    if en < st + 4 || s.byte_at_or(st, 0) != 102 { return 0; }
+    let mut i = st + 1;
+    let mut saw_d1 = false;
+    while i < en {
+        let ch = s.byte_at_or(i, 0);
+        if ch >= 48 && ch <= 57 { saw_d1 = true; i += 1; }
+        else { break; }
+    }
+    if !saw_d1 || i >= en || s.byte_at_or(i, 0) != 95 { return 0; }
+    i += 1;
+    if i >= en { return 0; }
+    let mut idx: u64 = 0;
+    while i < en {
+        let ch = s.byte_at_or(i, 0);
+        if ch < 48 || ch > 57 { return 0; }
+        idx = idx * 10 + (ch - 48);
+        i += 1;
+    }
+    idx + 1
+}
+
+// Project field `idx` out of a `RecCons` (nk=29) or `RecIte` (nk=30) node (`nt == 5`).
+fn smt_rec_proj(
+    rec: u64, idx: u64,
+    mut nk: Vec<u64>, mut nt: Vec<u64>, mut na: Vec<u64>, mut nb: Vec<u64>, mut nc: Vec<u64>,
+    depth: u64
+) -> u64 {
+    if rec == 0 || depth > 16 { return 0; }
+    if nk[rec] == 29 {
+        let mut cur = rec;
+        let mut k: u64 = 0;
+        while cur != 0 && k < idx {
+            cur = nb[cur];
+            k += 1;
+        }
+        if cur == 0 || nk[cur] != 29 { return 0; }
+        return na[cur];
+    }
+    if nk[rec] == 30 {
+        let tv = smt_rec_proj(nb[rec], idx, mut nk, mut nt, mut na, mut nb, mut nc, depth + 1);
+        let ev = smt_rec_proj(nc[rec], idx, mut nk, mut nt, mut na, mut nb, mut nc, depth + 1);
+        if tv == 0 || ev == 0 || nt[tv] != nt[ev] { return 0; }
+        if nt[tv] == 0 { return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 15, 0, na[rec], tv, ev); }
+        if nt[tv] == 1 { return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 16, 1, na[rec], tv, ev); }
+        if nt[tv] == 5 { return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 30, 5, na[rec], tv, ev); }
+        return 0;
+    }
+    0
+}
+
+// Structural equality between two `RecCons` / `RecIte` record nodes (`nt == 5`).
+fn smt_rec_eq(
+    r1: u64, r2: u64,
+    mut nk: Vec<u64>, mut nt: Vec<u64>, mut na: Vec<u64>, mut nb: Vec<u64>, mut nc: Vec<u64>,
+    depth: u64
+) -> u64 {
+    if r1 == 0 || r2 == 0 || depth > 16 { return 0; }
+    if nk[r1] == 30 {
+        let te = smt_rec_eq(nb[r1], r2, mut nk, mut nt, mut na, mut nb, mut nc, depth + 1);
+        let ee = smt_rec_eq(nc[r1], r2, mut nk, mut nt, mut na, mut nb, mut nc, depth + 1);
+        if te == 0 || ee == 0 { return 0; }
+        return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 15, 0, na[r1], te, ee);
+    }
+    if nk[r2] == 30 {
+        let te = smt_rec_eq(r1, nb[r2], mut nk, mut nt, mut na, mut nb, mut nc, depth + 1);
+        let ee = smt_rec_eq(r1, nc[r2], mut nk, mut nt, mut na, mut nb, mut nc, depth + 1);
+        if te == 0 || ee == 0 { return 0; }
+        return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 15, 0, na[r2], te, ee);
+    }
+    if nk[r1] != 29 || nk[r2] != 29 || nc[r1] != nc[r2] { return 0; }
+    let mut c1 = r1;
+    let mut c2 = r2;
+    let mut acc: u64 = 0;
+    while c1 != 0 && c2 != 0 {
+        let f1 = na[c1];
+        let f2 = na[c2];
+        if nt[f1] != nt[f2] { return 0; }
+        let mut feq: u64 = 0;
+        if nt[f1] == 0 { feq = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 9, 0, f1, f2, 0); }
+        else if nt[f1] == 1 { feq = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 10, 0, f1, f2, 0); }
+        else if nt[f1] == 5 { feq = smt_rec_eq(f1, f2, mut nk, mut nt, mut na, mut nb, mut nc, depth + 1); }
+        else { return 0; }
+        if feq == 0 { return 0; }
+        if acc == 0 { acc = feq; }
+        else { acc = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 6, 0, acc, feq, 0); }
+        c1 = nb[c1];
+        c2 = nb[c2];
+    }
+    if c1 != 0 || c2 != 0 || acc == 0 { return 0; }
+    acc
+}
+
 // Parse one SMT-LIB2 expression starting at `cur[0]` (updated in place).
 // `used` layout (size 24):
 //   [0] = int_var_count (0..8)
@@ -683,6 +800,32 @@ fn smt_parse_expr(
         if entry < 1000000 {
             return entry;
         }
+        if entry >= 7000000 {
+            // ADT Record constant (`R<def>`): lazily expand into a `RecCons` chain of Int/Bool vars!
+            let enc = entry - 7000000;
+            let rec_id = enc / 4096;
+            let spec = enc % 4096;
+            let arity = spec / 256;
+            let bmask = spec % 256;
+            if arity == 0 || arity > 8 { return 0; }
+            let mut tail: u64 = 0;
+            let mut fi = arity;
+            while fi > 0 {
+                fi -= 1;
+                let fid = 200000 + rec_id * 16 + fi;
+                let fn_node = if ((bmask >> fi) & 1) != 0 {
+                    smt_intern_bool_var(fid, mut nk, mut nt, mut na, mut nb, mut nc, mut used)
+                } else {
+                    smt_intern_int_var(fid, mut nk, mut nt, mut na, mut nb, mut nc, mut used)
+                };
+                if fn_node == 0 { return 0; }
+                tail = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 29, 5, fn_node, tail, arity - fi);
+            }
+            return tail;
+        }
+        if entry >= 6000000 {
+            return 0;
+        }
         if entry >= 5000000 {
             // `Vec` constant: `vec_id = entry - 5000000` -> `(mkvec IntVar(100000+id) ArrBase(100000+id))`
             let vec_id = entry - 5000000;
@@ -707,22 +850,7 @@ fn smt_parse_expr(
         if entry < 2000000 {
             return smt_intern_int_var(entry - 1000000, mut nk, mut nt, mut na, mut nb, mut nc, mut used);
         }
-        let bvid = entry - 2000000;
-        let mut bi: u64 = 0;
-        let bcnt = used[1];
-        while bi < bcnt {
-            if used[3 + bi] == bvid {
-                return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 4, 0, bi, 0, 0);
-            }
-            bi += 1;
-        }
-        if bcnt >= 8 {
-            used[2] = 1;
-            return 0;
-        }
-        used[3 + bcnt] = bvid;
-        used[1] = bcnt + 1;
-        return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 4, 0, bcnt, 0, 0);
+        return smt_intern_bool_var(entry - 2000000, mut nk, mut nt, mut na, mut nb, mut nc, mut used);
     }
 
     // List `(op arg1 ...)`
@@ -1054,8 +1182,16 @@ fn smt_parse_expr(
         let mut i: u64 = 0;
         while i + 1 < argc {
             if nt[args[i + 1]] != ty0 { return 0; }
-            let eqk: u64 = if ty0 == 0 { 9 } else { 10 };
-            let mut cmp_n = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, eqk, 0, args[i], args[i + 1], 0);
+            let mut cmp_n: u64 = 0;
+            if ty0 == 5 {
+                cmp_n = smt_rec_eq(args[i], args[i + 1], mut nk, mut nt, mut na, mut nb, mut nc, 0);
+                if cmp_n == 0 { return 0; }
+            } else if ty0 == 0 || ty0 == 1 {
+                let eqk: u64 = if ty0 == 0 { 9 } else { 10 };
+                cmp_n = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, eqk, 0, args[i], args[i + 1], 0);
+            } else {
+                return 0;
+            }
             if is_dist {
                 cmp_n = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 5, 0, cmp_n, 0, 0);
             }
@@ -1108,7 +1244,29 @@ fn smt_parse_expr(
         if nt[args[1]] == 4 {
             return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 28, 4, args[0], args[1], args[2]);
         }
+        if nt[args[1]] == 5 {
+            return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 30, 5, args[0], args[1], args[2]);
+        }
         return 0;
+    }
+    // ADT record constructor `mk<def>` (e.g. `(mk4 a b)`) -> `RecCons` chain (`nk=29, nt=5`)!
+    if op_e > op_s + 2 && s.byte_at_or(op_s, 0) == 109 && s.byte_at_or(op_s + 1, 0) == 107
+        && s.byte_at_or(op_s + 2, 0) >= 48 && s.byte_at_or(op_s + 2, 0) <= 57
+    {
+        if argc == 0 { return 0; }
+        let mut tail: u64 = 0;
+        let mut ri = argc;
+        while ri > 0 {
+            ri -= 1;
+            tail = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 29, 5, args[ri], tail, argc - ri);
+        }
+        return tail;
+    }
+    // ADT record selector `f<def>_<idx>` (e.g. `(f4_0 r)`) -> exact field projection!
+    let sel_idx1 = smt_parse_rec_sel(s, op_s, op_e);
+    if sel_idx1 > 0 {
+        if argc != 1 || nt[args[0]] != 5 { return 0; }
+        return smt_rec_proj(args[0], sel_idx1 - 1, mut nk, mut nt, mut na, mut nb, mut nc, 0);
     }
     if s.slice_eq(op_s, op_e, "mkvec") {
         if argc != 2 || nt[args[0]] != 1 || nt[args[1]] != 3 { return 0; }
@@ -1218,7 +1376,7 @@ fn smt_parse_expr(
             break;
         }
     }
-    if fn_entry >= 3000000 {
+    if fn_entry >= 3000000 && fn_entry < 4000000 {
         let fidx = fn_entry - 3000000;
         let saved_pos = cur[0];
         let saved_env = env_s.len();
@@ -1428,10 +1586,10 @@ fn smt_collect_breakpoints(
 // Exact Integer GCD Tightening + Verified Integer Back-Substitution)
 // ----------------------------------------------------------------------------
 
-// Flatten an Int DAG node into linear form `sum(lin[0..8] * x_j) + (lin[8], lin[9])`
+// Flatten an Int DAG node into linear form `sum(lin[0..16] * x_j) + (lin[16], lin[17])`
 // under current `ite_pick` choices (`0=undecided, 1=then, 2=else`).
 // Returns:
-//   0 = success (linear form written to `lin[0..10]`)
+//   0 = success (linear form written to `lin[0..18]`)
 //   1 = overflow / unsupported (caller must return UNKNOWN=2)
 //   id >= 2 = needs branch split on `IteInt` node `id`!
 fn smt_linearize_int(
@@ -1443,17 +1601,17 @@ fn smt_linearize_int(
     let k = nk[id];
     if k == 2 {
         let mut j: u64 = 0;
-        while j < 8 { lin[j] = 0; j += 1; }
-        lin[8] = na[id];
-        lin[9] = nb[id];
+        while j < 16 { lin[j] = 0; j += 1; }
+        lin[16] = na[id];
+        lin[17] = nb[id];
         return 0;
     }
     if k == 3 {
         let mut j: u64 = 0;
-        while j < 8 { lin[j] = 0; j += 1; }
+        while j < 16 { lin[j] = 0; j += 1; }
         lin[na[id]] = 1;
-        lin[8] = 0;
-        lin[9] = 0;
+        lin[16] = 0;
+        lin[17] = 0;
         return 0;
     }
     if k == 16 {
@@ -1469,25 +1627,25 @@ fn smt_linearize_int(
         if r1 != 0 { return r1; }
         let mut rhs: Vec<u64> = [];
         let mut j: u64 = 0;
-        while j < 10 { rhs.push(0); j += 1; }
+        while j < 18 { rhs.push(0); j += 1; }
         let r2 = smt_linearize_int(nk, na, nb, nc, nb[id], ite_pick, mut rhs, depth + 1);
         if r2 != 0 { return r2; }
-        if !s128_safe_mul(lin[8]) || !s128_safe_mul(rhs[8]) { return 1; }
+        if !s128_safe_mul(lin[16]) || !s128_safe_mul(rhs[16]) { return 1; }
         j = 0;
-        while j < 8 {
+        while j < 16 {
             let v = if k == 17 { lin[j] +% rhs[j] } else { lin[j] -% rhs[j] };
             if sc_abs(v) > 1000000000 { return 1; }
             lin[j] = v;
             j += 1;
         }
         if k == 17 {
-            let nl = s128_add_lo(lin[9], rhs[9]);
-            lin[8] = s128_add_hi(lin[8], lin[9], rhs[8], rhs[9]);
-            lin[9] = nl;
+            let nl = s128_add_lo(lin[17], rhs[17]);
+            lin[16] = s128_add_hi(lin[16], lin[17], rhs[16], rhs[17]);
+            lin[17] = nl;
         } else {
-            let nl = s128_sub_lo(lin[9], rhs[9]);
-            lin[8] = s128_sub_hi(lin[8], lin[9], rhs[8], rhs[9]);
-            lin[9] = nl;
+            let nl = s128_sub_lo(lin[17], rhs[17]);
+            lin[16] = s128_sub_hi(lin[16], lin[17], rhs[16], rhs[17]);
+            lin[17] = nl;
         }
         return 0;
     }
@@ -1495,9 +1653,9 @@ fn smt_linearize_int(
         let r1 = smt_linearize_int(nk, na, nb, nc, na[id], ite_pick, mut lin, depth + 1);
         if r1 != 0 { return r1; }
         let c = nb[id];
-        if !s128_safe_mul(lin[8]) { return 1; }
+        if !s128_safe_mul(lin[16]) { return 1; }
         let mut j: u64 = 0;
-        while j < 8 {
+        while j < 16 {
             let a = lin[j];
             let am = sc_abs(a);
             let cm = sc_abs(c);
@@ -1507,15 +1665,15 @@ fn smt_linearize_int(
             lin[j] = prod;
             j += 1;
         }
-        let nl = s128_mul_i64_lo(lin[8], lin[9], c);
-        lin[8] = s128_mul_i64_hi(lin[8], lin[9], c);
-        lin[9] = nl;
+        let nl = s128_mul_i64_lo(lin[16], lin[17], c);
+        lin[16] = s128_mul_i64_hi(lin[16], lin[17], c);
+        lin[17] = nl;
         return 0;
     }
     1
 }
 
-// Append a normalized inequality `sum(row[0..8]*x_j) <= (bh, bl)` to `(coeffs, rhs_hi, rhs_lo)`
+// Append a normalized inequality `sum(row[0..16]*x_j) <= (bh, bl)` to `(coeffs, rhs_hi, rhs_lo)`
 // starting at `lvl_start`, applying GCD tightening and deduplication.
 // Returns: 0 = ok, 1 = immediate UNSAT (0 <= negative), 2 = overflow/limit exceeded.
 fn fm_push_row(
@@ -1524,7 +1682,7 @@ fn fm_push_row(
 ) -> u64 {
     let mut g: u64 = 0;
     let mut j: u64 = 0;
-    while j < 8 {
+    while j < 16 {
         let a = sc_abs(row[j]);
         if a > 1000000000 { return 2; }
         if a != 0 {
@@ -1540,7 +1698,7 @@ fn fm_push_row(
     let mut bl = bl0;
     let mut nr: Vec<u64> = [];
     j = 0;
-    while j < 8 {
+    while j < 16 {
         if g > 1 {
             nr.push(sc_div_pos(row[j], g));
         } else {
@@ -1553,15 +1711,14 @@ fn fm_push_row(
         bh = div_out[0];
         bl = div_out[1];
     }
-    // Check for duplicate or opposite-direction contradiction among existing rows in this level.
     let nrows = rhs_hi.len();
     let mut r = lvl_start;
     while r < nrows {
-        let base = r * 8;
+        let base = r * 16;
         let mut same = true;
         let mut opp = true;
         j = 0;
-        while j < 8 {
+        while j < 16 {
             let e = coeffs[base + j];
             if e != nr[j] { same = false; }
             if e != sc_neg(nr[j]) { opp = false; }
@@ -1575,15 +1732,14 @@ fn fm_push_row(
             return 0;
         }
         if opp {
-            // `a*x <= b1` and `-a*x <= b2` => `0 <= b1 + b2`. If `b1 + b2 < 0`, UNSAT!
             let sh = s128_add_hi(rhs_hi[r], rhs_lo[r], bh, bl);
             if s128_is_neg(sh) { return 1; }
         }
         r += 1;
     }
-    if nrows - lvl_start >= 160 { return 2; }
+    if nrows - lvl_start >= 192 { return 2; }
     j = 0;
-    while j < 8 {
+    while j < 16 {
         coeffs.push(nr[j]);
         j += 1;
     }
@@ -1592,10 +1748,10 @@ fn fm_push_row(
     0
 }
 
-// Solve a conjunction of linear integer inequalities `sum(a_ij * x_j) <= b_i` over `nvars` (<= 8) vars.
+// Solve a conjunction of linear integer inequalities `sum(a_ij * x_j) <= b_i` over `nvars` (<= 16) vars.
 // Returns:
 //   0 = provably UNSAT over Z
-//   1 = concrete integer solution found and written into `(sol_hi[0..8], sol_lo[0..8])`
+//   1 = concrete integer solution found and written into `(sol_hi[0..16], sol_lo[0..16])`
 //   2 = unknown (limit/overflow/fractional gap -> fall back to Z3)
 fn smt_solve_lia_leaf(
     init_coeffs: Vec<u64>, init_bh: Vec<u64>, init_bl: Vec<u64>,
@@ -1609,35 +1765,31 @@ fn smt_solve_lia_leaf(
     div_out.push(0); div_out.push(0); div_out.push(0);
     let mut tmp_row: Vec<u64> = [];
     let mut ti: u64 = 0;
-    while ti < 8 { tmp_row.push(0); ti += 1; }
+    while ti < 16 { tmp_row.push(0); ti += 1; }
 
     let m0 = init_bh.len();
     let mut i: u64 = 0;
     while i < m0 {
         let mut j: u64 = 0;
-        while j < 8 { tmp_row[j] = init_coeffs[i * 8 + j]; j += 1; }
+        while j < 16 { tmp_row[j] = init_coeffs[i * 16 + j]; j += 1; }
         let st = fm_push_row(mut coeffs, mut rhs_hi, mut rhs_lo, 0, tmp_row, init_bh[i], init_bl[i], mut div_out);
         if st == 1 { return 0; }
         if st == 2 { return 2; }
         i += 1;
     }
 
-    // Elimination stack frames: `(lvl_start, lvl_end, elim_var)`.
     let mut st_lo: Vec<u64> = [];
     let mut st_hi: Vec<u64> = [];
     let mut st_var: Vec<u64> = [];
     let mut eliminated: Vec<u64> = [];
     i = 0;
-    while i < 8 { eliminated.push(0); i += 1; }
+    while i < 16 { eliminated.push(0); i += 1; }
 
     let mut cur_lo: u64 = 0;
     let mut rem_vars = nvars;
     while rem_vars > 0 {
         let cur_hi = rhs_hi.len();
-        // Pick best active variable to eliminate:
-        //   - Prefer a variable with a unit equality (`x = linear_expr`, zero blowup!)
-        //   - Otherwise minimize `pos_cnt * neg_cnt`!
-        let mut best_v: u64 = 8;
+        let mut best_v: u64 = 16;
         let mut best_cost: u64 = 999999999;
         let mut best_eq_p: u64 = 0;
         let mut best_eq_n: u64 = 0;
@@ -1653,28 +1805,26 @@ fn smt_solve_lia_leaf(
                 let mut has_eq = false;
                 let mut r = cur_lo;
                 while r < cur_hi {
-                    let c = coeffs[r * 8 + v];
+                    let c = coeffs[r * 16 + v];
                     if c != 0 {
                         if sc_is_neg(c) { nc += 1; } else { pc += 1; }
                     }
                     r += 1;
                 }
-                // Check for a unit equality pair on `v`: row r1 with `c == 1`, row r2 with `c == -1`,
-                // all other coeffs negated, and `b1 + b2 == 0`.
                 if pc > 0 && nc > 0 {
                     let mut r1 = cur_lo;
                     while r1 < cur_hi && !has_eq {
-                        if coeffs[r1 * 8 + v] == 1 {
+                        if coeffs[r1 * 16 + v] == 1 {
                             let mut r2 = cur_lo;
                             while r2 < cur_hi && !has_eq {
-                                if coeffs[r2 * 8 + v] == sc_neg(1) {
+                                if coeffs[r2 * 16 + v] == sc_neg(1) {
                                     let sh = s128_add_hi(rhs_hi[r1], rhs_lo[r1], rhs_hi[r2], rhs_lo[r2]);
                                     let sl = s128_add_lo(rhs_lo[r1], rhs_lo[r2]);
                                     if sh == 0 && sl == 0 {
                                         let mut match_all = true;
                                         let mut j: u64 = 0;
-                                        while j < 8 {
-                                            if coeffs[r1 * 8 + j] != sc_neg(coeffs[r2 * 8 + j]) {
+                                        while j < 16 {
+                                            if coeffs[r1 * 16 + j] != sc_neg(coeffs[r2 * 16 + j]) {
                                                 match_all = false;
                                                 break;
                                             }
@@ -1718,28 +1868,25 @@ fn smt_solve_lia_leaf(
 
         let next_lo = rhs_hi.len();
         if best_is_eq {
-            // Fast exact substitution using `x_v = rhs[eq_p] - sum_{j != v} coeffs[eq_p, j] * x_j`!
-            let ep_base = best_eq_p * 8;
+            let ep_base = best_eq_p * 16;
             let ep_bh = rhs_hi[best_eq_p];
             let ep_bl = rhs_lo[best_eq_p];
             if !s128_safe_mul(ep_bh) { return 2; }
             let mut r = cur_lo;
             while r < cur_hi {
                 if r != best_eq_p && r != best_eq_n {
-                    let rb = r * 8;
+                    let rb = r * 16;
                     let cv = coeffs[rb + best_v];
                     if cv == 0 {
                         let mut j: u64 = 0;
-                        while j < 8 { tmp_row[j] = coeffs[rb + j]; j += 1; }
+                        while j < 16 { tmp_row[j] = coeffs[rb + j]; j += 1; }
                         let st = fm_push_row(mut coeffs, mut rhs_hi, mut rhs_lo, next_lo, tmp_row, rhs_hi[r], rhs_lo[r], mut div_out);
                         if st == 1 { return 0; }
                         if st == 2 { return 2; }
                     } else {
                         if !s128_safe_mul(rhs_hi[r]) || sc_abs(cv) > 1000000 { return 2; }
-                        // Substitute `cv * x_v` using `cv * (ep_b - sum_{j!=v} ep_a_j * x_j)`:
-                        // New row: `(a_j - cv * ep_a_j) * x_j <= b_r - cv * ep_b`.
                         let mut j: u64 = 0;
-                        while j < 8 {
+                        while j < 16 {
                             if j == best_v {
                                 tmp_row[j] = 0;
                             } else {
@@ -1768,28 +1915,25 @@ fn smt_solve_lia_leaf(
                 r += 1;
             }
         } else {
-            // Standard Fourier-Motzkin elimination on `best_v`:
-            // 1. Copy rows with coeff[best_v] == 0.
             let mut r = cur_lo;
             while r < cur_hi {
-                if coeffs[r * 8 + best_v] == 0 {
+                if coeffs[r * 16 + best_v] == 0 {
                     let mut j: u64 = 0;
-                    while j < 8 { tmp_row[j] = coeffs[r * 8 + j]; j += 1; }
+                    while j < 16 { tmp_row[j] = coeffs[r * 16 + j]; j += 1; }
                     let st = fm_push_row(mut coeffs, mut rhs_hi, mut rhs_lo, next_lo, tmp_row, rhs_hi[r], rhs_lo[r], mut div_out);
                     if st == 1 { return 0; }
                     if st == 2 { return 2; }
                 }
                 r += 1;
             }
-            // 2. Pair each positive row `rp` with each negative row `rn`.
             let mut rp = cur_lo;
             while rp < cur_hi {
-                let cp = coeffs[rp * 8 + best_v];
+                let cp = coeffs[rp * 16 + best_v];
                 if cp != 0 && !sc_is_neg(cp) {
                     if !s128_safe_mul(rhs_hi[rp]) || cp > 1000000 { return 2; }
                     let mut rn = cur_lo;
                     while rn < cur_hi {
-                        let cn = coeffs[rn * 8 + best_v];
+                        let cn = coeffs[rn * 16 + best_v];
                         if cn != 0 && sc_is_neg(cn) {
                             let acn = sc_abs(cn);
                             if !s128_safe_mul(rhs_hi[rn]) || acn > 1000000 { return 2; }
@@ -1798,12 +1942,12 @@ fn smt_solve_lia_leaf(
                             let mn = cp / gpn;
                             if mp > 1000000 || mn > 1000000 { return 2; }
                             let mut j: u64 = 0;
-                            while j < 8 {
+                            while j < 16 {
                                 if j == best_v {
                                     tmp_row[j] = 0;
                                 } else {
-                                    let ap = coeffs[rp * 8 + j];
-                                    let an = coeffs[rn * 8 + j];
+                                    let ap = coeffs[rp * 16 + j];
+                                    let an = coeffs[rn * 16 + j];
                                     if sc_abs(ap) > 1000000 || sc_abs(an) > 1000000 { return 2; }
                                     let mut t1 = sc_abs(ap) * mp;
                                     if sc_is_neg(ap) { t1 = sc_neg(t1); }
@@ -1832,12 +1976,11 @@ fn smt_solve_lia_leaf(
             }
         }
         cur_lo = next_lo;
-        if rhs_hi.len() > 2048 { return 2; }
+        if rhs_hi.len() > 2560 { return 2; }
     }
 
-    // Back-substitute concrete integer values from the top of the elimination stack down!
     i = 0;
-    while i < 8 { sol_hi[i] = 0; sol_lo[i] = 0; i += 1; }
+    while i < 16 { sol_hi[i] = 0; sol_lo[i] = 0; i += 1; }
     let mut sp = st_var.len();
     while sp > 0 {
         sp -= 1;
@@ -1853,15 +1996,14 @@ fn smt_solve_lia_leaf(
 
         let mut r = lo_r;
         while r < hi_r {
-            let cv = coeffs[r * 8 + v];
+            let cv = coeffs[r * 16 + v];
             if cv != 0 {
-                // Compute `rem = rhs[r] - sum_{j != v} coeffs[r, j] * sol[j]`
                 let mut rh = rhs_hi[r];
                 let mut rl = rhs_lo[r];
                 let mut j: u64 = 0;
                 while j < nvars {
                     if j != v {
-                        let cj = coeffs[r * 8 + j];
+                        let cj = coeffs[r * 16 + j];
                         if cj != 0 {
                             if !s128_safe_mul(sol_hi[j]) { return 2; }
                             let pl = s128_mul_i64_lo(sol_hi[j], sol_lo[j], cj);
@@ -1930,35 +2072,33 @@ fn tab_push_le_zero(
     mut l_coeffs: Vec<u64>, mut l_bh: Vec<u64>, mut l_bl: Vec<u64>,
     lin: Vec<u64>, extra_c: u64
 ) -> bool {
-    let cl = s128_add_lo(lin[9], extra_c);
-    let ch = s128_add_hi(lin[8], lin[9], 0, extra_c);
+    let cl = s128_add_lo(lin[17], extra_c);
+    let ch = s128_add_hi(lin[16], lin[17], 0, extra_c);
     let bl = s128_neg_lo(cl);
     let bh = s128_neg_hi(ch, cl);
     let mut all_z = true;
     let mut j: u64 = 0;
-    while j < 8 {
+    while j < 16 {
         if lin[j] != 0 { all_z = false; }
         j += 1;
     }
     if all_z {
         return !s128_is_neg(bh);
     }
-    // Check existing inequalities on the current branch for immediate contradiction or redundancy.
     let m = l_bh.len();
     let mut r: u64 = 0;
     while r < m {
-        let base = r * 8;
+        let base = r * 16;
         let mut same = true;
         let mut opp = true;
         j = 0;
-        while j < 8 {
+        while j < 16 {
             let e = l_coeffs[base + j];
             if e != lin[j] { same = false; }
             if e != sc_neg(lin[j]) { opp = false; }
             j += 1;
         }
         if same && !s128_lt(bh, bl, l_bh[r], l_bl[r]) {
-            // Existing inequality is already at least as tight.
             return true;
         }
         if opp {
@@ -1968,7 +2108,7 @@ fn tab_push_le_zero(
         r += 1;
     }
     j = 0;
-    while j < 8 { l_coeffs.push(lin[j]); j += 1; }
+    while j < 16 { l_coeffs.push(lin[j]); j += 1; }
     l_bh.push(bh);
     l_bl.push(bl);
     true
@@ -1994,7 +2134,7 @@ fn smt_tableau(
     let saved_lc = l_bh.len();
     let mut saved_b: Vec<u64> = [];
     let mut bi: u64 = 0;
-    while bi < 8 { saved_b.push(b_val[bi]); bi += 1; }
+    while bi < 16 { saved_b.push(b_val[bi]); bi += 1; }
 
     let mut ret_code: u64 = 0;
     let mut done = false;
@@ -2127,7 +2267,7 @@ fn smt_tableau(
             let mut la: Vec<u64> = [];
             let mut lb: Vec<u64> = [];
             let mut li: u64 = 0;
-            while li < 10 { la.push(0); lb.push(0); li += 1; }
+            while li < 18 { la.push(0); lb.push(0); li += 1; }
             let ra = smt_linearize_int(nk, na, nb, nc, na[id], ite_pick, mut la, 0);
             let rb = if ra == 0 { smt_linearize_int(nk, na, nb, nc, nb[id], ite_pick, mut lb, 0) } else { 0 };
             if ra == 1 || rb == 1 {
@@ -2163,7 +2303,7 @@ fn smt_tableau(
                 }
             } else {
                 // Both `la` and `lb` are pure linear forms! Compute `diff = la - lb` and `ndiff = lb - la`.
-                if !s128_safe_mul(la[8]) || !s128_safe_mul(lb[8]) {
+                if !s128_safe_mul(la[16]) || !s128_safe_mul(lb[16]) {
                     ret_code = 2;
                     done = true;
                 } else {
@@ -2171,15 +2311,15 @@ fn smt_tableau(
                     let mut ndiff: Vec<u64> = [];
                     let mut ok_d = true;
                     let mut j: u64 = 0;
-                    while j < 8 {
+                    while j < 16 {
                         let d = la[j] -% lb[j];
                         if sc_abs(d) > 1000000000 { ok_d = false; }
                         diff.push(d);
                         ndiff.push(sc_neg(d));
                         j += 1;
                     }
-                    let dl = s128_sub_lo(la[9], lb[9]);
-                    let dh = s128_sub_hi(la[8], la[9], lb[8], lb[9]);
+                    let dl = s128_sub_lo(la[17], lb[17]);
+                    let dh = s128_sub_hi(la[16], la[17], lb[16], lb[17]);
                     diff.push(dh); diff.push(dl);
                     ndiff.push(s128_neg_hi(dh, dl)); ndiff.push(s128_neg_lo(dl));
 
@@ -2211,7 +2351,7 @@ fn smt_tableau(
                                 let _x1 = l_bh.pop();
                                 let _x2 = l_bl.pop();
                                 let mut kj: u64 = 0;
-                                while kj < 8 { let _x3 = l_coeffs.pop(); kj += 1; }
+                                while kj < 16 { let _x3 = l_coeffs.pop(); kj += 1; }
                             }
                             if r1 != 0 {
                                 ret_code = r1;
@@ -2295,10 +2435,10 @@ fn smt_tableau(
         let _x1 = l_bh.pop();
         let _x2 = l_bl.pop();
         let mut kj: u64 = 0;
-        while kj < 8 { let _x3 = l_coeffs.pop(); kj += 1; }
+        while kj < 16 { let _x3 = l_coeffs.pop(); kj += 1; }
     }
     bi = 0;
-    while bi < 8 { b_val[bi] = saved_b[bi]; bi += 1; }
+    while bi < 16 { b_val[bi] = saved_b[bi]; bi += 1; }
     while wl_node.len() > saved_wl {
         let _p1 = wl_node.pop();
         let _p2 = wl_pol.pop();
@@ -2328,7 +2468,7 @@ fn smt_record_model(
             let mut lo: u64 = 0;
             let mut j: u64 = 0;
             while j < icnt {
-                if used[11 + j] == iid {
+                if used[19 + j] == iid {
                     hi = xv_hi[j];
                     lo = xv_lo[j];
                     break;
@@ -2423,12 +2563,12 @@ fn smt_solve_core(script: str, record_model: bool) -> u64
     let mut env_v: Vec<u64> = [];
     let mut fn_p: Vec<u64> = [];
     let mut fn_b: Vec<u64> = [];
-    // used: [0]=int_cnt, [1]=bool_cnt, [2]=overflow_flag, [3..11]=bool_ids, [11..19]=int_ids,
-    //       [19]=overapprox_flag, [20]=next_synth_vid
+    // used: [0]=int_cnt(<=16), [1]=bool_cnt(<=16), [2]=overflow_flag,
+    //       [3..19]=bool_ids, [19..35]=int_ids, [35]=overapprox_flag, [36]=next_synth_vid
     let mut used: Vec<u64> = [];
     let mut ui: u64 = 0;
-    while ui < 24 { used.push(0); ui += 1; }
-    used[20] = 500000;
+    while ui < 40 { used.push(0); ui += 1; }
+    used[36] = 500000;
     let mut sel_arr: Vec<u64> = [];
     let mut sel_idx: Vec<u64> = [];
     let mut sel_var: Vec<u64> = [];
@@ -2443,6 +2583,7 @@ fn smt_solve_core(script: str, record_model: bool) -> u64
     let mut bool_var_next: u64 = 0;
     let mut arr_var_next: u64 = 0;
     let mut vec_var_next: u64 = 0;
+    let mut rec_var_next: u64 = 0;
     let mut root: u64 = 0;
     let mut saw_check = false;
 
@@ -2454,9 +2595,41 @@ fn smt_solve_core(script: str, record_model: bool) -> u64
         let ce = smt_tok_end(script, cs);
         if ce == cs { return 2; }
 
-        if script.slice_eq(cs, ce, "set-option")
+        if script.slice_eq(cs, ce, "declare-datatype") {
+            // Register single-constructor flat record sorts `(declare-datatype R<d> ((mk<d> (f<d>_0 Int|Bool) ...)))`
+            let rns = smt_skip_ws(script, ce);
+            let rne = smt_tok_end(script, rns);
+            let clp = smt_skip_ws(script, rne);
+            if rne > rns && clp < n && script.byte_at_or(clp, 0) == 40 {
+                let c1 = smt_skip_ws(script, clp + 1);
+                if c1 < n && script.byte_at_or(c1, 0) == 40 {
+                    let mks = smt_skip_ws(script, c1 + 1);
+                    let mke = smt_tok_end(script, mks);
+                    let mut fp = smt_skip_ws(script, mke);
+                    let mut arity: u64 = 0;
+                    let mut bmask: u64 = 0;
+                    let mut ok_rec = true;
+                    while fp < n && script.byte_at_or(fp, 0) == 40 {
+                        let fns = smt_skip_ws(script, fp + 1);
+                        let fne = smt_tok_end(script, fns);
+                        let fts = smt_skip_ws(script, fne);
+                        let fte = smt_tok_end(script, fts);
+                        if arity >= 8 { ok_rec = false; }
+                        else if script.slice_eq(fts, fte, "Int") { arity += 1; }
+                        else if script.slice_eq(fts, fte, "Bool") { bmask |= 1 << arity; arity += 1; }
+                        else { ok_rec = false; }
+                        fp = smt_skip_ws(script, smt_skip_sexp(script, fp));
+                    }
+                    if ok_rec && arity > 0 && arity <= 8 {
+                        env_s.push(rns);
+                        env_e.push(rne);
+                        env_v.push(6000000 + arity * 256 + bmask);
+                    }
+                }
+            }
+            cur[0] = smt_skip_sexp(script, p);
+        } else if script.slice_eq(cs, ce, "set-option")
             || script.slice_eq(cs, ce, "set-logic")
-            || script.slice_eq(cs, ce, "declare-datatype")
             || script.slice_eq(cs, ce, "declare-datatypes")
             || script.slice_eq(cs, ce, "declare-sort")
         {
@@ -2513,7 +2686,24 @@ fn smt_solve_core(script: str, record_model: bool) -> u64
                     env_v.push(5000000 + vec_var_next);
                     vec_var_next += 1;
                 } else {
-                    env_v.push(0);
+                    // Check registered ADT record sort `R<def>` (`6000000 <= ev < 7000000`)!
+                    let mut ri_e = env_s.len() - 1;
+                    let mut r_spec: u64 = 0;
+                    while ri_e > 0 {
+                        ri_e -= 1;
+                        if smt_slice_eq_at(script, env_s[ri_e], env_e[ri_e], ts, te)
+                            && env_v[ri_e] >= 6000000 && env_v[ri_e] < 7000000
+                        {
+                            r_spec = env_v[ri_e] - 6000000;
+                            break;
+                        }
+                    }
+                    if r_spec > 0 {
+                        env_v.push(7000000 + rec_var_next * 4096 + r_spec);
+                        rec_var_next += 1;
+                    } else {
+                        env_v.push(0);
+                    }
                 }
             }
             cur[0] = smt_skip_sexp(script, p);
@@ -2544,7 +2734,7 @@ fn smt_solve_core(script: str, record_model: bool) -> u64
     let mut xv_lo: Vec<u64> = [];
     let mut b_val: Vec<u64> = [];
     let mut vi: u64 = 0;
-    while vi < 8 { xv_hi.push(0); xv_lo.push(0); b_val.push(0); vi += 1; }
+    while vi < 16 { xv_hi.push(0); xv_lo.push(0); b_val.push(0); vi += 1; }
     if root == 0 {
         if record_model {
             smt_record_model(script, env_s, env_e, env_v, used, xv_hi, xv_lo, b_val, 0, false);
@@ -2589,7 +2779,7 @@ fn smt_solve_core(script: str, record_model: bool) -> u64
         mi += 1;
     }
 
-    let overapprox = used[19] != 0;
+    let overapprox = used[35] != 0;
     let icnt = used[0];
     let bcnt = used[1];
 

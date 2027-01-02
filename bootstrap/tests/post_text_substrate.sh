@@ -289,5 +289,116 @@ with tempfile.TemporaryDirectory() as td:
     at12 = json.loads(run(["audit", t1, t2, "--json"]).stdout)
     assert "close" in at12["spec_changed"] and "maybe" in at12["spec_changed"], at12
 
-print("PASS post_text_substrate: dual-hash graph, spec-audit traces, HoleCapsule, VFS fill_hole, MCP v2, native SMT counterexamples, crash-safe session & security invariants")
+    # 12. HoleCapsule v2 data-schema closure (`type_defs`, `table_defs`, `dep_methods`) + canonical types
+    sc2 = os.path.join(td, "schema_v2.ax")
+    open(sc2, "w").write(
+        "module schema_v2\n"
+        "struct Boxed { val: u64 }\n"
+        "impl Boxed {\n"
+        "  fn twice(self) -> u64 {\n"
+        "    // SECRET_IMPL\n"
+        "    self.val + self.val\n"
+        "  }\n"
+        "}\n"
+        "table Items {\n"
+        "  id: u64,\n"
+        "  qty: u64,\n"
+        "}\n"
+        "fn opt_use(b: Boxed) -> Option<u64> uses { Items } { let _n = Items.len(); ?h_opt }\n"
+        "fn main() -> u64 uses { Items } { let _x = opt_use(new Boxed { val: 3 }); 0 }\n"
+    )
+    cap2_raw = run(["capsule", sc2, "?h_opt", "--json"]).stdout
+    assert "SECRET_IMPL" not in cap2_raw
+    cap2 = json.loads(cap2_raw)
+    assert cap2["schema"] == "axiom.capsule.v2", cap2
+    assert any(t["name"] == "Boxed" for t in cap2["type_defs"]), cap2
+    assert any(tb["name"] == "Items" for tb in cap2["table_defs"]), cap2
+    assert any(m["symbol"] == "twice" for m in cap2["dep_methods"]), cap2
+    assert cap2["holes"][0]["expected_type"] == "Option<u64>", cap2["holes"]
+
+    # 13. Hierarchical `axiom graph` summary + `--module` / `--filter` / `--only-holes` drill-down
+    gs = json.loads(run(["graph", sc2, "--summary", "--json"]).stdout)
+    assert gs["mode"] == "summary" and len(gs["open_holes"]) == 1, gs
+    gf = json.loads(run(["graph", sc2, "--filter", "opt_", "--only-holes", "--json"]).stdout)
+    assert gf["mode"] == "nodes" and gf["node_count"] == 1 and gf["nodes"][0]["symbol"] == "opt_use", gf
+
+    # 14. 16-var pure-Axiom SMT + ADT record proof + structured `spec-audit` (zero Z3)
+    st_f = os.path.join(td, "struct_audit.ax")
+    open(st_f, "w").write(
+        "pure module struct_audit\n"
+        "struct Debit { before: u64, after: u64 }\n"
+        "typestate Tx { Open { bal: u64 }, Prep { debit: Debit }, Done { bal: u64 }, }\n"
+        "fn mk_prep(take t: Tx<Open>, amt: u64) -> Tx<Prep>\n"
+        "  requires { amt <= t.bal }\n"
+        "  ensures |p| { p.debit.before == t.bal, p.debit.after == t.bal - amt }\n"
+        "{ new Tx.Prep { debit: new Debit { before: t.bal, after: t.bal - amt } } }\n"
+        "fn weak_opt(x: u64) -> Option<u64> requires { x <= 10 } ensures |o| { true } { ?wo }\n"
+        "fn weak_rec(x: u64) -> Debit requires { x <= 10 } ensures |d| { d.before == x && d.after <= x } { ?wr }\n"
+        "fn main() -> u64 { 0 }\n"
+    )
+    ssa = json.loads(run(["spec-audit", st_f, "--json"]).stdout)
+    sm = {f["symbol"]: f for f in ssa["functions"]}
+    assert sm["mk_prep"]["verdict"] == "TIGHT_CATEGORICAL", sm["mk_prep"]
+    assert sm["weak_opt"]["verdict"] == "WEAK_TRIVIAL" and sm["weak_opt"]["trivial_witness"] == "return None", sm["weak_opt"]
+    assert sm["weak_rec"]["distinguishing_trace"]["legal_output_a"] != sm["weak_rec"]["distinguishing_trace"]["legal_output_b"], sm["weak_rec"]
+
+    # 15. Zero-LLM `axiom synth` (Tier A typestate+nested struct & piecewise; Tier B CEGIS max2 & multi-file delta)
+    sy_f = os.path.join(td, "synth_all.ax")
+    open(sy_f, "w").write(
+        "pure module synth_all\n"
+        "struct Debit { before: u64, after: u64 }\n"
+        "typestate Tx { Open { bal: u64 }, Prep { debit: Debit }, Done { bal: u64 }, }\n"
+        "fn mk_prep(take t: Tx<Open>, amt: u64) -> Tx<Prep>\n"
+        "  requires { amt <= t.bal }\n"
+        "  ensures |p| { p.debit.before == t.bal, p.debit.after == t.bal - amt }\n"
+        "{ ?hp }\n"
+        "fn mk_done(take t: Tx<Prep>) -> Tx<Done> ensures |d| { d.bal == t.debit.after } { ?hd }\n"
+        "fn max2(a: u64, b: u64) -> u64 ensures |r| { r >= a && r >= b && (r == a || r == b) } { ?hm }\n"
+        "fn main() -> u64 {\n"
+        "  let o = new Tx.Open { bal: 50 };\n"
+        "  let p = mk_prep(take o, 8);\n"
+        "  let d = mk_done(take p);\n"
+        "  max2(d.bal, 10)\n"
+        "}\n"
+    )
+    for hid, exp_strat in [("?hp", "CONTRACT_DIRECT"), ("?hd", "CONTRACT_DIRECT"), ("?hm", "CEGIS_ENUM")]:
+        sr = json.loads(run(["synth", sy_f, "--target", hid, "--write", "--json"]).stdout)
+        assert sr["status"] == "synthesized" and sr["strategy"] == exp_strat and sr["verified"] and sr["written"], sr
+    assert "42" in run(["run", sy_f]).stdout
+
+    # 16. Multi-file `add_type`/`add_fn` (`file` target) + `checkpoint`/`revert` + `session` `synth`
+    mf_lib = os.path.join(td, "mf_lib.ax")
+    mf_app = os.path.join(td, "mf_app.ax")
+    open(mf_lib, "w").write("module mf_lib\npub fn f0(x: u64) -> u64 requires { x <= 500 } ensures |r| { r == x + 2 } { x + 2 }\n")
+    open(mf_app, "w").write("module mf_app\nimport mf_lib;\nfn g(n: u64) -> u64 requires { n <= 100 } ensures |r| { r == n + 5 } { mf_lib::f0(n) + ?d }\nfn main() -> u64 { g(37) }\n")
+    proc2 = subprocess.Popen([BIN, "session"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=ENV, text=True)
+    def sc2_call(obj):
+        proc2.stdin.write(json.dumps(obj) + "\n")
+        proc2.stdin.flush()
+        return json.loads(proc2.stdout.readline())
+    assert sc2_call({"op": "open", "entry": mf_app})["ok"]
+    assert sc2_call({"op": "checkpoint", "name": "base"})["ok"]
+    assert sc2_call({"op": "begin", "session": "s1"})["ok"]
+    ssy = sc2_call({"op": "synth", "session": "s1", "target": "?d"})
+    assert ssy["status"] == "synthesized" and ssy["code"] == "3", ssy
+    assert sc2_call({"op": "apply", "session": "s1", "kind": "add_type", "target": "Tag", "file": "mf_lib.ax", "code": "pub struct Tag { id: u64 }"})["ok"]
+    assert sc2_call({"op": "apply", "session": "s1", "kind": "add_fn", "target": "f1", "file": "mf_lib.ax", "code": "pub fn f1(x: u64) -> u64 requires { x <= 500 } ensures |r| { r == x + 4 } { x + 4 }"})["ok"]
+    assert sc2_call({"op": "commit", "session": "s1", "flush": True})["verified"]
+    assert "42" in run(["run", mf_app]).stdout
+    assert sc2_call({"op": "revert", "name": "base", "flush": True})["ok"]
+    assert "?d" in open(mf_app).read()
+    sc2_call({"op": "quit"})
+    proc2.wait()
+
+    # 17. Proof-carrying `axiom verify-witness` 0-reproof CI gate (pass, mutate fail, tamper fail)
+    subprocess.run([BIN, "--cache", "--verify-only", sy_f], env=ENV, cwd=td, check=True, capture_output=True)
+    vw_ok = subprocess.run([BIN, "verify-witness", sy_f, "--json"], env=ENV, cwd=td, text=True, capture_output=True)
+    assert vw_ok.returncode == 0 and json.loads(vw_ok.stdout)["zero_reproof_ready"] is True, vw_ok.stdout
+    orig_sy = open(sy_f).read()
+    open(sy_f, "w").write(orig_sy.replace("t.debit.after", "t.debit.after + 0"))
+    vw_bad = subprocess.run([BIN, "verify-witness", sy_f, "--json"], env=ENV, cwd=td, text=True, capture_output=True)
+    assert vw_bad.returncode == 1 and json.loads(vw_bad.stdout)["zero_reproof_ready"] is False, vw_bad.stdout
+    open(sy_f, "w").write(orig_sy)
+
+print("PASS post_text_substrate: HoleCapsule v2, Map v2, CoW fork session, 16-var ADT SMT, structured spec-audit, zero-LLM synth, checkpoint/revert, verify-witness & security invariants")
 PY
