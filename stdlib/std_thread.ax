@@ -1,0 +1,58 @@
+module std_thread
+
+// ============================================================================
+// Pure-Axiom Native OS Threading (`stdlib/std_thread.ax`)
+//
+// Zero C, zero GC — spawns real kernel-scheduled OS threads across CPU cores:
+//   - macOS ARM64: `/usr/lib/libSystem.B.dylib` (`_pthread_create`/`_pthread_join`
+//     bound directly via Mach-O `LC_DYLD_CHAINED_FIXUPS`, ZERO `cc`/`ld`!)
+//   - Linux x86_64 & ARM64: direct kernel `SYS_clone` + `SYS_futex` + `SYS_exit`
+//     (100% static ELF64, ZERO libc!)
+// ============================================================================
+
+pub struct ThreadHandle {
+    raw: u64,
+}
+
+impl ThreadHandle {
+    /// Blocks until the OS thread exits and returns its `u64` result.
+    pub fn join(self) -> u64 {
+        RawMem.thread_join(self.raw)
+    }
+
+    /// Returns true if the thread was successfully created.
+    pub fn is_valid(self) -> bool {
+        self.raw != 0
+    }
+}
+
+pub struct Thread {
+    _unused: u64,
+}
+
+impl Thread {
+    /// Spawns a native OS thread executing pure callback `worker(arg) -> u64`.
+    pub fn start(worker: fn(u64) -> u64, arg: u64) -> ThreadHandle {
+        new ThreadHandle { raw: RawMem.thread_spawn_cb(worker, arg) }
+    }
+
+    /// Yields the current thread to the OS scheduler / spin-wait pipeline.
+    pub fn yield_now() {
+        RawMem.thread_yield();
+    }
+
+    /// Sleeps the current OS thread for `ms` milliseconds via kernel syscall.
+    pub fn sleep_ms(ms: u64) {
+        RawMem.thread_sleep_ms(ms);
+    }
+
+    /// Returns the number of logical CPU cores available on the host.
+    pub fn hardware_concurrency() -> u64 {
+        RawMem.thread_ncpu()
+    }
+
+    /// Returns the OS-assigned thread ID of the calling thread.
+    pub fn current_id() -> u64 {
+        RawMem.thread_id()
+    }
+}

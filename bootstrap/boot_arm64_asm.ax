@@ -1951,8 +1951,40 @@ fn asm_branch_false(cond: u64, target_lbl: u64)
 // ARITHMETIC & BITWISE OPS (INLINE CHECKED AARCH64)
 // ============================================================================
 
-fn asm_arith_regs(op: u64, l: u64, r: u64, signed: bool, rhs_is_lit: bool, opt_fl: u64, dst: u64)
+fn asm_fault_sym(code: u64)
+    uses { State, Out }
+{
+    let chunk = State[0].fn_id / 128;
+    if chunk == 0 {
+        if code == 9 { Out.str("_ax_vec_oob"); return; }
+        if code == 10 { Out.str("_ax_vec_u8_oob"); return; }
+        Out.str("_ax_fault_");
+        Out.u64(code);
+        return;
+    }
+    Out.str("L_fi_");
+    Out.u64(chunk);
+    Out.str("_");
+    Out.u64(code);
+}
+
+fn asm_emit_fault_island(chunk: u64)
     uses { Out }
+{
+    if chunk == 0 { return; }
+    Out.str(".p2align 2\n");
+    let mut c: u64 = 1;
+    while c <= 4 {
+        Out.str("L_fi_"); Out.u64(chunk); Out.str("_"); Out.u64(c);
+        Out.str(":\n  b _ax_fault_"); Out.u64(c); Out.str("\n");
+        c += 1;
+    }
+    Out.str("L_fi_"); Out.u64(chunk); Out.str("_9:\n  b _ax_vec_oob\n");
+    Out.str("L_fi_"); Out.u64(chunk); Out.str("_10:\n  b _ax_vec_u8_oob\n");
+}
+
+fn asm_arith_regs(op: u64, l: u64, r: u64, signed: bool, rhs_is_lit: bool, opt_fl: u64, dst: u64)
+    uses { State, Out }
 {
     let no_ovf = (opt_fl & 4) != 0;
     let no_div0 = (opt_fl & 2) != 0;
@@ -1960,7 +1992,7 @@ fn asm_arith_regs(op: u64, l: u64, r: u64, signed: bool, rhs_is_lit: bool, opt_f
         if (op == 77 || op == 78) && !rhs_is_lit {
             Out.str("  cmp ");
             asm_reg(r);
-            Out.str(", #63\n  b.hi _ax_fault_1\n");
+            Out.str(", #63\n  b.hi "); asm_fault_sym(1); Out.str("\n");
         }
         if op == 72 {
             Out.str("  add ");
@@ -1992,24 +2024,24 @@ fn asm_arith_regs(op: u64, l: u64, r: u64, signed: bool, rhs_is_lit: bool, opt_f
     if signed {
         if op == 40 {
             Out.str("  adds "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", "); asm_reg(r);
-            Out.str("\n  b.vs _ax_fault_1\n");
+            Out.str("\n  b.vs "); asm_fault_sym(1); Out.str("\n");
             return;
         }
         if op == 41 {
             Out.str("  subs "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", "); asm_reg(r);
-            Out.str("\n  b.vs _ax_fault_1\n");
+            Out.str("\n  b.vs "); asm_fault_sym(1); Out.str("\n");
             return;
         }
         if op == 42 {
             Out.str("  smulh x11, "); asm_reg(l); Out.str(", "); asm_reg(r);
             Out.str("\n  mul "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", "); asm_reg(r);
-            Out.str("\n  cmp x11, "); asm_reg(dst); Out.str(", asr #63\n  b.ne _ax_fault_1\n");
+            Out.str("\n  cmp x11, "); asm_reg(dst); Out.str(", asr #63\n  b.ne "); asm_fault_sym(1); Out.str("\n");
             return;
         }
         if !no_div0 {
-            Out.str("  cbz "); asm_reg(r); Out.str(", _ax_fault_3\n");
+            Out.str("  cbz "); asm_reg(r); Out.str(", "); asm_fault_sym(3); Out.str("\n");
             Out.str("  cmn "); asm_reg(r); Out.str(", #1\n  b.ne 1f\n  movz x11, #32768, lsl #48\n  cmp ");
-            asm_reg(l); Out.str(", x11\n  b.eq _ax_fault_1\n1:\n");
+            asm_reg(l); Out.str(", x11\n  b.eq "); asm_fault_sym(1); Out.str("\n1:\n");
         }
         if op == 43 {
             Out.str("  sdiv "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", "); asm_reg(r); Out.str("\n");
@@ -2024,7 +2056,7 @@ fn asm_arith_regs(op: u64, l: u64, r: u64, signed: bool, rhs_is_lit: bool, opt_f
             Out.str("  add "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", "); asm_reg(r); Out.str("\n");
         } else {
             Out.str("  adds "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", "); asm_reg(r);
-            Out.str("\n  b.cs _ax_fault_1\n");
+            Out.str("\n  b.cs "); asm_fault_sym(1); Out.str("\n");
         }
         return;
     }
@@ -2033,7 +2065,7 @@ fn asm_arith_regs(op: u64, l: u64, r: u64, signed: bool, rhs_is_lit: bool, opt_f
             Out.str("  sub "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", "); asm_reg(r); Out.str("\n");
         } else {
             Out.str("  subs "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", "); asm_reg(r);
-            Out.str("\n  b.cc _ax_fault_2\n");
+            Out.str("\n  b.cc "); asm_fault_sym(2); Out.str("\n");
         }
         return;
     }
@@ -2043,12 +2075,12 @@ fn asm_arith_regs(op: u64, l: u64, r: u64, signed: bool, rhs_is_lit: bool, opt_f
         } else {
             Out.str("  umulh x11, "); asm_reg(l); Out.str(", "); asm_reg(r);
             Out.str("\n  mul "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", "); asm_reg(r);
-            Out.str("\n  cbnz x11, _ax_fault_1\n");
+            Out.str("\n  cbnz x11, "); asm_fault_sym(1); Out.str("\n");
         }
         return;
     }
     if !no_div0 {
-        Out.str("  cbz "); asm_reg(r); Out.str(", _ax_fault_3\n");
+        Out.str("  cbz "); asm_reg(r); Out.str(", "); asm_fault_sym(3); Out.str("\n");
     }
     if op == 43 {
         Out.str("  udiv "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", "); asm_reg(r); Out.str("\n");
@@ -2148,7 +2180,7 @@ fn asm_arith_to(op: u64, lhs: u64, rhs: u64, signed: bool, dst: u64, opt_fl: u64
                     if l == 0 { asm_expr(lhs); l = 0; }
                     if !no_ovf {
                         Out.str("  lsr x11, "); asm_reg(l); Out.str(", #"); Out.u64(64 - sh);
-                        Out.str("\n  cbnz x11, _ax_fault_1\n");
+                        Out.str("\n  cbnz x11, "); asm_fault_sym(1); Out.str("\n");
                     }
                     Out.str("  lsl "); asm_reg(dst); Out.str(", "); asm_reg(l); Out.str(", #"); Out.u64(sh); Out.str("\n");
                     return;
@@ -2203,9 +2235,9 @@ fn asm_arith_to(op: u64, lhs: u64, rhs: u64, signed: bool, dst: u64, opt_fl: u64
                 Out.str(", #");
                 Out.u64(AstNodes[rhs].a);
                 if signed {
-                    Out.str("\n  b.vs _ax_fault_1\n");
+                    Out.str("\n  b.vs "); asm_fault_sym(1); Out.str("\n");
                 } else {
-                    Out.str("\n  b.cs _ax_fault_1\n");
+                    Out.str("\n  b.cs "); asm_fault_sym(1); Out.str("\n");
                 }
             }
         } else {
@@ -2225,9 +2257,9 @@ fn asm_arith_to(op: u64, lhs: u64, rhs: u64, signed: bool, dst: u64, opt_fl: u64
                 Out.str(", #");
                 Out.u64(AstNodes[rhs].a);
                 if signed {
-                    Out.str("\n  b.vs _ax_fault_1\n");
+                    Out.str("\n  b.vs "); asm_fault_sym(1); Out.str("\n");
                 } else {
-                    Out.str("\n  b.cc _ax_fault_2\n");
+                    Out.str("\n  b.cc "); asm_fault_sym(2); Out.str("\n");
                 }
             }
         }
@@ -3095,7 +3127,7 @@ fn asm_fits_byte(nid: u64) -> bool
 }
 
 fn asm_check_vec_u8_byte(row: u64, args: u64, argc: u64)
-    uses { Methods, AstNodes, ListItems, Out }
+    uses { State, Methods, AstNodes, ListItems, Out }
 {
     if !same_text(Methods[row].recv, "Vec<u8>") || Methods[row].ret != 1 || argc == 0 {
         return;
@@ -3107,7 +3139,7 @@ fn asm_check_vec_u8_byte(row: u64, args: u64, argc: u64)
     if !asm_fits_byte(ListItems[cur].node_id) {
         Out.str("  cmp x");
         Out.u64(argc);
-        Out.str(", #255\n  b.hi _ax_fault_1\n");
+        Out.str(", #255\n  b.hi "); asm_fault_sym(1); Out.str("\n");
     }
 }
 
@@ -3268,9 +3300,15 @@ fn asm_vec_get_inline(v_slot: u64, idx_node: u64, is_u8: bool, no_bounds: bool, 
         return;
     }
     let vr = asm_vec_ptr_reg(v_slot, 9);
-    let l_slow = asm_lbl();
-    let l_done = asm_lbl();
-    Out.str("  ldr x12, ["); asm_reg(vr); Out.str(", #8]\n  cmp "); asm_reg(ir); Out.str(", x12\n  b.hs L"); Out.u64(l_slow); Out.str("\n");
+    Out.str("  ldr x12, ["); asm_reg(vr); Out.str(", #8]\n");
+    if ir != 10 {
+        Out.str("  mov x10, "); asm_reg(ir); Out.str("\n");
+    }
+    if is_u8 {
+        Out.str("  cmp x10, x12\n  b.hs "); asm_fault_sym(10); Out.str("\n");
+    } else {
+        Out.str("  cmp x10, x12\n  b.hs "); asm_fault_sym(9); Out.str("\n");
+    }
     if hoisted {
         if is_u8 {
             Out.str("  ldrb w"); Out.u64(dst); Out.str(", [x15, "); asm_reg(ir); Out.str("]\n");
@@ -3285,13 +3323,6 @@ fn asm_vec_get_inline(v_slot: u64, idx_node: u64, is_u8: bool, no_bounds: bool, 
             Out.str("  ldr "); asm_reg(dst); Out.str(", [x12, "); asm_reg(ir); Out.str(", lsl #3]\n");
         }
     }
-    Out.str("  b L"); Out.u64(l_done); Out.str("\n");
-    asm_emit_label(l_slow);
-    Out.str("  mov x0, "); asm_reg(vr); Out.str("\n  mov x1, "); asm_reg(ir); Out.str("\n");
-    if is_u8 { Out.str("  bl _axiom_vec_u8_get\n"); } else { Out.str("  bl _axiom_vec_get\n"); }
-    if hoisted { Out.str("  ldr x15, ["); asm_reg(vr); Out.str("]\n"); }
-    if dst != 0 { Out.str("  mov "); asm_reg(dst); Out.str(", x0\n"); }
-    asm_emit_label(l_done);
 }
 
 fn asm_vec_set_inline(v_slot: u64, idx_node: u64, val_node: u64, is_u8: bool, no_bounds: bool)
@@ -3317,6 +3348,11 @@ fn asm_vec_set_inline(v_slot: u64, idx_node: u64, val_node: u64, is_u8: bool, no
             asm_imm(11, AstNodes[val_node].a);
             val_reg = 11;
         }
+    } else if ir >= 19 {
+        // `idx` is safely in a callee-saved register (e.g., `a[l] = a[r]`): zero stack push/pop!
+        asm_expr(val_node);
+        Out.str("  mov x11, x0\n");
+        val_reg = 11;
     } else {
         asm_expr(idx_node);
         Out.str("  str x0, [sp, #-16]!\n");
@@ -3326,7 +3362,7 @@ fn asm_vec_set_inline(v_slot: u64, idx_node: u64, val_node: u64, is_u8: bool, no
         val_reg = 11;
     }
     if is_u8 && !is_zero && !asm_fits_byte(val_node) {
-        Out.str("  cmp "); asm_reg(val_reg); Out.str(", #255\n  b.hi _ax_fault_1\n");
+        Out.str("  cmp "); asm_reg(val_reg); Out.str(", #255\n  b.hi "); asm_fault_sym(1); Out.str("\n");
     }
     let hoisted = State[0].hoist_slot == (v_slot + 1);
     if no_bounds {
@@ -3352,9 +3388,15 @@ fn asm_vec_set_inline(v_slot: u64, idx_node: u64, val_node: u64, is_u8: bool, no
         return;
     }
     let vr = asm_vec_ptr_reg(v_slot, 9);
-    let l_slow = asm_lbl();
-    let l_done = asm_lbl();
-    Out.str("  ldr x12, ["); asm_reg(vr); Out.str(", #8]\n  cmp "); asm_reg(ir); Out.str(", x12\n  b.hs L"); Out.u64(l_slow); Out.str("\n");
+    Out.str("  ldr x12, ["); asm_reg(vr); Out.str(", #8]\n");
+    if ir != 10 {
+        Out.str("  mov x10, "); asm_reg(ir); Out.str("\n");
+    }
+    if is_u8 {
+        Out.str("  cmp x10, x12\n  b.hs "); asm_fault_sym(10); Out.str("\n");
+    } else {
+        Out.str("  cmp x10, x12\n  b.hs "); asm_fault_sym(9); Out.str("\n");
+    }
     if hoisted {
         if is_u8 {
             if is_zero { Out.str("  strb wzr, [x15, "); } else { Out.str("  strb w"); Out.u64(val_reg); Out.str(", [x15, "); }
@@ -3373,16 +3415,9 @@ fn asm_vec_set_inline(v_slot: u64, idx_node: u64, val_node: u64, is_u8: bool, no
             asm_reg(ir); Out.str(", lsl #3]\n");
         }
     }
-    Out.str("  b L"); Out.u64(l_done); Out.str("\n");
-    asm_emit_label(l_slow);
-    Out.str("  mov x0, "); asm_reg(vr); Out.str("\n  mov x1, "); asm_reg(ir);
-    if is_zero { Out.str("\n  movz x2, #0\n"); } else { Out.str("\n  mov x2, "); asm_reg(val_reg); Out.str("\n"); }
-    if is_u8 { Out.str("  bl _axiom_vec_u8_set\n"); } else { Out.str("  bl _axiom_vec_set\n"); }
-    if hoisted { Out.str("  ldr x15, ["); asm_reg(vr); Out.str("]\n"); }
-    asm_emit_label(l_done);
 }
 
-// Inline fast-path `Vec.push` / `Vec<u8>.push`: when `len < cap`, writes directly in 6 insns (ZERO call!).
+// Inline fast-path `Vec.push` / `Vec<u8>.push`: when `len < cap`, writes directly in 5 insns (ZERO call!).
 fn asm_vec_push_inline(v_slot: u64, val_node: u64, is_u8: bool)
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
@@ -3397,11 +3432,13 @@ fn asm_vec_push_inline(v_slot: u64, val_node: u64, is_u8: bool)
         val_reg = 11;
     }
     if is_u8 && !asm_fits_byte(val_node) {
-        Out.str("  cmp "); asm_reg(val_reg); Out.str(", #255\n  b.hi _ax_fault_1\n");
+        Out.str("  cmp "); asm_reg(val_reg); Out.str(", #255\n  b.hi "); asm_fault_sym(1); Out.str("\n");
     }
     let vr = asm_vec_ptr_reg(v_slot, 9);
     let l_slow = asm_lbl();
     let l_done = asm_lbl();
+    // Keep `len` (`[vr, #8]`) and `cap` (`[vr, #16]`) as separate 8-byte loads so Apple Silicon
+    // store-to-load forwarding hits in 1 cycle after `str x10, [vr, #8]` (avoids 16B ldp stall!).
     Out.str("  ldr x10, ["); asm_reg(vr); Out.str(", #8]\n  ldr x12, ["); asm_reg(vr); Out.str(", #16]\n  cmp x10, x12\n  b.hs L");
     Out.u64(l_slow); Out.str("\n  ldr x12, ["); asm_reg(vr); Out.str("]\n");
     if is_u8 {
@@ -4561,7 +4598,7 @@ fn asm_table_cell_read_to(tbl: u64, col: u64, key_node: u64, dst: u64, no_bounds
         if !no_bounds {
             Out.str("  adrp x9, ");
             asm_table_sym(tbl, "_len@PAGE\n  ldr x10, [x9, ");
-            asm_table_sym(tbl, "_len@PAGEOFF]\n  cbz x10, _ax_fault_4\n");
+            asm_table_sym(tbl, "_len@PAGEOFF]\n  cbz x10, "); asm_fault_sym(4); Out.str("\n");
         }
         Out.str("  adrp x9, ");
         asm_table_col_sym(tbl, col);
@@ -4582,7 +4619,7 @@ fn asm_table_cell_read_to(tbl: u64, col: u64, key_node: u64, dst: u64, no_bounds
         asm_table_sym(tbl, "_len@PAGE\n  ldr x10, [x9, ");
         asm_table_sym(tbl, "_len@PAGEOFF]\n  cmp ");
         asm_reg(kr);
-        Out.str(", x10\n  b.hs _ax_fault_4\n");
+        Out.str(", x10\n  b.hs "); asm_fault_sym(4); Out.str("\n");
     }
     Out.str("  adrp x9, ");
     asm_table_col_sym(tbl, col);
@@ -4613,6 +4650,15 @@ fn asm_expr_to(nid: u64, dst: u64)
     let k = AstNodes[nid].kind;
     if k == 8 {
         asm_table_cell_read_to(AstNodes[nid].e, AstNodes[nid].f, AstNodes[nid].b, dst, (mir_opt_flags(nid) & 1) != 0);
+        return;
+    }
+    if k == 20 {
+        let _ex = asm_block_inner(nid, CallTmps[0].next, true);
+        if dst != 0 {
+            Out.str("  mov x");
+            Out.u64(dst);
+            Out.str(", x0\n");
+        }
         return;
     }
     if k == 22 || k == 113 {
@@ -4830,7 +4876,7 @@ fn asm_expr(nid: u64)
             Out.str("  movz x9, #32768, lsl #48\n  eor x0, x0, x9\n");
             return;
         }
-        Out.str("  negs x0, x0\n  b.vs _ax_fault_1\n");
+        Out.str("  negs x0, x0\n  b.vs "); asm_fault_sym(1); Out.str("\n");
         return;
     }
     if k == 3 || k == 33 {
@@ -5025,7 +5071,7 @@ fn asm_expr(nid: u64)
             Out.str("  mov x1, x0\n  ldr x0, [sp]\n");
             if is_u8 {
                 if !asm_fits_byte(ListItems[cur].node_id) {
-                    Out.str("  cmp x1, #255\n  b.hi _ax_fault_1\n");
+                    Out.str("  cmp x1, #255\n  b.hi "); asm_fault_sym(1); Out.str("\n");
                 }
                 Out.str("  bl _axiom_vec_u8_push\n");
             } else {
@@ -5036,6 +5082,10 @@ fn asm_expr(nid: u64)
         }
         CallTmps[0].next = saved_tmps;
         State[0].tmp = saved_tmp_cursor;
+        return;
+    }
+    if k == 20 {
+        let _ex = asm_block_inner(nid, CallTmps[0].next, true);
         return;
     }
     if k == 22 || k == 113 {
@@ -5287,7 +5337,7 @@ fn asm_table_assign(nid: u64)
         asm_table_sym(tbl, "_len@PAGE\n  ldr x12, [x11, ");
         asm_table_sym(tbl, "_len@PAGEOFF]\n  cmp ");
         asm_reg(kr);
-        Out.str(", x12\n  b.hs _ax_fault_4\n");
+        Out.str(", x12\n  b.hs "); asm_fault_sym(4); Out.str("\n");
     }
     Out.str("  adrp x11, ");
     asm_table_col_sym(tbl, col);
@@ -5349,6 +5399,46 @@ fn asm_try_csel_if_stmt(nid: u64) -> bool
     }
     let vr = asm_slot_reg(slot);
     let signed = AstNodes[AstNodes[cond].b].ty == 7 || AstNodes[AstNodes[cond].c].ty == 7;
+    // Fast-path 1: `if cond { v += 1; }` -> single-instruction ARM64 `cinc vr, vr, cc`!
+    if e2 == 0 && ((AstNodes[e1].kind == 3 && AstNodes[e1].a == 40 && (mir_opt_flags(e1) & 4) != 0)
+        || (AstNodes[e1].kind == 33 && AstNodes[e1].a == 72))
+        && AstNodes[AstNodes[e1].b].kind == 2 && AstNodes[AstNodes[e1].b].e == slot
+        && AstNodes[AstNodes[e1].c].kind == 1 && AstNodes[AstNodes[e1].c].a == 1
+    {
+        asm_compare(cond);
+        Out.str("  cinc "); asm_reg(vr); Out.str(", "); asm_reg(vr); Out.str(", ");
+        Out.str(asm_cond_str(AstNodes[cond].a, signed, false));
+        Out.str("\n");
+        return true;
+    }
+    // Fast-path 2: `if cond { v = e1; } else { v = base +% 1; }` -> fused `csinc vr, x13, x14, cc` (1 cycle faster!)
+    if e2 != 0 && ((AstNodes[e2].kind == 3 && AstNodes[e2].a == 40 && (mir_opt_flags(e2) & 4) != 0)
+        || (AstNodes[e2].kind == 33 && AstNodes[e2].a == 72))
+        && AstNodes[AstNodes[e2].c].kind == 1 && AstNodes[AstNodes[e2].c].a == 1
+        && asm_is_pure_scalar(AstNodes[e2].b, 0)
+    {
+        asm_expr_to(e1, 13);
+        asm_expr_to(AstNodes[e2].b, 14);
+        asm_compare(cond);
+        Out.str("  csinc "); asm_reg(vr); Out.str(", x13, x14, ");
+        Out.str(asm_cond_str(AstNodes[cond].a, signed, false));
+        Out.str("\n");
+        return true;
+    }
+    // Fast-path 3: `if cond { v = base +% 1; } else { v = e2; }` -> fused `csinc vr, x13, x14, inv_cc`
+    if e2 != 0 && ((AstNodes[e1].kind == 3 && AstNodes[e1].a == 40 && (mir_opt_flags(e1) & 4) != 0)
+        || (AstNodes[e1].kind == 33 && AstNodes[e1].a == 72))
+        && AstNodes[AstNodes[e1].c].kind == 1 && AstNodes[AstNodes[e1].c].a == 1
+        && asm_is_pure_scalar(AstNodes[e1].b, 0)
+    {
+        asm_expr_to(e2, 13);
+        asm_expr_to(AstNodes[e1].b, 14);
+        asm_compare(cond);
+        Out.str("  csinc "); asm_reg(vr); Out.str(", x13, x14, ");
+        Out.str(asm_cond_str(AstNodes[cond].a, signed, true));
+        Out.str("\n");
+        return true;
+    }
     asm_expr_to(e1, 13);
     if e2 != 0 {
         asm_expr_to(e2, 14);
@@ -5417,7 +5507,7 @@ fn asm_loop_is_x15_safe(nid: u64, depth: u64) -> bool
     if k == 22 || k == 113 {
         return asm_loop_is_x15_safe(AstNodes[nid].b, depth + 1);
     }
-    if (k == 7 || k == 100) && AstNodes[nid].d == 2 {
+    if (k == 7 || k == 100 || k == 112 || k == 253 || k == 254) && AstNodes[nid].d == 2 {
         let sym = Methods[AstNodes[nid].e].symbol;
         if same_text(sym, "axiom_vec_get") || same_text(sym, "axiom_vec_u8_get")
             || same_text(sym, "axiom_vec_set") || same_text(sym, "axiom_vec_u8_set")
@@ -5435,7 +5525,7 @@ fn asm_loop_first_vec(nid: u64, depth: u64) -> u64
     if nid == 0 || depth > 32 { return 0; }
     let k = AstNodes[nid].kind;
     if k == 22 || k == 113 { return AstNodes[nid].e + 1; }
-    if (k == 7 || k == 100) && AstNodes[nid].d == 2 {
+    if (k == 7 || k == 100 || k == 112 || k == 253 || k == 254) && AstNodes[nid].d == 2 {
         let sym = Methods[AstNodes[nid].e].symbol;
         if same_text(sym, "axiom_vec_get") || same_text(sym, "axiom_vec_u8_get")
             || same_text(sym, "axiom_vec_set") || same_text(sym, "axiom_vec_u8_set")
@@ -5499,6 +5589,12 @@ fn asm_loop_slot_unmodified(nid: u64, slot: u64, depth: u64) -> bool
 }
 
 fn asm_block(blk: u64, outer: u64) -> bool
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
+{
+    asm_block_inner(blk, outer, false)
+}
+
+fn asm_block_inner(blk: u64, outer: u64, as_expr: bool) -> bool
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let mut live = outer;
@@ -5812,13 +5908,20 @@ fn asm_block(blk: u64, outer: u64) -> bool
     CallTmps[0].next = live;
     let result = AstNodes[blk].b;
     if result != 0 {
-        if AstNodes[result].ty != 1 {
+        if !as_expr && AstNodes[result].ty != 1 {
             asm_ret(result, live);
             return true;
         }
         asm_expr(result);
     }
-    asm_emit_cleanup(live, outer, 0);
+    if as_expr && live != outer && result != 0 && AstNodes[result].ty != 1 {
+        Out.str("  str x0, [sp, #-16]!\n");
+        asm_emit_cleanup(live, outer, 0);
+        Out.str("  ldr x0, [sp], #16\n");
+    } else {
+        asm_emit_cleanup(live, outer, 0);
+    }
+    CallTmps[0].next = outer;
     false
 }
 
@@ -6104,7 +6207,7 @@ fn asm_emit_prelude(is_linux: bool)
     Out.str("; Emitted by Axiom Native ARM64 Assembly Backend (boot_arm64_asm.ax)\n");
     Out.str(".section __TEXT,__text,regular,pure_instructions\n\n");
 
-    // Shared cold fault stubs (`_ax_fault_1` .. `_ax_fault_8`).
+    // Shared cold fault stubs (`_ax_fault_1` .. `_ax_fault_8`, `_ax_vec_oob`, `_ax_vec_u8_oob`).
     let mut code: u64 = 1;
     while code <= 8 {
         Out.str(".p2align 2\n_ax_fault_");
@@ -6114,6 +6217,8 @@ fn asm_emit_prelude(is_linux: bool)
         Out.str("\n  b _axiom_fault\n");
         code += 1;
     }
+    Out.str(".p2align 2\n_ax_vec_oob:\n  mov x0, x10\n  mov x1, x12\n  b _axiom_vec_index_fault\n");
+    Out.str(".p2align 2\n_ax_vec_u8_oob:\n  mov x0, x10\n  mov x1, x12\n  b _axiom_vec_u8_index_fault\n");
 
     // `_ax_neon_sum_u64(x0 = ptr, x1 = len) -> u64`: 2-way unrolled 256-bit ARM64 NEON vectorized sum.
     Out.str("\n.p2align 2\n_ax_neon_sum_u64:\n");
@@ -6212,9 +6317,23 @@ fn asm_emit_prelude(is_linux: bool)
         Out.str("  movz x0, #17\n  movz x1, #0\n  movz x2, #0\n  movz x3, #0\n  movz x4, #0\n  movz x8, #220\n  svc #0\n  ret\n");
         Out.str(".p2align 2\n_ax_mem_is_darwin:\n  movz x0, #0\n  ret\n");
         // Direct static ELF64 entry point (used as `e_entry` by `--exe-linux-arm64`, ZERO libc/crt1!).
+        // Also captures Linux ELF `AT_HWCAP` (type 16) from auxv into `_ax_rt_globals[8008]` for HW SHA2 detection.
         Out.str(".p2align 2\n_ax_elf_start:\n");
-        Out.str("  ldr x0, [sp]\n  add x1, sp, #8\n  add x9, x0, #1\n  lsl x9, x9, #3\n  add x2, x1, x9\n  movz x3, #0\n");
+        Out.str("  ldr x0, [sp]\n  add x1, sp, #8\n  add x9, x0, #1\n  lsl x9, x9, #3\n  add x2, x1, x9\n  mov x10, x2\n");
+        Out.str("1:\n  ldr x11, [x10], #8\n  cbnz x11, 1b\n  movz x12, #0\n");
+        Out.str("2:\n  ldr x11, [x10], #8\n  cbz x11, 3f\n  ldr x13, [x10], #8\n  cmp x11, #16\n  csel x12, x13, x12, eq\n  b 2b\n");
+        Out.str("3:\n  adrp x9, _ax_rt_globals@PAGE\n  add x9, x9, _ax_rt_globals@PAGEOFF\n  str x12, [x9, #8008]\n  movz x3, #0\n");
         Out.str("  bl _main\n  movz x8, #94\n  svc #0\n");
+        // Linux AArch64 direct kernel `SYS_clone` (nr=220) native OS thread spawn (ZERO libc/libpthread!):
+        //   _ax_mem_thread_spawn(x0 = fn_ptr, x1 = arg, x2 = stack_top, x3 = done_ptr) -> tid
+        Out.str(".p2align 2\n_ax_mem_thread_spawn:\n");
+        Out.str("  sub x9, x2, #32\n  str x0, [x9, #16]\n  str x1, [x9, #24]\n  str x3, [x9, #8]\n");
+        Out.str("  movz x0, #3840\n  movk x0, #37, lsl #16\n"); // 0x00250f00 = CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CHILD_CLEARTID
+        Out.str("  mov x1, x9\n  movz x2, #0\n  movz x3, #0\n  ldr x4, [x9, #8]\n  movz x8, #220\n  svc #0\n");
+        Out.str("  cbnz x0, 1f\n");
+        Out.str("  ldr x9, [sp, #16]\n  ldr x0, [sp, #24]\n  ldr x19, [sp, #8]\n  blr x9\n");
+        Out.str("  str x0, [x19, #8]\n  movz x0, #0\n  movz x8, #93\n  svc #0\n1:\n  ret\n");
+        Out.str(".p2align 2\n_ax_mem_thread_join:\n  movz x0, #0\n  ret\n");
     } else {
         Out.str(".p2align 2\n_ax_mem_syscall:\n");
         Out.str("  mov x16, x0\n  mov x0, x1\n  mov x1, x2\n  mov x2, x3\n  mov x3, x4\n  mov x4, x5\n  movz x5, #0\n");
@@ -6224,6 +6343,59 @@ fn asm_emit_prelude(is_linux: bool)
         Out.str(".p2align 2\n_ax_mem_fork:\n");
         Out.str("  movz x16, #2\n  svc #0x80\n  b.cc 1f\n  sub x0, xzr, x0\n  ret\n1:\n  cbz x1, 2f\n  movz x0, #0\n2:\n  ret\n");
         Out.str(".p2align 2\n_ax_mem_is_darwin:\n  movz x0, #1\n  ret\n");
+        // Darwin ARM64 native OS thread spawn/join via `/usr/lib/libSystem.B.dylib` (`_pthread_create`/`_pthread_join`
+        // bound directly by dyld via `LC_DYLD_CHAINED_FIXUPS` in `--exe-arm64`!).
+        Out.str(".p2align 2\n_ax_mem_thread_spawn:\n");
+        Out.str("  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  sub sp, sp, #16\n  str xzr, [sp]\n");
+        Out.str("  mov x2, x0\n  mov x3, x1\n  mov x0, sp\n  movz x1, #0\n  bl _pthread_create\n");
+        Out.str("  mov x9, x0\n  ldr x0, [sp]\n  cmp x9, #0\n  csel x0, x0, xzr, eq\n");
+        Out.str("  add sp, sp, #16\n  ldp x29, x30, [sp], #16\n  ret\n");
+        Out.str(".p2align 2\n_ax_mem_thread_join:\n");
+        Out.str("  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  sub sp, sp, #16\n  str xzr, [sp]\n");
+        Out.str("  mov x1, sp\n  bl _pthread_join\n  ldr x0, [sp]\n");
+        Out.str("  add sp, sp, #16\n  ldp x29, x30, [sp], #16\n  ret\n");
+    }
+    // Hardware ARM64 atomic & memory-ordering primitives (`ldar`/`stlr`/`ldaxr`/`stlxr`/`clrex`/`dmb ish`/`yield`).
+    Out.str(".p2align 2\n_ax_mem_atomic_load:\n  ldar x0, [x0]\n  ret\n");
+    Out.str(".p2align 2\n_ax_mem_atomic_store:\n  stlr x1, [x0]\n  ret\n");
+    Out.str(".p2align 2\n_ax_mem_atomic_add:\n1:\n  ldaxr x9, [x0]\n  add x10, x9, x1\n  stlxr w11, x10, [x0]\n  cbnz w11, 1b\n  mov x0, x9\n  ret\n");
+    Out.str(".p2align 2\n_ax_mem_atomic_sub:\n1:\n  ldaxr x9, [x0]\n  sub x10, x9, x1\n  stlxr w11, x10, [x0]\n  cbnz w11, 1b\n  mov x0, x9\n  ret\n");
+    Out.str(".p2align 2\n_ax_mem_atomic_cas:\n1:\n  ldaxr x9, [x0]\n  cmp x9, x1\n  b.ne 2f\n  stlxr w10, x2, [x0]\n  cbnz w10, 1b\n  mov x0, x9\n  ret\n2:\n  clrex\n  mov x0, x9\n  ret\n");
+    Out.str(".p2align 2\n_ax_mem_atomic_xchg:\n1:\n  ldaxr x9, [x0]\n  stlxr w10, x1, [x0]\n  cbnz w10, 1b\n  mov x0, x9\n  ret\n");
+    Out.str(".p2align 2\n_ax_mem_fence:\n  dmb ish\n  ret\n");
+    Out.str(".p2align 2\n_ax_mem_pause:\n  yield\n  ret\n");
+    // Hardware ARMv8.2 SHA2 FIPS 180-4 64-round block compressor (`_ax_hw_sha256_block`, AAPCS64 caller-saved v0..v7,v16..v18).
+    if is_linux {
+        Out.str(".p2align 2\n_ax_hw_sha256_avail:\n  adrp x9, _ax_rt_globals@PAGE\n  add x9, x9, _ax_rt_globals@PAGEOFF\n  ldr x0, [x9, #8008]\n  lsr x0, x0, #6\n  and x0, x0, #1\n  ret\n");
+    } else {
+        Out.str(".p2align 2\n_ax_hw_sha256_avail:\n  movz x0, #1\n  ret\n");
+    }
+    Out.str(".p2align 2\n_ax_hw_sha256_block:\n");
+    if is_linux {
+        Out.str("  adrp x9, _ax_rt_globals@PAGE\n  add x9, x9, _ax_rt_globals@PAGEOFF\n  ldr x9, [x9, #8008]\n  tbz x9, #6, 9f\n");
+    }
+    Out.str("  ldr q0, [x0, #0]\n  ldr q1, [x0, #16]\n  mov v16.16b, v0.16b\n  mov v17.16b, v1.16b\n");
+    Out.str("  ldr q2, [x1, #0]\n  ldr q3, [x1, #16]\n  ldr q4, [x1, #32]\n  ldr q5, [x1, #48]\n");
+    Out.str("  rev32 v2.16b, v2.16b\n  rev32 v3.16b, v3.16b\n  rev32 v4.16b, v4.16b\n  rev32 v5.16b, v5.16b\n");
+    let mut sr: u64 = 0;
+    while sr < 16 {
+        let w0 = 2 + (sr % 4);
+        let w1 = 2 + ((sr + 1) % 4);
+        let w2 = 2 + ((sr + 2) % 4);
+        let w3 = 2 + ((sr + 3) % 4);
+        Out.str("  ldr q6, [x2, #"); Out.u64(sr * 16); Out.str("]\n");
+        Out.str("  add v7.4s, v"); Out.u64(w0); Out.str(".4s, v6.4s\n");
+        Out.str("  mov v18.16b, v0.16b\n  sha256h q0, q1, v7.4s\n  sha256h2 q1, q18, v7.4s\n");
+        if sr < 12 {
+            Out.str("  sha256su0 v"); Out.u64(w0); Out.str(".4s, v"); Out.u64(w1); Out.str(".4s\n");
+            Out.str("  sha256su1 v"); Out.u64(w0); Out.str(".4s, v"); Out.u64(w2); Out.str(".4s, v"); Out.u64(w3); Out.str(".4s\n");
+        }
+        sr += 1;
+    }
+    Out.str("  add v0.4s, v0.4s, v16.4s\n  add v1.4s, v1.4s, v17.4s\n");
+    Out.str("  str q0, [x0, #0]\n  str q1, [x0, #16]\n  movz x0, #1\n  ret\n");
+    if is_linux {
+        Out.str("9:\n  movz x0, #0\n  ret\n");
     }
     Out.str(".p2align 2\n_ax_mem_argc:\n  adrp x9, _ax_rt_argc@PAGE\n  ldr x0, [x9, _ax_rt_argc@PAGEOFF]\n  ret\n");
     Out.str(".p2align 2\n_ax_mem_argv:\n  adrp x9, _ax_rt_argv@PAGE\n  ldr x0, [x9, _ax_rt_argv@PAGEOFF]\n  ret\n");
@@ -6306,8 +6478,11 @@ fn asm_emit_prelude(is_linux: bool)
     Out.str("  add x10, x24, x22\n  ldr x11, [x21]\n  cmp x10, x11\n  b.ls 1f\n");
     Out.str("  ldr x0, [x19]\n  mov x1, x11\n  mov x2, x10\n  mov x3, #8\n  bl _axiom_table_realloc_col\n");
     Out.str("  str x0, [x19]\n  add x10, x24, x22\n  str x10, [x21]\n");
-    Out.str("1:\n  ldr x9, [x19]\n  add x9, x9, x24, lsl #3\n  mov x10, #0\n  mov x11, x23\n");
-    Out.str("2:\n  cmp x10, x22\n  b.hs 4f\n  str x11, [x9, x10, lsl #3]\n  add x11, x11, #1\n  add x10, x10, #1\n  b 2b\n");
+    Out.str("1:\n  ldr x9, [x19]\n  add x9, x9, x24, lsl #3\n  mov x11, x23\n");
+    Out.str("  lsr x15, x22, #2\n  cbz x15, 2f\n  add x12, x11, #1\n  add x13, x11, #2\n  add x14, x11, #3\n");
+    Out.str("5:\n  stp x11, x12, [x9], #16\n  stp x13, x14, [x9], #16\n  add x11, x11, #4\n  add x12, x12, #4\n  add x13, x13, #4\n  add x14, x14, #4\n  subs x15, x15, #1\n  b.ne 5b\n");
+    Out.str("2:\n  and x10, x22, #3\n  cbz x10, 4f\n");
+    Out.str("6:\n  str x11, [x9], #8\n  add x11, x11, #1\n  subs x10, x10, #1\n  b.ne 6b\n");
     Out.str("4:\n  add x10, x24, x22\n  str x10, [x20]\n  ldp x23, x24, [sp], #16\n  ldp x21, x22, [sp], #16\n  ldp x19, x20, [sp], #16\n  ldp x29, x30, [sp], #16\n3:\n  ret\n");
 
     Out.str("\n.p2align 2\n_ax_map:\n");
@@ -6388,7 +6563,13 @@ fn emit_arm64_asm_inner(mode: u64, is_linux: bool) -> u64
     let mut miss_s: Vec<u64> = [];
     let mut miss_e: Vec<u64> = [];
     let mut fi: u64 = 0;
+    let mut cur_chunk: u64 = 0;
     while fi < cc {
+        let ch = fi / 128;
+        if ch != cur_chunk {
+            if cur_chunk > 0 { asm_emit_fault_island(cur_chunk); }
+            cur_chunk = ch;
+        }
         if use_fn_cache {
             let cached = cache_try_load_fn("a64", fi);
             if cached.is_some() {
@@ -6420,11 +6601,17 @@ fn emit_arm64_asm_inner(mode: u64, is_linux: bool) -> u64
         fi = cc;
         while fi < Fns.len() {
             if Fns[fi].generic_def != 0 && AstNodes[Fns[fi].generic_def].kind == 271 {
+                let ch = fi / 128;
+                if ch != cur_chunk {
+                    if cur_chunk > 0 { asm_emit_fault_island(cur_chunk); }
+                    cur_chunk = ch;
+                }
                 asm_fn(fi);
             }
             fi += 1;
         }
     }
+    if cur_chunk > 0 { asm_emit_fault_island(cur_chunk); }
 
     if !is_rt {
     // `_main(w0 = argc, x1 = argv, x2 = envp, x3 = apple)` entry point.
@@ -6552,7 +6739,7 @@ fn asm_write_linux_gas(s: str)
             Out.slice(s, pos + 1, line_len - 1);
             Out.byte(10);
         } else if line_len == 48 && s.slice_eq(pos, nl, ".section __TEXT,__text,regular,pure_instructions") {
-            Out.str(".text\n");
+            Out.str(".arch armv8-a+crypto\n.text\n");
         } else if line_len == 23 && s.slice_eq(pos, nl, ".section __TEXT,__const") {
             Out.str(".section .rodata\n");
         } else if line_len == 12 && s.slice_eq(pos, nl, ".globl _main") {

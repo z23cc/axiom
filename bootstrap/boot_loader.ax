@@ -262,6 +262,7 @@ fn builtin_module(name: str) -> bool {
         || name.slice_eq(0, n, "std_http") || name.slice_eq(0, n, "std_json")
         || name.slice_eq(0, n, "std_json_value") || name.slice_eq(0, n, "std_kv")
         || name.slice_eq(0, n, "std_math") || name.slice_eq(0, n, "std_result")
+        || name.slice_eq(0, n, "std_sync") || name.slice_eq(0, n, "std_thread")
         || name.slice_eq(0, n, "std_tokenizer") || name.slice_eq(0, n, "std_tuple")
 }
 
@@ -430,7 +431,7 @@ pub fn linked_module(mi: u64) -> bool
             || text.slice_eq(at, at + n, "std_json") || text.slice_eq(at, at + n, "std_http")
             || text.slice_eq(at, at + n, "std_gguf") || text.slice_eq(at, at + n, "std_kv")
             || text.slice_eq(at, at + n, "std_tokenizer") || text.slice_eq(at, at + n, "std_result")
-            || text.slice_eq(at, at + n, "std_compact") || text.slice_eq(at, at + n, "std_crypto") || text.slice_eq(at, at + n, "std_tls13") || text.slice_eq(at, at + n, "std_tuple"))
+            || text.slice_eq(at, at + n, "std_compact") || text.slice_eq(at, at + n, "std_crypto") || text.slice_eq(at, at + n, "std_tls13") || text.slice_eq(at, at + n, "std_sync") || text.slice_eq(at, at + n, "std_thread") || text.slice_eq(at, at + n, "std_tuple"))
 }
 
 // Only direct imports count, as in Stage-0.

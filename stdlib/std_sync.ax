@@ -1,0 +1,306 @@
+module std_sync
+
+// ============================================================================
+// Pure-Axiom Hardware Synchronization Primitives (`stdlib/std_sync.ax`)
+//
+// Zero C, zero libc, zero GC — backed directly by hardware atomic instructions
+// (ARM64 `ldar`/`stlr`/`ldaxr`/`stlxr`/`dmb ish`/`yield`, x86_64 `lock xadd`/
+// `lock cmpxchg`/`xchg`/`mfence`/`pause`) and OS futexes (`__ulock_wait`/`wake`
+// on Darwin, `SYS_futex` on Linux):
+//   - `AtomicU64`: lock-free 64-bit atomic word (cache-line padded to 64 bytes)
+//   - `Mutex`:     3-state adaptive spin + futex sleeping mutual-exclusion lock
+//   - `RwLock`:    64-bit atomic multi-reader / exclusive-writer lock with futex
+//   - `WaitGroup`: futex-backed thread completion barrier
+//   - `Sync`:      explicit full memory fence & CPU spin-wait hint
+// ============================================================================
+
+pub struct AtomicU64 {
+    addr: u64,
+}
+
+impl AtomicU64 {
+    /// Allocates a cache-line-isolated (64-byte) hardware `AtomicU64` initialized to `init`.
+    pub fn new(init: u64) -> AtomicU64 {
+        let p = RawMem.alloc_zero(64);
+        RawMem.atomic_store(p, init);
+        new AtomicU64 { addr: p }
+    }
+
+    /// Sequentially consistent atomic load (`ldar` / `mov+lfence`).
+    pub fn load(self) -> u64 {
+        RawMem.atomic_load(self.addr)
+    }
+
+    /// Sequentially consistent atomic store (`stlr` / `xchg`).
+    pub fn store(self, val: u64) {
+        RawMem.atomic_store(self.addr, val);
+    }
+
+    /// Atomic fetch-and-add returning the previous value (`ldaxr/stlxr` / `lock xadd`).
+    pub fn fetch_add(self, delta: u64) -> u64 {
+        RawMem.atomic_fetch_add(self.addr, delta)
+    }
+
+    /// Atomic fetch-and-subtract returning the previous value.
+    pub fn fetch_sub(self, delta: u64) -> u64 {
+        RawMem.atomic_fetch_sub(self.addr, delta)
+    }
+
+    /// Atomic exchange returning the previous value.
+    pub fn swap(self, val: u64) -> u64 {
+        RawMem.atomic_xchg(self.addr, val)
+    }
+
+    /// Atomic compare-and-exchange returning the observed previous value (`lock cmpxchg` / LL-SC).
+    pub fn compare_exchange(self, expected: u64, desired: u64) -> u64 {
+        RawMem.atomic_cas(self.addr, expected, desired)
+    }
+
+    /// Atomic compare-and-swap returning `true` iff `expected` matched and `desired` was stored.
+    pub fn cas(self, expected: u64, desired: u64) -> bool {
+        RawMem.atomic_cas(self.addr, expected, desired) == expected
+    }
+
+    /// Returns the raw address of the atomic word (for low-level cross-thread passing).
+    pub fn raw_addr(self) -> u64 {
+        self.addr
+    }
+
+    /// Reconstructs a handle from a raw address created by `AtomicU64.new`.
+    pub fn from_addr(addr: u64) -> AtomicU64 {
+        new AtomicU64 { addr }
+    }
+
+    /// Frees the underlying 64-byte cell (call once after all threads finish using it).
+    pub fn destroy(self) {
+        if self.addr != 0 {
+            RawMem.free_raw(self.addr);
+        }
+    }
+}
+
+// 3-state futex Mutex cell (64 bytes): [0]=state (0=free, 1=locked, 2=contended), [8]=value
+pub struct Mutex {
+    addr: u64,
+}
+
+impl Mutex {
+    /// Creates an unlocked futex-backed `Mutex` guarding initial value `init`.
+    pub fn new(init: u64) -> Mutex {
+        let p = RawMem.alloc_zero(64);
+        RawMem.atomic_store(p, 0);
+        RawMem.store64(p + 8, init);
+        new Mutex { addr: p }
+    }
+
+    /// Acquires exclusive ownership of the mutex (1 atomic CAS uncontended; futex sleep under contention).
+    pub fn lock(self) {
+        let p = self.addr;
+        if RawMem.atomic_cas(p, 0, 1) == 0 {
+            return;
+        }
+        let mut spins: u64 = 0;
+        while spins < 64 {
+            if RawMem.atomic_load(p) == 0 && RawMem.atomic_cas(p, 0, 1) == 0 {
+                return;
+            }
+            RawMem.cpu_pause();
+            spins += 1;
+        }
+        while RawMem.atomic_xchg(p, 2) != 0 {
+            RawMem.futex_wait(p, 2);
+        }
+    }
+
+    /// Releases the mutex and wakes one waiting thread if contended.
+    pub fn unlock(self) {
+        let p = self.addr;
+        let prev = RawMem.atomic_xchg(p, 0);
+        if prev == 2 {
+            RawMem.futex_wake(p, 1);
+        }
+    }
+
+    /// Reads the guarded value while already holding `lock()` (caller must hold lock).
+    pub fn get_locked(self) -> u64 {
+        RawMem.load64(self.addr + 8)
+    }
+
+    /// Writes the guarded value while already holding `lock()` (caller must hold lock).
+    pub fn set_locked(self, val: u64) {
+        RawMem.store64(self.addr + 8, val);
+    }
+
+    /// Atomically locks, reads the guarded value, and unlocks.
+    pub fn get(self) -> u64 {
+        self.lock();
+        let v = RawMem.load64(self.addr + 8);
+        self.unlock();
+        v
+    }
+
+    /// Atomically locks, writes `val`, and unlocks.
+    pub fn set(self, val: u64) {
+        self.lock();
+        RawMem.store64(self.addr + 8, val);
+        self.unlock();
+    }
+
+    /// Atomically locks, adds `delta` (wrapping) to the guarded value, unlocks, and returns the new value.
+    pub fn add(self, delta: u64) -> u64 {
+        self.lock();
+        let nv = RawMem.load64(self.addr + 8) +% delta;
+        RawMem.store64(self.addr + 8, nv);
+        self.unlock();
+        nv
+    }
+
+    pub fn raw_addr(self) -> u64 { self.addr }
+    pub fn from_addr(addr: u64) -> Mutex { new Mutex { addr } }
+
+    pub fn destroy(self) {
+        if self.addr != 0 {
+            RawMem.free_raw(self.addr);
+        }
+    }
+}
+
+// Reader-Writer lock cell (64 bytes):
+//   [0]=state (0=free, 1..2^30=readers, 2^31=writer), [8]=value
+pub struct RwLock {
+    addr: u64,
+}
+
+impl RwLock {
+    pub fn new(init: u64) -> RwLock {
+        let p = RawMem.alloc_zero(64);
+        RawMem.atomic_store(p, 0);
+        RawMem.store64(p + 8, init);
+        new RwLock { addr: p }
+    }
+
+    pub fn read_lock(self) {
+        let p = self.addr;
+        let wbit: u64 = 2147483648; // 1 << 31
+        while true {
+            let st = RawMem.atomic_load(p);
+            if st < wbit {
+                if RawMem.atomic_cas(p, st, st + 1) == st {
+                    return;
+                }
+            } else {
+                RawMem.futex_wait(p, st);
+            }
+        }
+    }
+
+    pub fn read_unlock(self) {
+        let p = self.addr;
+        let prev = RawMem.atomic_fetch_sub(p, 1);
+        if prev == 1 {
+            RawMem.futex_wake(p, 1024);
+        }
+    }
+
+    pub fn write_lock(self) {
+        let p = self.addr;
+        let wbit: u64 = 2147483648;
+        while true {
+            let st = RawMem.atomic_load(p);
+            if st == 0 {
+                if RawMem.atomic_cas(p, 0, wbit) == 0 {
+                    return;
+                }
+            } else {
+                RawMem.futex_wait(p, st);
+            }
+        }
+    }
+
+    pub fn write_unlock(self) {
+        let p = self.addr;
+        RawMem.atomic_store(p, 0);
+        RawMem.futex_wake(p, 1024);
+    }
+
+    pub fn read_val(self) -> u64 {
+        self.read_lock();
+        let v = RawMem.load64(self.addr + 8);
+        self.read_unlock();
+        v
+    }
+
+    pub fn write_val(self, val: u64) {
+        self.write_lock();
+        RawMem.store64(self.addr + 8, val);
+        self.write_unlock();
+    }
+
+    pub fn raw_addr(self) -> u64 { self.addr }
+    pub fn from_addr(addr: u64) -> RwLock { new RwLock { addr } }
+
+    pub fn destroy(self) {
+        if self.addr != 0 {
+            RawMem.free_raw(self.addr);
+        }
+    }
+}
+
+// Futex-backed WaitGroup cell (64 bytes): [0]=remaining_count
+pub struct WaitGroup {
+    addr: u64,
+}
+
+impl WaitGroup {
+    pub fn new() -> WaitGroup {
+        let p = RawMem.alloc_zero(64);
+        RawMem.atomic_store(p, 0);
+        new WaitGroup { addr: p }
+    }
+
+    pub fn add(self, n: u64) {
+        let _old = RawMem.atomic_fetch_add(self.addr, n);
+    }
+
+    pub fn done(self) {
+        let prev = RawMem.atomic_fetch_sub(self.addr, 1);
+        if prev == 1 {
+            RawMem.futex_wake(self.addr, 1024);
+        }
+    }
+
+    pub fn count(self) -> u64 {
+        RawMem.atomic_load(self.addr)
+    }
+
+    pub fn wait(self) {
+        let p = self.addr;
+        while true {
+            let c = RawMem.atomic_load(p);
+            if c == 0 { return; }
+            RawMem.futex_wait(p, c);
+        }
+    }
+
+    pub fn destroy(self) {
+        if self.addr != 0 {
+            RawMem.free_raw(self.addr);
+        }
+    }
+}
+
+pub struct Sync {
+    _unused: u64,
+}
+
+impl Sync {
+    /// Emits a full hardware memory barrier (`dmb ish` / `mfence`).
+    pub fn fence() {
+        RawMem.fence();
+    }
+
+    /// Emits a hardware spin-wait hint (`yield` / `pause`).
+    pub fn cpu_pause() {
+        RawMem.cpu_pause();
+    }
+}

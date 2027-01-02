@@ -27,10 +27,44 @@ module boot_rt
 //   6528..6783  sha256_k    (64 * 4 = 256 bytes)
 //   6784..7807  z3_rbuf     (1024 bytes)
 
+//   7904..7991  free_lists (11 size classes)
+//   8000        arch_flag (2 = Linux ARM64)
+//   8008        hwcap_sha (AT_HWCAP on Linux ARM64 / CPUID SHA-NI cache on Linux x86_64)
+//   8016        mt_active (0 = single-thread fast path, 1 = multi-thread locks active)
+//   8024        alloc_lock   8032 stdout_lock   8040 spawn_lock
+//   8048        spawn_handles  8056 spawn_len   8064 spawn_cap
+//   8072        sha_k_lock
+
 fn rt_g_get(off: u64) -> u64 { RawMem.load64(RawMem.rt_base() + off) }
 fn rt_g_set(off: u64, v: u64) { RawMem.store64(RawMem.rt_base() + off, v); }
 fn rt_is_err(r: u64) -> bool { r >= (0 -% 4096) }
 fn rt_is_linux_arm64() -> bool { !RawMem.is_darwin() && rt_g_get(8000) == 2 }
+
+fn rt_spin_lock(addr: u64) {
+    while RawMem.atomic_xchg(addr, 1) != 0 {
+        while RawMem.atomic_load(addr) != 0 {
+            RawMem.cpu_pause();
+        }
+    }
+}
+
+fn rt_spin_unlock(addr: u64) {
+    RawMem.atomic_store(addr, 0);
+}
+
+fn rt_mt_lock(off: u64) {
+    let base = RawMem.rt_base();
+    if RawMem.load64(base + 8016) != 0 {
+        rt_spin_lock(base + off);
+    }
+}
+
+fn rt_mt_unlock(off: u64) {
+    let base = RawMem.rt_base();
+    if RawMem.load64(base + 8016) != 0 {
+        rt_spin_unlock(base + off);
+    }
+}
 
 // ----------------------------------------------------------------------------
 // 1. OS Kernel Syscall Abstraction (Darwin ARM64, Linux x86_64 & Linux ARM64)
@@ -287,7 +321,7 @@ fn rt_record_chunk(lo: u64, hi: u64) {
 fn rt_blk_magic() -> u64 { 6359417369839521871 }
 fn rt_large_magic() -> u64 { 6359417369839521872 }
 
-fn rt_in_heap(ptr: u64) -> bool {
+fn rt_in_heap_unlocked(ptr: u64) -> bool {
     let ab = rt_g_get(7880);
     if ab != 0 && ptr >= ab + 16 && ptr < ab + 4194304 {
         return true;
@@ -322,7 +356,14 @@ fn rt_in_heap(ptr: u64) -> bool {
     false
 }
 
-fn rt_alloc(size0: u64) -> u64 {
+fn rt_in_heap(ptr: u64) -> bool {
+    rt_mt_lock(8024);
+    let r = rt_in_heap_unlocked(ptr);
+    rt_mt_unlock(8024);
+    r
+}
+
+fn rt_alloc_unlocked(size0: u64) -> u64 {
     let size = if size0 == 0 { 16 } else { size0 };
     if size <= 32768 {
         let mut bucket: u64 = 0;
@@ -379,7 +420,14 @@ fn rt_alloc(size0: u64) -> u64 {
     blk + 32
 }
 
-fn rt_free(ptr: u64) {
+fn rt_alloc(size0: u64) -> u64 {
+    rt_mt_lock(8024);
+    let p = rt_alloc_unlocked(size0);
+    rt_mt_unlock(8024);
+    p
+}
+
+fn rt_free_unlocked(ptr: u64) {
     if ptr == 0 { return; }
     let tag = RawMem.load64(ptr - 16);
     if tag == rt_blk_magic() {
@@ -408,6 +456,21 @@ fn rt_free(ptr: u64) {
         RawMem.store64(ptr - 16, 0);
         rt_sys_munmap(blk, pages);
     }
+}
+
+fn rt_free(ptr: u64) {
+    if ptr == 0 { return; }
+    rt_mt_lock(8024);
+    rt_free_unlocked(ptr);
+    rt_mt_unlock(8024);
+}
+
+pub fn __axrt_axiom_rt_alloc_zero(size: u64) -> u64 {
+    rt_alloc(size)
+}
+
+pub fn __axrt_axiom_rt_free_raw(ptr: u64) {
+    rt_free(ptr);
 }
 
 fn rt_memcpy(dst: u64, src: u64, n: u64) {
@@ -464,7 +527,7 @@ pub fn __axrt_axiom_table_realloc_col(old_ptr: u64, old_cap: u64, new_cap: u64, 
 // 3. Buffered Stdout, Faults & Entry/Exit
 // ----------------------------------------------------------------------------
 
-fn rt_stdout_flush() {
+fn rt_stdout_flush_unlocked() {
     let len = rt_g_get(72);
     if len > 0 {
         let buf = RawMem.rt_base() + 2176;
@@ -473,15 +536,23 @@ fn rt_stdout_flush() {
     }
 }
 
+fn rt_stdout_flush() {
+    rt_mt_lock(8032);
+    rt_stdout_flush_unlocked();
+    rt_mt_unlock(8032);
+}
+
 pub fn __axrt_putchar(c: u64) -> u64 {
+    rt_mt_lock(8032);
     let buf = RawMem.rt_base() + 2176;
     let mut len = rt_g_get(72);
     RawMem.store8(buf + len, c & 255);
     len += 1;
     rt_g_set(72, len);
     if (c & 255) == 10 || len >= 4096 {
-        rt_stdout_flush();
+        rt_stdout_flush_unlocked();
     }
+    rt_mt_unlock(8032);
     c & 255
 }
 
@@ -557,6 +628,14 @@ pub fn __axrt_axiom_fault(code: u64) {
 
 pub fn __axrt_axiom_str_index_fault(idx: u64, len: u64) {
     rt_index_fault(RawMem.str_addr("str"), idx, len);
+}
+
+pub fn __axrt_axiom_vec_index_fault(idx: u64, len: u64) {
+    rt_index_fault(RawMem.str_addr("Vec"), idx, len);
+}
+
+pub fn __axrt_axiom_vec_u8_index_fault(idx: u64, len: u64) {
+    rt_index_fault(RawMem.str_addr("Vec<u8>"), idx, len);
 }
 
 pub fn __axrt_axiom_program_end() {
@@ -1909,8 +1988,14 @@ fn rt_sha_set_k(k: u64, idx: u64, v: u64) {
 }
 
 fn rt_sha256_init_k() -> u64 {
-    let k = RawMem.rt_base() + 6528;
-    if rt_g_get(104) != 0 { return k; }
+    let base = RawMem.rt_base();
+    let k = base + 6528;
+    if RawMem.atomic_load(base + 104) != 0 { return k; }
+    rt_spin_lock(base + 8072);
+    if RawMem.atomic_load(base + 104) != 0 {
+        rt_spin_unlock(base + 8072);
+        return k;
+    }
     rt_sha_set_k(k, 0, 1116352408);  rt_sha_set_k(k, 1, 1899447441);  rt_sha_set_k(k, 2, 3049323471);  rt_sha_set_k(k, 3, 3921009573);
     rt_sha_set_k(k, 4, 961987163);   rt_sha_set_k(k, 5, 1508970993);  rt_sha_set_k(k, 6, 2453635748);  rt_sha_set_k(k, 7, 2870763221);
     rt_sha_set_k(k, 8, 3624381080);  rt_sha_set_k(k, 9, 310598401);   rt_sha_set_k(k, 10, 607225278);  rt_sha_set_k(k, 11, 1426881987);
@@ -1927,11 +2012,17 @@ fn rt_sha256_init_k() -> u64 {
     rt_sha_set_k(k, 52, 958139571);  rt_sha_set_k(k, 53, 1322822218); rt_sha_set_k(k, 54, 1537002063); rt_sha_set_k(k, 55, 1747873779);
     rt_sha_set_k(k, 56, 1955562222); rt_sha_set_k(k, 57, 2024104815); rt_sha_set_k(k, 58, 2227730452); rt_sha_set_k(k, 59, 2361852424);
     rt_sha_set_k(k, 60, 2428436474); rt_sha_set_k(k, 61, 2756734187); rt_sha_set_k(k, 62, 3204031479); rt_sha_set_k(k, 63, 3329325298);
-    rt_g_set(104, 1);
+    RawMem.atomic_store(base + 104, 1);
+    rt_spin_unlock(base + 8072);
     k
 }
 
 fn rt_sha256_compress(st: u64, blk: u64, wbuf: u64, ktbl: u64) {
+    // Hardware-accelerated path: ARMv8.2 SHA2 (`sha256h`/`sha256h2`/`sha256su0`/`sha256su1`)
+    // or Intel x86_64 SHA-NI (`sha256rnds2`/`sha256msg1`/`sha256msg2`); falls back cleanly if unavailable!
+    if RawMem.sha256_block(st, blk, ktbl) != 0 {
+        return;
+    }
     let mut i: u64 = 0;
     while i < 16 {
         let w = (RawMem.load8(blk + i * 4) << 24)
@@ -2037,6 +2128,7 @@ fn rt_sha256_raw(data: u64, len: u64, out32: u64) {
         RawMem.store8(out32 + i * 4 + 3, w & 255);
         i += 1;
     }
+    rt_free(work);
 }
 
 fn rt_hex_digit(n: u64) -> u64 {
@@ -2060,6 +2152,14 @@ pub fn __axrt_axiom_self_sha256_hex(s: u64) -> u64 {
     rt_sha256_raw(s, len, dig);
     let out = rt_alloc_str(64);
     rt_bytes_to_hex(dig, out);
+    rt_free(dig);
+    out
+}
+
+pub fn __axrt_axiom_sha256_raw_str(s: u64) -> u64 {
+    let len = rt_str_len_raw(s);
+    let out = rt_alloc_str(32);
+    rt_sha256_raw(s, len, out);
     out
 }
 
@@ -3789,101 +3889,282 @@ pub fn __axrt_axiom_net_sim_field(idx: u64, col: u64) -> u64 {
     RawMem.load64(base + 24)
 }
 
-// Pure-Axiom FIFO `Channel` + cooperative deferred `spawn` task scheduler (zero pthreads / zero libc!)
-fn rt_spawn_pump_one() -> bool {
-    let head = rt_g_get(7832);
-    let tail = rt_g_get(7840);
-    if head >= tail { return false; }
-    let q = rt_g_get(7824);
-    let cap = rt_g_get(7848);
-    let slot = (head % cap) * 40;
-    let fn_ptr = RawMem.load64(q + slot);
-    let ctx = rt_alloc(32);
-    RawMem.store64(ctx, RawMem.load64(q + slot + 8));
-    RawMem.store64(ctx + 8, RawMem.load64(q + slot + 16));
-    RawMem.store64(ctx + 16, RawMem.load64(q + slot + 24));
-    RawMem.store64(ctx + 24, RawMem.load64(q + slot + 32));
-    rt_g_set(7832, head + 1);
-    if fn_ptr != 0 {
-        RawMem.call1(fn_ptr, ctx);
+// ============================================================================
+// 12B. NATIVE OS MULTI-THREADING, FUTEX WAIT/WAKE & THREAD-SAFE `Channel`/`spawn`
+//
+// - Darwin ARM64: native OS threads via dyld-bound `_pthread_create`/`_pthread_join`
+//   + XNU `__ulock_wait` (#515) / `__ulock_wake` (#516) + `sysctl(HW_NCPU)` (#202)
+// - Linux x86_64 & ARM64: direct kernel `SYS_clone` + `SYS_futex` + `SYS_exit` (0 libc!)
+// ============================================================================
+
+pub fn __axrt_axiom_futex_wait(addr: u64, expected: u64) {
+    if addr == 0 { return; }
+    let exp32 = expected & 4294967295;
+    if RawMem.is_darwin() {
+        let _r = RawMem.syscall(515, 1, addr, exp32, 0, 0); // __ulock_wait(UL_COMPARE_AND_WAIT, addr, exp32, 0)
+        return;
     }
-    true
+    if rt_is_linux_arm64() {
+        let _r = RawMem.syscall(98, addr, 128, exp32, 0, 0); // futex(FUTEX_WAIT_PRIVATE)
+        return;
+    }
+    let _r = RawMem.syscall(202, addr, 128, exp32, 0, 0);
+}
+
+pub fn __axrt_axiom_futex_wake(addr: u64, count: u64) {
+    if addr == 0 || count == 0 { return; }
+    if RawMem.is_darwin() {
+        let op: u64 = if count > 1 { 257 } else { 1 }; // UL_COMPARE_AND_WAIT | (ULF_WAKE_ALL if >1)
+        let _r = RawMem.syscall(516, op, addr, 0, 0, 0); // __ulock_wake
+        return;
+    }
+    let cnt32 = if count > 2147483647 { 2147483647 } else { count };
+    if rt_is_linux_arm64() {
+        let _r = RawMem.syscall(98, addr, 129, cnt32, 0, 0); // futex(FUTEX_WAKE_PRIVATE)
+        return;
+    }
+    let _r = RawMem.syscall(202, addr, 129, cnt32, 0, 0);
+}
+
+pub fn __axrt_axiom_thread_yield() {
+    if RawMem.is_darwin() {
+        RawMem.cpu_pause();
+        return;
+    }
+    if rt_is_linux_arm64() {
+        let _r = RawMem.syscall(124, 0, 0, 0, 0, 0); // SYS_sched_yield
+        return;
+    }
+    let _r = RawMem.syscall(24, 0, 0, 0, 0, 0); // SYS_sched_yield
+}
+
+pub fn __axrt_axiom_thread_id() -> u64 {
+    if RawMem.is_darwin() {
+        return RawMem.syscall(372, 0, 0, 0, 0, 0); // thread_selfid
+    }
+    if rt_is_linux_arm64() {
+        return RawMem.syscall(178, 0, 0, 0, 0, 0); // SYS_gettid
+    }
+    RawMem.syscall(186, 0, 0, 0, 0, 0) // SYS_gettid
+}
+
+pub fn __axrt_axiom_thread_ncpu() -> u64 {
+    if RawMem.is_darwin() {
+        let buf = rt_alloc(32);
+        rt_store32(buf, 6);     // CTL_HW
+        rt_store32(buf + 4, 3); // HW_NCPU
+        RawMem.store64(buf + 8, 4);
+        rt_store32(buf + 16, 0);
+        let r = RawMem.syscall(202, buf, 2, buf + 16, buf + 8, 0);
+        let mut n: u64 = 1;
+        if !rt_is_err(r) {
+            let v = rt_u32_load(buf + 16);
+            if v >= 1 { n = v; }
+        }
+        rt_free(buf);
+        return n;
+    }
+    let mask = rt_alloc(128);
+    let r = if rt_is_linux_arm64() {
+        RawMem.syscall(123, 0, 128, mask, 0, 0)
+    } else {
+        RawMem.syscall(204, 0, 128, mask, 0, 0)
+    };
+    let mut cnt: u64 = 0;
+    if !rt_is_err(r) {
+        let mut i: u64 = 0;
+        while i < 128 {
+            let mut b = RawMem.load8(mask + i);
+            while b != 0 {
+                cnt += b & 1;
+                b >>= 1;
+            }
+            i += 1;
+        }
+    }
+    rt_free(mask);
+    if cnt >= 1 { cnt } else { 1 }
+}
+
+pub fn __axrt_axiom_thread_sleep_ms(ms: u64) {
+    if ms == 0 { return; }
+    if RawMem.is_darwin() {
+        let cell = rt_alloc(16);
+        RawMem.store64(cell, 0);
+        let mut rem = ms;
+        while rem > 0 {
+            let chunk = if rem > 1000 { 1000 } else { rem };
+            let _r = RawMem.syscall(515, 1, cell, 0, chunk * 1000, 0);
+            rem -= chunk;
+        }
+        rt_free(cell);
+        return;
+    }
+    let ts = rt_alloc(16);
+    RawMem.store64(ts, ms / 1000);
+    RawMem.store64(ts + 8, (ms % 1000) * 1000000);
+    if rt_is_linux_arm64() {
+        let _r = RawMem.syscall(101, ts, 0, 0, 0, 0);
+    } else {
+        let _r = RawMem.syscall(35, ts, 0, 0, 0, 0);
+    }
+    rt_free(ts);
+}
+
+// Handle layout (48 bytes): [0]=os_tid, [8]=stack_base, [16]=stack_size, [24]=done_futex, [32]=ret_val, [40]=ctx_free
+fn rt_thread_spawn_internal(fn_ptr: u64, arg: u64, ctx_free: u64) -> u64 {
+    // Enable multi-threaded runtime locks BEFORE the first child thread starts!
+    let base = RawMem.rt_base();
+    if RawMem.load64(base + 8016) == 0 {
+        RawMem.atomic_store(base + 8016, 1);
+    }
+    let h = rt_alloc(48);
+    RawMem.store64(h + 40, ctx_free);
+    if RawMem.is_darwin() {
+        let tid = RawMem.thread_spawn_os(fn_ptr, arg, 0, 0);
+        RawMem.store64(h, tid);
+        return h;
+    }
+    let stksz: u64 = 2097152; // 2 MiB dedicated OS thread stack
+    let stk = rt_sys_mmap(stksz);
+    if rt_is_err(stk) || stk == 0 {
+        rt_free(h);
+        return 0;
+    }
+    RawMem.store64(h + 8, stk);
+    RawMem.store64(h + 16, stksz);
+    RawMem.atomic_store(h + 24, 1); // done_futex = 1; kernel clears to 0 + futex-wakes on SYS_exit!
+    let tid = RawMem.thread_spawn_os(fn_ptr, arg, stk + stksz, h + 24);
+    if rt_is_err(tid) || tid == 0 {
+        rt_sys_munmap(stk, stksz);
+        rt_free(h);
+        return 0;
+    }
+    RawMem.store64(h, tid);
+    h
+}
+
+pub fn __axrt_axiom_thread_spawn(fn_ptr: u64, arg: u64) -> u64 {
+    rt_thread_spawn_internal(fn_ptr, arg, 0)
+}
+
+pub fn __axrt_axiom_thread_join(h: u64) -> u64 {
+    if h == 0 { return 0; }
+    let mut ret: u64 = 0;
+    if RawMem.is_darwin() {
+        let tid = RawMem.load64(h);
+        if tid != 0 {
+            ret = RawMem.thread_join_os(tid);
+        }
+    } else {
+        while RawMem.atomic_load(h + 24) != 0 {
+            __axrt_axiom_futex_wait(h + 24, 1);
+        }
+        ret = RawMem.load64(h + 32);
+        let stk = RawMem.load64(h + 8);
+        let stksz = RawMem.load64(h + 16);
+        if stk != 0 && stksz != 0 {
+            rt_sys_munmap(stk, stksz);
+        }
+    }
+    let ctx = RawMem.load64(h + 40);
+    if ctx != 0 { rt_free(ctx); }
+    rt_free(h);
+    ret
 }
 
 pub fn __axrt_axiom_spawn_task_inline(fn_ptr: u64, w0: u64, w1: u64, w2: u64, w3: u64) {
-    let mut q = rt_g_get(7824);
-    let mut cap = rt_g_get(7848);
-    let head = rt_g_get(7832);
-    let tail = rt_g_get(7840);
-    if q == 0 {
-        cap = 256;
-        q = rt_alloc(cap * 40);
-        rt_g_set(7824, q);
-        rt_g_set(7848, cap);
-    } else if tail - head >= cap {
-        let ncap = cap * 2;
-        let nq = rt_alloc(ncap * 40);
-        let mut i: u64 = 0;
-        let cnt = tail - head;
-        while i < cnt {
-            let src = q + ((head + i) % cap) * 40;
-            let dst = nq + i * 40;
-            rt_memcpy(dst, src, 40);
-            i += 1;
-        }
-        q = nq;
-        cap = ncap;
-        rt_g_set(7824, q);
-        rt_g_set(7848, cap);
-        rt_g_set(7832, 0);
-        rt_g_set(7840, cnt);
+    if fn_ptr == 0 { return; }
+    let ctx = rt_alloc(32);
+    RawMem.store64(ctx, w0);
+    RawMem.store64(ctx + 8, w1);
+    RawMem.store64(ctx + 16, w2);
+    RawMem.store64(ctx + 24, w3);
+    let h = rt_thread_spawn_internal(fn_ptr, ctx, ctx);
+    if h == 0 {
+        // Fallback if OS thread creation fails (e.g. Windows PE32+ without CreateThread)
+        RawMem.call1(fn_ptr, ctx);
+        rt_free(ctx);
+        return;
     }
-    let cur_tail = rt_g_get(7840);
-    let slot = (cur_tail % cap) * 40;
-    RawMem.store64(q + slot, fn_ptr);
-    RawMem.store64(q + slot + 8, w0);
-    RawMem.store64(q + slot + 16, w1);
-    RawMem.store64(q + slot + 24, w2);
-    RawMem.store64(q + slot + 32, w3);
-    rt_g_set(7840, cur_tail + 1);
+    let base = RawMem.rt_base();
+    rt_spin_lock(base + 8040);
+    let mut arr = rt_g_get(8048);
+    let len = rt_g_get(8056);
+    let mut cap = rt_g_get(8064);
+    if arr == 0 {
+        cap = 64;
+        arr = rt_alloc(cap * 8);
+        rt_g_set(8048, arr);
+        rt_g_set(8064, cap);
+    } else if len >= cap {
+        let ncap = cap * 2;
+        arr = rt_realloc(arr, len * 8, ncap * 8);
+        rt_g_set(8048, arr);
+        rt_g_set(8064, ncap);
+    }
+    RawMem.store64(arr + len * 8, h);
+    rt_g_set(8056, len + 1);
+    rt_spin_unlock(base + 8040);
 }
 
 pub fn __axrt_axiom_spawn_wait_all() {
-    while rt_spawn_pump_one() {}
+    let base = RawMem.rt_base();
+    while true {
+        rt_spin_lock(base + 8040);
+        let len = rt_g_get(8056);
+        if len == 0 {
+            rt_spin_unlock(base + 8040);
+            return;
+        }
+        let arr = rt_g_get(8048);
+        let h = RawMem.load64(arr + (len - 1) * 8);
+        rt_g_set(8056, len - 1);
+        rt_spin_unlock(base + 8040);
+        let _r = __axrt_axiom_thread_join(h);
+    }
 }
 
+// Thread-safe Futex-backed FIFO `Channel` (64 bytes):
+//   [0]=data, [8]=cap, [16]=head, [24]=tail, [32]=refcount, [40]=lock, [48]=avail_seq
 pub fn __axrt_axiom_chan_new() -> u64 {
-    let ch = rt_alloc(48);
+    let ch = rt_alloc(64);
     let data = rt_alloc(64 * 8);
-    RawMem.store64(ch, data);       // [0] data
-    RawMem.store64(ch + 8, 64);     // [8] cap
-    RawMem.store64(ch + 16, 0);     // [16] head
-    RawMem.store64(ch + 24, 0);     // [24] tail
-    RawMem.store64(ch + 32, 1);     // [32] refcount
+    RawMem.store64(ch, data);
+    RawMem.store64(ch + 8, 64);
+    RawMem.store64(ch + 16, 0);
+    RawMem.store64(ch + 24, 0);
+    RawMem.atomic_store(ch + 32, 1);
+    RawMem.atomic_store(ch + 40, 0);
+    RawMem.atomic_store(ch + 48, 0);
     ch
 }
 
 pub fn __axrt_axiom_chan_retain(ch: u64) {
     if ch == 0 { return; }
-    RawMem.store64(ch + 32, RawMem.load64(ch + 32) + 1);
+    let _old = RawMem.atomic_fetch_add(ch + 32, 1);
 }
 
 pub fn __axrt_axiom_chan_drop(ch: u64) {
     if ch == 0 { return; }
-    let rc = RawMem.load64(ch + 32);
-    if rc > 0 { RawMem.store64(ch + 32, rc - 1); }
+    let prev = RawMem.atomic_fetch_sub(ch + 32, 1);
+    if prev <= 1 {
+        let data = RawMem.load64(ch);
+        if data != 0 { rt_free(data); }
+        rt_free(ch);
+    }
 }
 
 pub fn __axrt_axiom_chan_last(ch: u64) -> u64 {
     if ch == 0 { return 0; }
-    let rc = RawMem.load64(ch + 32);
-    if rc <= 1 { return 1; }
-    RawMem.store64(ch + 32, rc - 1);
+    let prev = RawMem.atomic_fetch_sub(ch + 32, 1);
+    if prev <= 1 { return 1; }
     0
 }
 
 pub fn __axrt_axiom_chan_send(ch: u64, val: u64) {
     if ch == 0 { return; }
+    rt_spin_lock(ch + 40);
     let mut data = RawMem.load64(ch);
     let mut cap = RawMem.load64(ch + 8);
     let head = RawMem.load64(ch + 16);
@@ -3898,6 +4179,7 @@ pub fn __axrt_axiom_chan_send(ch: u64, val: u64) {
             RawMem.store64(ndata + i * 8, v);
             i += 1;
         }
+        rt_free(data);
         data = ndata;
         cap = ncap;
         RawMem.store64(ch, data);
@@ -3908,27 +4190,38 @@ pub fn __axrt_axiom_chan_send(ch: u64, val: u64) {
     let cur_tail = RawMem.load64(ch + 24);
     RawMem.store64(data + (cur_tail % cap) * 8, val);
     RawMem.store64(ch + 24, cur_tail + 1);
+    let _s = RawMem.atomic_fetch_add(ch + 48, 1);
+    rt_spin_unlock(ch + 40);
+    __axrt_axiom_futex_wake(ch + 48, 1);
 }
 
 pub fn __axrt_axiom_chan_recv(ch: u64) -> u64 {
     if ch == 0 { return 0; }
-    while RawMem.load64(ch + 16) >= RawMem.load64(ch + 24) {
-        if !rt_spawn_pump_one() {
-            return 0;
+    while true {
+        rt_spin_lock(ch + 40);
+        let head = RawMem.load64(ch + 16);
+        let tail = RawMem.load64(ch + 24);
+        if head < tail {
+            let data = RawMem.load64(ch);
+            let cap = RawMem.load64(ch + 8);
+            let v = RawMem.load64(data + (head % cap) * 8);
+            RawMem.store64(ch + 16, head + 1);
+            rt_spin_unlock(ch + 40);
+            return v;
         }
+        let seq = RawMem.atomic_load(ch + 48);
+        rt_spin_unlock(ch + 40);
+        __axrt_axiom_futex_wait(ch + 48, seq);
     }
-    let data = RawMem.load64(ch);
-    let cap = RawMem.load64(ch + 8);
-    let head = RawMem.load64(ch + 16);
-    let v = RawMem.load64(data + (head % cap) * 8);
-    RawMem.store64(ch + 16, head + 1);
-    v
+    0
 }
 
 pub fn __axrt_axiom_chan_len(ch: u64) -> u64 {
     if ch == 0 { return 0; }
+    rt_spin_lock(ch + 40);
     let head = RawMem.load64(ch + 16);
     let tail = RawMem.load64(ch + 24);
+    rt_spin_unlock(ch + 40);
     if tail >= head { tail - head } else { 0 }
 }
 

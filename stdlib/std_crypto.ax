@@ -52,104 +52,9 @@ fn __cr_hex_digit(n: u64) -> u64
 }
 
 fn __cr_sha256_raw(s: str) -> str {
-    let n = s.len();
-    let bit_len = n *% 8;
-    let mut padded: Vec<u8> = Vec<u8>.with_capacity(n + 72);
-    let mut i: u64 = 0;
-    while i < n {
-        padded.push(s.byte_at_or(i, 0));
-        i += 1;
-    }
-    padded.push(128);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    let mut sh: u64 = 56;
-    while true {
-        padded.push((bit_len >> sh) & 255);
-        if sh == 0 { break; }
-        sh -= 8;
-    }
-
-    let k: Vec<u64> = [
-        1116352408, 1899447441, 3049323471, 3921009573,
-        961987163, 1508970993, 2453635748, 2870763221,
-        3624381080, 310598401, 607225278, 1426881987,
-        1925078388, 2162078206, 2614888103, 3248222580,
-        3835390401, 4022224774, 264347078, 604807628,
-        770255983, 1249150122, 1555081692, 1996064986,
-        2554220882, 2821834349, 2952996808, 3210313671,
-        3336571891, 3584528711, 113926993, 338241895,
-        666307205, 773529912, 1294757372, 1396182291,
-        1695183700, 1986661051, 2177026350, 2456956037,
-        2730485921, 2820302411, 3259730800, 3345764771,
-        3516065817, 3600352804, 4094571909, 275423344,
-        430227734, 506948616, 659060556, 883997877,
-        958139571, 1322822218, 1537002063, 1747873779,
-        1955562222, 2024104815, 2227730452, 2361852424,
-        2428436474, 2756734187, 3204031479, 3329325298
-    ];
-    let mut h: Vec<u64> = [
-        1779033703, 3144134277, 1013904242, 2773480762,
-        1359893119, 2600822924, 528734635, 1541459225
-    ];
-    let mut w: Vec<u64> = Vec.with_capacity(64);
-    i = 0;
-    while i < 64 { w.push(0); i += 1; }
-
-    let total = padded.len();
-    let mut blk: u64 = 0;
-    while blk + 64 <= total {
-        let mut t: u64 = 0;
-        while t < 16 {
-            let p = blk + t * 4;
-            w[t] = (padded[p] << 24) | (padded[p + 1] << 16) | (padded[p + 2] << 8) | padded[p + 3];
-            t += 1;
-        }
-        while t < 64 {
-            let w15 = w[t - 15];
-            let s0 = __cr_rotr32(w15, 7) ^ __cr_rotr32(w15, 18) ^ (w15 >> 3);
-            let w2 = w[t - 2];
-            let s1 = __cr_rotr32(w2, 17) ^ __cr_rotr32(w2, 19) ^ (w2 >> 10);
-            w[t] = (w[t - 16] +% s0 +% w[t - 7] +% s1) & 4294967295;
-            t += 1;
-        }
-        let mut a = h[0]; let mut b = h[1]; let mut c = h[2]; let mut d = h[3];
-        let mut e = h[4]; let mut f = h[5]; let mut g = h[6]; let mut hh = h[7];
-        t = 0;
-        while t < 64 {
-            let s1 = __cr_rotr32(e, 6) ^ __cr_rotr32(e, 11) ^ __cr_rotr32(e, 25);
-            let ch = (e & f) ^ ((e ^ 4294967295) & g);
-            let t1 = (hh +% s1 +% ch +% k[t] +% w[t]) & 4294967295;
-            let s0 = __cr_rotr32(a, 2) ^ __cr_rotr32(a, 13) ^ __cr_rotr32(a, 22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = (s0 +% maj) & 4294967295;
-            hh = g; g = f; f = e; e = (d +% t1) & 4294967295;
-            d = c; c = b; b = a; a = (t1 +% t2) & 4294967295;
-            t += 1;
-        }
-        h[0] = (h[0] +% a) & 4294967295;
-        h[1] = (h[1] +% b) & 4294967295;
-        h[2] = (h[2] +% c) & 4294967295;
-        h[3] = (h[3] +% d) & 4294967295;
-        h[4] = (h[4] +% e) & 4294967295;
-        h[5] = (h[5] +% f) & 4294967295;
-        h[6] = (h[6] +% g) & 4294967295;
-        h[7] = (h[7] +% hh) & 4294967295;
-        blk += 64;
-    }
-
-    let mut sb = StrBuf.with_capacity(32);
-    let mut hi: u64 = 0;
-    while hi < 8 {
-        let word = h[hi];
-        sb.push_byte((word >> 24) & 255);
-        sb.push_byte((word >> 16) & 255);
-        sb.push_byte((word >> 8) & 255);
-        sb.push_byte(word & 255);
-        hi += 1;
-    }
-    sb.as_str()
+    // Hardware-accelerated FIPS 180-4 SHA-256 via ARMv8.2 SHA2 / Intel SHA-NI
+    // (automatically falls back to pure-Axiom software compression on CPUs without SHA extensions).
+    RawMem.sha256_raw_str(s)
 }
 
 fn __cr_raw_to_hex(raw: str) -> str {
@@ -424,44 +329,47 @@ fn __cr_fe_zero() -> Vec<u64> {
 }
 
 fn __cr_fe_carry(mut a: Vec<u64>) {
-    if a.len() < 16 { return; }
-    let mut p: u64 = 0;
-    while p < 2 {
-        let mut i: u64 = 0;
-        while i < 15 {
-            let c = a[i] >> 16;
-            a[i] &= 65535;
-            a[i + 1] +%= c;
-            i += 1;
+    if a.len() >= 16 {
+        let mut p: u64 = 0;
+        while p < 2 {
+            let mut i: u64 = 0;
+            while i < 15 {
+                let c = a[i] >> 16;
+                a[i] &= 65535;
+                a[i + 1] +%= c;
+                i += 1;
+            }
+            let c15 = a[15] >> 16;
+            a[15] &= 65535;
+            a[0] +%= c15 *% 38;
+            p += 1;
         }
-        let c15 = a[15] >> 16;
-        a[15] &= 65535;
-        a[0] +%= c15 *% 38;
-        p += 1;
     }
 }
 
 fn __cr_fe_add(a: Vec<u64>, b: Vec<u64>, mut out: Vec<u64>) {
-    if a.len() < 16 || b.len() < 16 || out.len() < 16 { return; }
-    let mut i: u64 = 0;
-    while i < 16 {
-        out[i] = a[i] +% b[i];
-        i += 1;
+    if a.len() >= 16 && b.len() >= 16 && out.len() >= 16 {
+        let mut i: u64 = 0;
+        while i < 16 {
+            out[i] = a[i] +% b[i];
+            i += 1;
+        }
+        __cr_fe_carry(mut out);
     }
-    __cr_fe_carry(mut out);
 }
 
 fn __cr_fe_sub(a: Vec<u64>, b: Vec<u64>, mut out: Vec<u64>) {
-    if a.len() < 16 || b.len() < 16 || out.len() < 16 { return; }
-    // Add 4*(2^255 - 19) so every unsigned limb difference is strictly >= 0.
-    out[0] = (a[0] +% 262068) -% b[0];
-    let mut i: u64 = 1;
-    while i < 15 {
-        out[i] = (a[i] +% 262140) -% b[i];
-        i += 1;
+    if a.len() >= 16 && b.len() >= 16 && out.len() >= 16 {
+        // Add 4*(2^255 - 19) so every unsigned limb difference is strictly >= 0.
+        out[0] = (a[0] +% 262068) -% b[0];
+        let mut i: u64 = 1;
+        while i < 15 {
+            out[i] = (a[i] +% 262140) -% b[i];
+            i += 1;
+        }
+        out[15] = (a[15] +% 131068) -% b[15];
+        __cr_fe_carry(mut out);
     }
-    out[15] = (a[15] +% 131068) -% b[15];
-    __cr_fe_carry(mut out);
 }
 
 fn __cr_fe_mul(a: Vec<u64>, b: Vec<u64>, mut out: Vec<u64>, mut tmp: Vec<u64>) {
@@ -488,14 +396,15 @@ fn __cr_fe_mul(a: Vec<u64>, b: Vec<u64>, mut out: Vec<u64>, mut tmp: Vec<u64>) {
 }
 
 fn __cr_fe_cswap(mut a: Vec<u64>, mut b: Vec<u64>, swap_bit: u64) {
-    if a.len() < 16 || b.len() < 16 { return; }
-    let mask = 0 -% (swap_bit & 1);
-    let mut i: u64 = 0;
-    while i < 16 {
-        let diff = (a[i] ^ b[i]) & mask;
-        a[i] ^= diff;
-        b[i] ^= diff;
-        i += 1;
+    if a.len() >= 16 && b.len() >= 16 {
+        let mask = 0 -% (swap_bit & 1);
+        let mut i: u64 = 0;
+        while i < 16 {
+            let diff = (a[i] ^ b[i]) & mask;
+            a[i] ^= diff;
+            b[i] ^= diff;
+            i += 1;
+        }
     }
 }
 
@@ -593,9 +502,19 @@ impl Crypto {
         sb.as_str()
     }
 
+    /// Computes the raw 32-byte FIPS 180-4 SHA-256 digest of `s` (uses HW SHA2 / SHA-NI when available).
+    pub fn sha256_raw(s: str) -> str {
+        __cr_sha256_raw(s)
+    }
+
     /// Computes the lowercase 64-hex-character FIPS 180-4 SHA-256 digest of `s`.
     pub fn sha256_hex(s: str) -> str {
         __cr_raw_to_hex(__cr_sha256_raw(s))
+    }
+
+    /// Returns true if hardware SHA-256 acceleration (ARMv8.2 SHA2 or x86_64 SHA-NI) is active.
+    pub fn hw_sha256_enabled() -> bool {
+        RawMem.hw_sha256_avail()
     }
 
     /// Computes the RFC 2104 HMAC-SHA256 hex MAC of `msg` under `key`.

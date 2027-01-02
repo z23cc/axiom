@@ -1180,6 +1180,8 @@ fn check_builtin_from(nid: u64, row: u64, args: u64, first: u64) -> u64
             check_expr_type(ListItems[cur].node_id, 6);
         } else if pb == 116 {
             check_expr_type(ListItems[cur].node_id, tensor_type());
+        } else if pb == 99 {
+            check_callback(ListItems[cur].node_id);
         } else {
             if ListItems[cur].next == 0 && Methods[row].ret == 1 && same_text(Methods[row].recv, "Vec<u8>") {
                 check_byte(ListItems[cur].node_id);
@@ -3335,7 +3337,7 @@ fn check_spawn(nid: u64)
     let mut scan = body_first;
     while scan < body_last {
         let sk = AstNodes[scan].kind;
-        if sk == 2 || sk == 43 || sk == 7 {
+        if sk == 2 || sk == 43 || sk == 7 || sk == 22 {
             let vtok = AstNodes[scan].tok;
             let mut is_local = closure_param_ty(phead, cap_cnt, vtok) != 0;
             let mut ls = body_first;
@@ -3354,7 +3356,16 @@ fn check_spawn(nid: u64)
                     if is_secret_type(oty) {
                         refuse_name(vtok, "cannot capture Secret variable ", " in `spawn`");
                     }
-                    let ok_cap = is_chan_type(oty) || (oty >= 2 && oty <= 4) || oty == 6 || oty == 7 || is_key_type(oty);
+                    let mut ok_sync = false;
+                    if is_struct_type(oty) {
+                        let st_tok = AstNodes[struct_def(oty)].tok;
+                        if LoadedMods[Tokens[st_tok].module_id].builtin
+                            && (tok_is(st_tok, "AtomicU64") || tok_is(st_tok, "Mutex") || tok_is(st_tok, "RwLock") || tok_is(st_tok, "WaitGroup"))
+                        {
+                            ok_sync = true;
+                        }
+                    }
+                    let ok_cap = is_chan_type(oty) || ok_sync || (oty >= 2 && oty <= 4) || oty == 6 || oty == 7 || is_key_type(oty);
                     if !ok_cap {
                         refuse_name(vtok, "cannot capture non-sendable variable ", " in `spawn`");
                     }

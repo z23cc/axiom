@@ -72,7 +72,9 @@ fn x64a_reg_name(slot: u64) -> str {
     if slot == 1 { return "r12"; }
     if slot == 2 { return "r13"; }
     if slot == 3 { return "r14"; }
-    "r15"
+    if slot == 4 { return "r15"; }
+    if slot == 5 { return "r8"; }
+    "r9"
 }
 
 fn x64a_arg_reg(i: u64) -> str {
@@ -250,7 +252,7 @@ fn x64a_saved_count(fi: u64) -> u64
     let first = Fns[fi].first_sym;
     while s < Fns[fi].slots {
         let r1 = SymTab[first + s].last_use;
-        if r1 > n {
+        if r1 > n && r1 <= 5 {
             n = r1;
         }
         s += 1;
@@ -2975,6 +2977,10 @@ fn x64a_expr(nid: u64)
         State[0].tmp = saved_tmp;
         return;
     }
+    if k == 20 {
+        let _ex = x64a_block_inner(nid, CallTmps[0].next, true);
+        return;
+    }
     if k == 22 || k == 113 {
         x64a_vec_get_inline(AstNodes[nid].e, AstNodes[nid].b, false, (mir_opt_flags(nid) & 1) != 0);
         return;
@@ -3156,6 +3162,12 @@ fn x64a_table_assign(nid: u64)
 }
 
 fn x64a_block(blk: u64, outer: u64) -> bool
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
+{
+    x64a_block_inner(blk, outer, false)
+}
+
+fn x64a_block_inner(blk: u64, outer: u64, as_expr: bool) -> bool
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
     let mut live = outer;
@@ -3402,13 +3414,20 @@ fn x64a_block(blk: u64, outer: u64) -> bool
     CallTmps[0].next = live;
     let result = AstNodes[blk].b;
     if result != 0 {
-        if AstNodes[result].ty != 1 {
+        if !as_expr && AstNodes[result].ty != 1 {
             x64a_ret(result, live);
             return true;
         }
         x64a_expr(result);
     }
-    x64a_emit_cleanup(live, outer, 0);
+    if as_expr && live != outer && result != 0 && AstNodes[result].ty != 1 {
+        Out.str("  sub rsp, 16\n  mov [rsp], rax\n");
+        x64a_emit_cleanup(live, outer, 0);
+        Out.str("  mov rax, [rsp]\n  add rsp, 16\n");
+    } else {
+        x64a_emit_cleanup(live, outer, 0);
+    }
+    CallTmps[0].next = outer;
     false
 }
 
@@ -3417,7 +3436,7 @@ fn x64a_fn(fi: u64)
 {
     State[0].fn_id = fi;
     State[0].lbl = (fi + 1) * 10000;
-    mir_assign_regs_linear_scan(fi, 5, false);
+    mir_assign_regs_linear_scan(fi, 7, false);
     State[0].tmp = x64a_temp_base(fi);
     let saved = x64a_saved_count(fi);
     let sub_b = x64a_sub_bytes(fi);
@@ -3755,6 +3774,10 @@ fn x64a_emit_prelude(is_win: bool)
         Out.str("5:\n  mov rax, -38\n  ret\n");
         Out.str(".p2align 4\nax_mem_pipe:\n  mov rax, -38\n  ret\n");
         Out.str(".p2align 4\nax_mem_fork:\n  mov rax, -38\n  ret\n");
+        Out.str(".p2align 4\nax_mem_thread_spawn:\n  mov rax, -38\n  ret\n");
+        Out.str(".p2align 4\nax_mem_thread_join:\n  xor eax, eax\n  ret\n");
+        Out.str(".p2align 4\nax_hw_sha256_avail:\n  xor eax, eax\n  ret\n");
+        Out.str(".p2align 4\nax_hw_sha256_block:\n  xor eax, eax\n  ret\n");
     } else {
         Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_syscall:\n");
         Out.str("  mov rax, rdi\n  mov rdi, rsi\n  mov rsi, rdx\n  mov rdx, rcx\n  mov r10, r8\n  mov r8, r9\n  xor r9d, r9d\n  syscall\n  ret\n");
@@ -3762,7 +3785,68 @@ fn x64a_emit_prelude(is_win: bool)
         Out.str("  mov r9, rdi\n  sub rsp, 16\n  mov rdi, rsp\n  mov eax, 22\n  syscall\n  cmp rax, 0\n  jl 1f\n");
         Out.str("  mov eax, dword ptr [rsp]\n  mov [r9], rax\n  mov eax, dword ptr [rsp + 4]\n  mov [r9 + 8], rax\n  xor eax, eax\n1:\n  add rsp, 16\n  ret\n");
         Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_fork:\n  mov eax, 57\n  syscall\n  ret\n");
+        // Linux x86_64 direct kernel `SYS_clone` (nr=56) native OS thread spawn (ZERO libc/libpthread!):
+        //   ax_mem_thread_spawn(rdi=fn_ptr, rsi=arg, rdx=stack_top, rcx=done_ptr) -> tid
+        Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_thread_spawn:\n");
+        Out.str("  mov [rdx - 16], rdi\n  mov [rdx - 8], rsi\n  mov [rdx - 24], rcx\n");
+        Out.str("  lea rsi, [rdx - 32]\n  mov edi, 2428672\n  xor edx, edx\n  mov r10, rcx\n  xor r8d, r8d\n  mov eax, 56\n  syscall\n");
+        Out.str("  test rax, rax\n  jnz 1f\n");
+        Out.str("  mov r10, [rsp + 16]\n  mov rdi, [rsp + 24]\n  mov rbx, [rsp + 8]\n  call r10\n");
+        Out.str("  mov [rbx + 8], rax\n  xor edi, edi\n  mov eax, 60\n  syscall\n1:\n  ret\n");
+        Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_thread_join:\n  xor eax, eax\n  ret\n");
+        // Intel x86_64 SHA-NI + SSSE3 runtime CPUID detection (cached at ax_rt_globals[8008]: 0=init, 1=no, 2=yes).
+        Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_hw_sha256_avail:\n");
+        Out.str("  lea r9, [rip + "); x64a_pfx(); Out.str("ax_rt_globals]\n");
+        Out.str("  mov rax, [r9 + 8008]\n  test rax, rax\n  jnz 2f\n");
+        Out.str("  push rbx\n  mov eax, 1\n  cpuid\n  test ecx, 512\n  jz 1f\n");
+        Out.str("  mov eax, 7\n  xor ecx, ecx\n  cpuid\n  test ebx, 536870912\n  jz 1f\n");
+        Out.str("  mov eax, 2\n  jmp 3f\n1:\n  mov eax, 1\n3:\n  pop rbx\n  lea r9, [rip + "); x64a_pfx(); Out.str("ax_rt_globals]\n  mov [r9 + 8008], rax\n");
+        Out.str("2:\n  cmp rax, 2\n  sete al\n  movzx rax, al\n  ret\n");
+        // Intel x86_64 SHA-NI 64-round block compressor (`ax_hw_sha256_block(rdi=state, rsi=blk64, rdx=k64) -> 1/0`).
+        Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_hw_sha256_block:\n");
+        Out.str("  lea r9, [rip + "); x64a_pfx(); Out.str("ax_rt_globals]\n  mov rax, [r9 + 8008]\n  cmp rax, 2\n  je 1f\n");
+        Out.str("  test rax, rax\n  jnz 9f\n  push rdi\n  push rsi\n  push rdx\n  call "); x64a_pfx(); Out.str("ax_hw_sha256_avail\n  pop rdx\n  pop rsi\n  pop rdi\n  test rax, rax\n  jz 9f\n");
+        Out.str("1:\n  movdqu xmm4, [rdi]\n  movdqu xmm5, [rdi + 16]\n");
+        Out.str("  pshufd xmm4, xmm4, 177\n  pshufd xmm5, xmm5, 27\n  movdqa xmm1, xmm4\n  palignr xmm1, xmm5, 8\n");
+        Out.str("  pshufd xmm4, xmm4, 78\n  pshufd xmm5, xmm5, 78\n  movdqa xmm2, xmm4\n  palignr xmm2, xmm5, 8\n");
+        Out.str("  movdqa xmm7, xmm1\n  movdqa xmm8, xmm2\n");
+        Out.str("  movdqu xmm10, [rip + .L_sha_bswap32]\n");
+        Out.str("  movdqu xmm3, [rsi]\n  pshufb xmm3, xmm10\n");
+        Out.str("  movdqu xmm4, [rsi + 16]\n  pshufb xmm4, xmm10\n");
+        Out.str("  movdqu xmm5, [rsi + 32]\n  pshufb xmm5, xmm10\n");
+        Out.str("  movdqu xmm6, [rsi + 48]\n  pshufb xmm6, xmm10\n");
+        let mut sr: u64 = 0;
+        while sr < 16 {
+            let m0 = 3 + (sr % 4);
+            let m1 = 3 + ((sr + 1) % 4);
+            let m2 = 3 + ((sr + 2) % 4);
+            let m3 = 3 + ((sr + 3) % 4);
+            Out.str("  movdqa xmm0, xmm"); Out.u64(m0); Out.str("\n");
+            Out.str("  paddd xmm0, [rdx + "); Out.u64(sr * 16); Out.str("]\n");
+            Out.str("  sha256rnds2 xmm2, xmm1\n  pshufd xmm0, xmm0, 14\n  sha256rnds2 xmm1, xmm2\n");
+            if sr < 12 {
+                Out.str("  sha256msg1 xmm"); Out.u64(m0); Out.str(", xmm"); Out.u64(m1); Out.str("\n");
+                Out.str("  movdqa xmm9, xmm"); Out.u64(m3); Out.str("\n");
+                Out.str("  palignr xmm9, xmm"); Out.u64(m2); Out.str(", 4\n");
+                Out.str("  paddd xmm"); Out.u64(m0); Out.str(", xmm9\n");
+                Out.str("  sha256msg2 xmm"); Out.u64(m0); Out.str(", xmm"); Out.u64(m3); Out.str("\n");
+            }
+            sr += 1;
+        }
+        Out.str("  paddd xmm1, xmm7\n  paddd xmm2, xmm8\n");
+        Out.str("  pshufd xmm1, xmm1, 27\n  pshufd xmm2, xmm2, 27\n");
+        Out.str("  movdqa xmm4, xmm1\n  punpcklqdq xmm4, xmm2\n  punpckhqdq xmm1, xmm2\n");
+        Out.str("  movdqu [rdi], xmm4\n  movdqu [rdi + 16], xmm1\n  mov eax, 1\n  ret\n9:\n  xor eax, eax\n  ret\n");
     }
+    // Hardware x86_64 atomic & memory-ordering primitives (`xchg`/`lock xadd`/`lock cmpxchg`/`mfence`/`pause`).
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_atomic_load:\n  mov rax, [rdi]\n  lfence\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_atomic_store:\n  xchg [rdi], rsi\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_atomic_add:\n  mov rax, rsi\n  lock xadd [rdi], rax\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_atomic_sub:\n  neg rsi\n  mov rax, rsi\n  lock xadd [rdi], rax\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_atomic_cas:\n  mov rax, rsi\n  lock cmpxchg [rdi], rdx\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_atomic_xchg:\n  mov rax, rsi\n  xchg [rdi], rax\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_fence:\n  mfence\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_pause:\n  pause\n  ret\n");
     Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_argc:\n  mov rax, [rip + "); x64a_pfx(); Out.str("ax_rt_argc]\n  ret\n");
     Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_argv:\n  mov rax, [rip + "); x64a_pfx(); Out.str("ax_rt_argv]\n  ret\n");
     Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_envp:\n  mov rax, [rip + "); x64a_pfx(); Out.str("ax_rt_envp]\n  ret\n");
@@ -3818,8 +3902,10 @@ fn x64a_emit_prelude(is_win: bool)
     Out.str("  movabs rax, 1152921504606846975\n  sub rax, r9\n  cmp r14, rax\n  ja "); x64a_pfx(); Out.str("ax_fault_5\n");
     Out.str("  lea rdx, [r9 + r14]\n  mov rsi, [r13]\n  cmp rdx, rsi\n  jbe 1f\n  mov rdi, [rbx]\n  mov rcx, 8\n  call "); x64a_pfx(); Out.str("axiom_table_realloc_col\n");
     Out.str("  mov [rbx], rax\n  mov r9, [r12]\n  lea rdx, [r9 + r14]\n  mov [r13], rdx\n");
-    Out.str("1:\n  mov r9, [r12]\n  mov rdi, [rbx]\n  lea rdi, [rdi + r9*8]\n  xor ecx, ecx\n  mov rax, r15\n");
-    Out.str("2:\n  cmp rcx, r14\n  jae 4f\n  mov [rdi + rcx*8], rax\n  inc rax\n  inc rcx\n  jmp 2b\n");
+    Out.str("1:\n  mov r9, [r12]\n  mov rdi, [rbx]\n  lea rdi, [rdi + r9*8]\n  mov rcx, r14\n  shr rcx, 2\n  mov rax, r15\n  test rcx, rcx\n  jz 2f\n");
+    Out.str("5:\n  mov [rdi], rax\n  inc rax\n  mov [rdi + 8], rax\n  inc rax\n  mov [rdi + 16], rax\n  inc rax\n  mov [rdi + 24], rax\n  inc rax\n  add rdi, 32\n  dec rcx\n  jnz 5b\n");
+    Out.str("2:\n  mov rcx, r14\n  and rcx, 3\n  test rcx, rcx\n  jz 4f\n");
+    Out.str("6:\n  mov [rdi], rax\n  inc rax\n  add rdi, 8\n  dec rcx\n  jnz 6b\n");
     Out.str("4:\n  add r9, r14\n  mov [r12], r9\n  add rsp, 8\n  pop r15\n  pop r14\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n3:\n  ret\n");
 
     Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_map:\n");
@@ -4020,6 +4106,7 @@ fn emit_x86_64_asm_inner(darwin: bool, mode: u64) -> u64
     Out.str(".L_true:\n  .asciz \"true\"\n");
     Out.str(".L_false:\n  .asciz \"false\"\n");
     Out.str(".L_empty:\n  .asciz \"\"\n");
+    Out.str(".L_sha_bswap32:\n  .byte 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12\n");
     let mut si: u64 = 0;
     while si < StrPool.len() {
         x64a_emit_str_const(si, StrPool[si].tok_idx);

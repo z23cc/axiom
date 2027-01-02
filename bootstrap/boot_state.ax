@@ -257,6 +257,7 @@ pub table MirFns {
     ovf_elided: u64,
     div_elided: u64,
     reg_shared: u64,
+    inlined_calls: u64,
 }
 
 pub table MirBlocks {

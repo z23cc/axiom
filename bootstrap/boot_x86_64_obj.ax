@@ -546,7 +546,16 @@ fn x64o_emit_insn(s: str, ms: u64, me: u64, ops_s: u64, ops_e: u64)
     let a_s = x64o_skip_ws(s, ops_s, ops_e);
     let a_e = x64o_trim_end(s, a_s, ops_e);
 
-    // 0-operand instructions: `ret`, `cqo`, `syscall`
+    // `lock` prefix (emits 0xF0 and recursively assembles `xadd` / `cmpxchg`)
+    if c0 == 108 && c1 == 111 && mlen == 4 {
+        put(240); // 0xF0 LOCK
+        let n_ms = a_s;
+        let n_me = x64o_tok_end(s, n_ms, a_e);
+        x64o_emit_insn(s, n_ms, n_me, n_me, a_e);
+        return;
+    }
+
+    // 0-operand instructions: `ret`, `cqo`, `syscall`, `mfence`, `lfence`, `pause`, `cpuid`
     if c0 == 114 && mlen == 3 {
         put(195); // ret
         return;
@@ -557,6 +566,22 @@ fn x64o_emit_insn(s: str, ms: u64, me: u64, ops_s: u64, ops_e: u64)
     }
     if c0 == 115 && c1 == 121 && mlen == 7 {
         put2(15, 5); // syscall (0F 05)
+        return;
+    }
+    if c0 == 109 && c1 == 102 && mlen == 6 {
+        put3(15, 174, 240); // mfence (0F AE F0)
+        return;
+    }
+    if c0 == 108 && c1 == 102 && mlen == 6 {
+        put3(15, 174, 232); // lfence (0F AE E8)
+        return;
+    }
+    if c0 == 112 && c1 == 97 && mlen == 5 && s.byte_at_or(ms + 2, 0) == 117 {
+        put2(243, 144); // pause (F3 90)
+        return;
+    }
+    if c0 == 99 && c1 == 112 && mlen == 5 {
+        put2(15, 162); // cpuid (0F A2)
         return;
     }
 
@@ -737,29 +762,141 @@ fn x64o_emit_insn(s: str, ms: u64, me: u64, ops_s: u64, ops_e: u64)
         return;
     }
 
-    // `movdqu xmm, [mem]` (F3 [REX] 0F 6F /r)
-    if c0 == 109 && c1 == 111 && mlen == 6 && s.byte_at_or(ms + 3, 0) == 100 {
-        let d = x64o_parse_reg(s, a1s, a1e) & 31;
-        if x64o_parse_mem(s, a2s, a2e) {
-            put(243); // 0xF3
-            x64o_emit_rex_mem(0, d);
-            put(15);
-            put(111); // 0x6F
-            x64o_emit_modrm_mem(d, 0);
+    // Hardware atomic RMW instructions: `xchg [mem], r64`, `xadd [mem], r64`, `cmpxchg [mem], r64`
+    if c0 == 120 && c1 == 99 && mlen == 4 {
+        let src = x64o_parse_reg(s, a2s, a2e) & 31;
+        if x64o_parse_mem(s, a1s, a1e) {
+            x64o_emit_rex_mem(1, src);
+            put(135); // 0x87 /r
+            x64o_emit_modrm_mem(src, 3);
+        }
+        return;
+    }
+    if c0 == 120 && c1 == 97 && mlen == 4 {
+        let src = x64o_parse_reg(s, a2s, a2e) & 31;
+        if x64o_parse_mem(s, a1s, a1e) {
+            x64o_emit_rex_mem(1, src);
+            put2(15, 193); // 0F C1 /r
+            x64o_emit_modrm_mem(src, 3);
+        }
+        return;
+    }
+    if c0 == 99 && c1 == 109 && mlen == 7 {
+        let src = x64o_parse_reg(s, a2s, a2e) & 31;
+        if x64o_parse_mem(s, a1s, a1e) {
+            x64o_emit_rex_mem(1, src);
+            put2(15, 177); // 0F B1 /r
+            x64o_emit_modrm_mem(src, 3);
         }
         return;
     }
 
-    // `pxor xmm, xmm` (66 [REX] 0F EF /r) & `paddq xmm, xmm` (66 [REX] 0F D4 /r) & `psrldq xmm, imm8` (66 [REX] 0F 73 /3 ib)
-    if c0 == 112 && (mlen == 4 || mlen == 5 || mlen == 6) && (c1 == 120 || c1 == 97 || c1 == 115) {
+    // `movdqu xmm, [mem]` (F3 [REX] 0F 6F /r) & `movdqu [mem], xmm` (F3 [REX] 0F 7F /r)
+    if c0 == 109 && c1 == 111 && mlen == 6 && s.byte_at_or(ms + 3, 0) == 100 && s.byte_at_or(ms + 5, 0) == 117 {
+        let r1 = x64o_parse_reg(s, a1s, a1e);
+        if r1 != 0 && x64o_parse_mem(s, a2s, a2e) {
+            let d = r1 & 31;
+            put(243); // 0xF3
+            x64o_emit_rex_mem(0, d);
+            put2(15, 111); // 0x6F
+            x64o_emit_modrm_mem(d, 3);
+            return;
+        }
+        let r2 = x64o_parse_reg(s, a2s, a2e);
+        if r2 != 0 && x64o_parse_mem(s, a1s, a1e) {
+            let src = r2 & 31;
+            put(243); // 0xF3
+            x64o_emit_rex_mem(0, src);
+            put2(15, 127); // 0x7F
+            x64o_emit_modrm_mem(src, 3);
+        }
+        return;
+    }
+
+    // `movdqa xmm, xmm` (66 [REX] 0F 6F /r)
+    if c0 == 109 && c1 == 111 && mlen == 6 && s.byte_at_or(ms + 3, 0) == 100 && s.byte_at_or(ms + 5, 0) == 97 {
+        let d = x64o_parse_reg(s, a1s, a1e) & 31;
+        let src = x64o_parse_reg(s, a2s, a2e) & 31;
+        put(102); // 0x66
+        x64o_emit_rex(0, d / 8, 0, src / 8);
+        put3(15, 111, 192 | ((d & 7) << 3) | (src & 7));
+        return;
+    }
+
+    // Intel SHA-NI: `sha256rnds2` (0F 38 CB), `sha256msg1` (0F 38 CC), `sha256msg2` (0F 38 CD)
+    if c0 == 115 && c1 == 104 && mlen >= 10 {
+        let d = x64o_parse_reg(s, a1s, a1e) & 31;
+        let src = x64o_parse_reg(s, a2s, a2e) & 31;
+        x64o_emit_rex(0, d / 8, 0, src / 8);
+        let mut opb: u64 = 203; // 0xCB sha256rnds2
+        if mlen == 10 {
+            if s.byte_at_or(ms + 9, 0) == 49 { opb = 204; } else { opb = 205; }
+        }
+        put2(15, 56);
+        put2(opb, 192 | ((d & 7) << 3) | (src & 7));
+        return;
+    }
+
+    // SSE2/SSSE3 vector ops: `pxor`, `paddq`, `paddd`, `psrldq`, `pshufd`, `pshufb`, `palignr`, `punpcklqdq`, `punpckhqdq`
+    if c0 == 112 && mlen >= 4 {
         let d = x64o_parse_reg(s, a1s, a1e) & 31;
         put(102); // 0x66
-        if c1 == 115 {
+        if c1 == 117 && mlen == 10 {
+            // punpcklqdq (0F 6C) | punpckhqdq (0F 6D)
+            let src = x64o_parse_reg(s, a2s, a2e) & 31;
+            x64o_emit_rex(0, d / 8, 0, src / 8);
+            let opb = if s.byte_at_or(ms + 6, 0) == 108 { 108 } else { 109 };
+            put3(15, opb, 192 | ((d & 7) << 3) | (src & 7));
+            return;
+        }
+        if c1 == 97 && mlen == 7 && s.byte_at_or(ms + 2, 0) == 108 {
+            // palignr xmm, xmm, imm8 (66 [REX] 0F 3A 0F /r ib)
+            let cm2 = x64o_find_comma(s, a2s, a2e);
+            let src = x64o_parse_reg(s, a2s, x64o_trim_end(s, a2s, cm2)) & 31;
+            let imm = x64o_parse_signed(s, cm2 + 1, a2e) & 255;
+            x64o_emit_rex(0, d / 8, 0, src / 8);
+            put3(15, 58, 15);
+            put2(192 | ((d & 7) << 3) | (src & 7), imm);
+            return;
+        }
+        if c1 == 115 && mlen == 6 && s.byte_at_or(ms + 2, 0) == 104 {
+            if s.byte_at_or(ms + 5, 0) == 100 {
+                // pshufd xmm, xmm, imm8 (66 [REX] 0F 70 /r ib)
+                let cm2 = x64o_find_comma(s, a2s, a2e);
+                let src = x64o_parse_reg(s, a2s, x64o_trim_end(s, a2s, cm2)) & 31;
+                let imm = x64o_parse_signed(s, cm2 + 1, a2e) & 255;
+                x64o_emit_rex(0, d / 8, 0, src / 8);
+                put3(15, 112, 192 | ((d & 7) << 3) | (src & 7));
+                put(imm);
+                return;
+            }
+            // pshufb xmm, xmm (66 [REX] 0F 38 00 /r)
+            let src = x64o_parse_reg(s, a2s, a2e) & 31;
+            x64o_emit_rex(0, d / 8, 0, src / 8);
+            put2(15, 56);
+            put2(0, 192 | ((d & 7) << 3) | (src & 7));
+            return;
+        }
+        if c1 == 115 && mlen == 6 {
             // psrldq xmm, imm8
             let imm = x64o_parse_signed(s, a2s, a2e) & 255;
             x64o_emit_rex(0, 0, 0, d / 8);
             put3(15, 115, 216 | (d & 7)); // 0F 73 /3
             put(imm);
+            return;
+        }
+        if c1 == 97 && mlen == 5 && s.byte_at_or(ms + 4, 0) == 100 {
+            // paddd xmm, xmm | [mem] (66 [REX] 0F FE /r)
+            let r2 = x64o_parse_reg(s, a2s, a2e);
+            if r2 != 0 {
+                let src = r2 & 31;
+                x64o_emit_rex(0, d / 8, 0, src / 8);
+                put3(15, 254, 192 | ((d & 7) << 3) | (src & 7));
+            } else if x64o_parse_mem(s, a2s, a2e) {
+                x64o_emit_rex_mem(0, d);
+                put2(15, 254);
+                x64o_emit_modrm_mem(d, 3);
+            }
             return;
         }
         let src = x64o_parse_reg(s, a2s, a2e) & 31;
@@ -888,7 +1025,8 @@ fn x64o_emit_insn(s: str, ms: u64, me: u64, ops_s: u64, ops_e: u64)
             if w1 == 1 {
                 put3(246, 192 | (d & 7), imm & 255); // F6 /0 imm8
             } else {
-                x64o_emit_rex(1, 0, 0, d / 8);
+                let rex_w = if w1 == 3 { 1 } else { 0 };
+                x64o_emit_rex(rex_w, 0, 0, d / 8);
                 put2(247, 192 | (d & 7));
                 x64o_emit_u32(imm);
             }

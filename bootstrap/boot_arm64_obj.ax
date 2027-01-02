@@ -343,9 +343,97 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
     let mut p = obj_skip_ws(s, me, end);
     let word_idx = State[0].tmp;
 
-    // `ret` ('r' = 114)
+    // `ret` ('r' = 114, 'e' = 101, mlen == 3) and `rev32 vD.16b, vN.16b`
     if b0 == 114 {
-        obj_emit_word(3596551104); // 0xd65f03c0
+        if mlen == 5 && b1 == 101 && b2 == 118 {
+            let t0 = obj_tok_end(s, p, end);
+            let rd = obj_parse_reg(s, p, t0) & 31;
+            p = obj_skip_sep(s, t0, end);
+            let t1 = obj_tok_end(s, p, end);
+            let rn = obj_parse_reg(s, p, t1) & 31;
+            obj_emit_word(1847592960 | (rn << 5) | rd); // 0x6e200800 rev32 vD.16b, vN.16b
+            return;
+        }
+        obj_emit_word(3596551104); // 0xd65f03c0 ret
+        return;
+    }
+
+    // Hardware barriers & sync hints: `dmb ish`, `yield`, `clrex`
+    if b0 == 100 && b1 == 109 && b2 == 98 {
+        obj_emit_word(3573758911); // 0xd5033bbf dmb ish
+        return;
+    }
+    if b0 == 121 && b1 == 105 && mlen == 5 {
+        obj_emit_word(3573751871); // 0xd503203f yield
+        return;
+    }
+    if b0 == 99 && b1 == 108 && b2 == 114 && mlen == 5 {
+        obj_emit_word(3573759839); // 0xd5033f5f clrex
+        return;
+    }
+
+    // ARM64 Acquire/Release & Exclusive Atomics: `ldar`, `stlr`, `ldaxr`, `stlxr`
+    if b0 == 108 && b1 == 100 && b2 == 97 {
+        let t0 = obj_tok_end(s, p, end);
+        let rt = obj_parse_reg(s, p, t0) & 31;
+        let lb = obj_find_char(s, t0, end, 91);
+        let rb = obj_find_char(s, lb + 1, end, 93);
+        let p_in = obj_skip_ws(s, lb + 1, rb);
+        let rn = obj_parse_reg(s, p_in, obj_tok_end(s, p_in, rb)) & 31;
+        if mlen == 5 {
+            obj_emit_word(3361733632 | (rn << 5) | rt); // 0xc85ffc00 ldaxr xT, [xN]
+        } else {
+            obj_emit_word(3370122240 | (rn << 5) | rt); // 0xc8dffc00 ldar xT, [xN]
+        }
+        return;
+    }
+    if b0 == 115 && b1 == 116 && b2 == 108 {
+        if mlen == 5 {
+            // stlxr wS, xT, [xN]
+            let t0 = obj_tok_end(s, p, end);
+            let rs = obj_parse_reg(s, p, t0) & 31;
+            p = obj_skip_sep(s, t0, end);
+            let t1 = obj_tok_end(s, p, end);
+            let rt = obj_parse_reg(s, p, t1) & 31;
+            let lb = obj_find_char(s, t1, end, 91);
+            let rb = obj_find_char(s, lb + 1, end, 93);
+            let p_in = obj_skip_ws(s, lb + 1, rb);
+            let rn = obj_parse_reg(s, p_in, obj_tok_end(s, p_in, rb)) & 31;
+            obj_emit_word(3355507712 | (rs << 16) | (rn << 5) | rt); // 0xc800fc00 stlxr
+        } else {
+            // stlr xT, [xN]
+            let t0 = obj_tok_end(s, p, end);
+            let rt = obj_parse_reg(s, p, t0) & 31;
+            let lb = obj_find_char(s, t0, end, 91);
+            let rb = obj_find_char(s, lb + 1, end, 93);
+            let p_in = obj_skip_ws(s, lb + 1, rb);
+            let rn = obj_parse_reg(s, p_in, obj_tok_end(s, p_in, rb)) & 31;
+            obj_emit_word(3365927936 | (rn << 5) | rt); // 0xc89ffc00 stlr
+        }
+        return;
+    }
+
+    // ARMv8.2 SHA2 Crypto instructions: `sha256h`, `sha256h2`, `sha256su0`, `sha256su1`
+    if b0 == 115 && b1 == 104 && b2 == 97 {
+        let t0 = obj_tok_end(s, p, end);
+        let rd = obj_parse_reg(s, p, t0) & 31;
+        p = obj_skip_sep(s, t0, end);
+        let t1 = obj_tok_end(s, p, end);
+        let rn = obj_parse_reg(s, p, t1) & 31;
+        if mlen == 9 && s.byte_at_or(p0 + 8, 0) == 48 {
+            obj_emit_word(1579689984 | (rn << 5) | rd); // 0x5e282800 sha256su0 vD.4s, vN.4s
+            return;
+        }
+        p = obj_skip_sep(s, t1, end);
+        let t2 = obj_tok_end(s, p, end);
+        let rm = obj_parse_reg(s, p, t2) & 31;
+        if mlen == 7 {
+            obj_emit_word(1577074688 | (rm << 16) | (rn << 5) | rd); // 0x5e004000 sha256h
+        } else if mlen == 8 {
+            obj_emit_word(1577078784 | (rm << 16) | (rn << 5) | rd); // 0x5e005000 sha256h2
+        } else {
+            obj_emit_word(1577082880 | (rm << 16) | (rn << 5) | rd); // 0x5e006000 sha256su1
+        }
         return;
     }
 
@@ -369,12 +457,28 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
         }
         return;
     }
-    if b0 == 108 && b1 == 100 && b2 == 114 && p < end && s.byte_at_or(p, 0) == 113 {
-        if s.byte_at_or(p + 1, 0) == 51 {
-            obj_emit_word(1019282435); // 0x3cc10403 ldr q3, [x0], #16
-        } else {
-            obj_emit_word(1019282433); // 0x3cc10401 ldr q1, [x0], #16
+    if ((b0 == 108 && b1 == 100 && b2 == 114) || (b0 == 115 && b1 == 116 && b2 == 114)) && p < end && s.byte_at_or(p, 0) == 113 {
+        let is_load = b0 == 108;
+        let t0 = obj_tok_end(s, p, end);
+        let rt = obj_parse_reg(s, p, t0) & 31;
+        let lb = obj_find_char(s, t0, end, 91);
+        let rb = obj_find_char(s, lb + 1, end, 93);
+        let p_in = obj_skip_ws(s, lb + 1, rb);
+        let t_rn = obj_tok_end(s, p_in, rb);
+        let rn = obj_parse_reg(s, p_in, t_rn) & 31;
+        let p_after = obj_skip_sep(s, rb + 1, end);
+        if p_after < end {
+            // Post-index `ldr qT, [xN], #16`
+            obj_emit_word(1019282432 | (rn << 5) | rt); // 0x3cc10400
+            return;
         }
+        let p_in2 = obj_skip_sep(s, t_rn, rb);
+        let mut imm12: u64 = 0;
+        if p_in2 < rb && s.byte_at_or(p_in2, 0) == 35 {
+            imm12 = obj_parse_imm(s, p_in2, obj_tok_end(s, p_in2, rb)) / 2 / 16;
+        }
+        let base = if is_load { 1035993088 } else { 1031798784 }; // 0x3dc00000 ldr q | 0x3d800000 str q
+        obj_emit_word(base | (imm12 << 10) | (rn << 5) | rt);
         return;
     }
     if b0 == 97 && b1 == 100 && b2 == 100 {
@@ -383,18 +487,17 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
             return;
         }
         if mlen == 3 && p < end && s.byte_at_or(p, 0) == 118 {
-            if s.byte_at_or(p + 1, 0) == 50 {
-                obj_emit_word(1323533378); // 0x4ee38442 add v2.2d, v2.2d, v3.2d
-            } else {
-                let c1 = obj_find_char(s, p, end, 44);
-                let c2 = obj_find_char(s, c1 + 1, end, 44);
-                let p3 = obj_skip_ws(s, c2 + 1, end);
-                if p3 + 1 < end && s.byte_at_or(p3 + 1, 0) == 50 {
-                    obj_emit_word(1323467776); // 0x4ee28400 add v0.2d, v0.2d, v2.2d
-                } else {
-                    obj_emit_word(1323402240); // 0x4ee18400 add v0.2d, v0.2d, v1.2d
-                }
-            }
+            let t0 = obj_tok_end(s, p, end);
+            let rd = obj_parse_reg(s, p, t0) & 31;
+            let is_4s = s.byte_at_or(t0 - 1, 0) == 115; // `.4s` vs `.2d`
+            let p2 = obj_skip_sep(s, t0, end);
+            let t1 = obj_tok_end(s, p2, end);
+            let rn = obj_parse_reg(s, p2, t1) & 31;
+            let p3 = obj_skip_sep(s, t1, end);
+            let t2 = obj_tok_end(s, p3, end);
+            let rm = obj_parse_reg(s, p3, t2) & 31;
+            let base = if is_4s { 1319142400 } else { 1323336704 }; // 0x4ea08400 add.4s | 0x4ee08400 add.2d
+            obj_emit_word(base | (rm << 16) | (rn << 5) | rd);
             return;
         }
     }
@@ -442,6 +545,11 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
         }
         if mlen == 2 {
             let te = obj_tok_end(s, p, end);
+            if b1 == 114 {
+                let rn = obj_parse_reg(s, p, te) & 31;
+                obj_emit_word(3592355840 | (rn << 5)); // 0xd61f0000 br
+                return;
+            }
             obj_emit_word(2483027968); // 0x94000000 bl
             obj_add_fixup(word_idx, 2, p, te - p);
             return;
@@ -455,14 +563,16 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
     // `cbz`, `cbnz`, `cmp`, `cmn`, `cset`, `csel` ('c' = 99)
     if b0 == 99 {
         if b1 == 98 {
-            // cbz / cbnz
+            // cbz / cbnz (supports both xN and wN!)
             let t0 = obj_tok_end(s, p, end);
-            let rt = obj_parse_reg(s, p, t0) & 31;
+            let rt_raw = obj_parse_reg(s, p, t0);
+            let rt = rt_raw & 31;
+            let is_w = (rt_raw & 128) != 0;
             p = obj_skip_sep(s, t0, end);
             let t1 = obj_tok_end(s, p, end);
-            let mut base: u64 = 3019898880; // 0xb4000000 cbz
+            let mut base: u64 = if is_w { 872415232 } else { 3019898880 }; // 0x34000000 / 0xb4000000 cbz
             if mlen == 4 {
-                base = 3036676096; // 0xb5000000 cbnz
+                base = if is_w { 889192448 } else { 3036676096 }; // 0x35000000 / 0xb5000000 cbnz
             }
             obj_emit_word(base | rt);
             obj_add_fixup(word_idx, 4, p, t1 - p);
@@ -500,12 +610,21 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
             obj_emit_word(3942645791 | sh_bits | (rm << 16) | (rn << 5));
             return;
         }
-        // cset / csel
+        // cset / csel / csinc / cinc
         let t0 = obj_tok_end(s, p, end);
         let rd = obj_parse_reg(s, p, t0) & 31;
         p = obj_skip_sep(s, t0, end);
         let t1 = obj_tok_end(s, p, end);
-        if s.byte_at_or(p0 + 3, 0) == 116 {
+        if b1 == 105 && mlen == 4 {
+            // cinc xD, xN, cc -> csinc xD, xN, xN, (cc ^ 1)
+            let rn = obj_parse_reg(s, p, t1) & 31;
+            p = obj_skip_sep(s, t1, end);
+            let t2 = obj_tok_end(s, p, end);
+            let cond = obj_cond_code(s, p, t2) ^ 1;
+            obj_emit_word(2592080896 | (rn << 16) | (cond << 12) | (rn << 5) | rd); // 0x9a800400 csinc
+            return;
+        }
+        if mlen == 4 && s.byte_at_or(p0 + 3, 0) == 116 {
             let cond = obj_cond_code(s, p, t1) ^ 1;
             obj_emit_word(2594113504 | (cond << 12) | rd); // 0x9a9f07e0 cset
             return;
@@ -517,7 +636,8 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
         p = obj_skip_sep(s, t2, end);
         let t3 = obj_tok_end(s, p, end);
         let cond = obj_cond_code(s, p, t3);
-        obj_emit_word(2592079872 | (rm << 16) | (cond << 12) | (rn << 5) | rd); // 0x9a800000 csel
+        let base = if mlen == 5 { 2592080896 } else { 2592079872 }; // csinc | csel
+        obj_emit_word(base | (rm << 16) | (cond << 12) | (rn << 5) | rd);
         return;
     }
 
@@ -532,8 +652,17 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
         return;
     }
 
-    // `mov`, `movz`, `movk` ('m' = 109, 'o' = 111)
+    // `mov`, `movz`, `movk` ('m' = 109, 'o' = 111) including NEON `mov vD.16b, vN.16b`
     if b0 == 109 && b1 == 111 {
+        if mlen == 3 && p < end && s.byte_at_or(p, 0) == 118 {
+            let t0 = obj_tok_end(s, p, end);
+            let rd = obj_parse_reg(s, p, t0) & 31;
+            p = obj_skip_sep(s, t0, end);
+            let t1 = obj_tok_end(s, p, end);
+            let rn = obj_parse_reg(s, p, t1) & 31;
+            obj_emit_word(1319115776 | (rn << 16) | (rn << 5) | rd); // 0x4ea01c00 mov vD.16b, vN.16b
+            return;
+        }
         let t0 = obj_tok_end(s, p, end);
         let rd_raw = obj_parse_reg(s, p, t0);
         let rd = rd_raw & 31;
@@ -1295,7 +1424,33 @@ fn emit_arm64_obj_inner(mode: u64, is_exe: bool, strict_exe: bool, is_linux: boo
     }
 
     // Direct standalone Apple Silicon Mach-O executable (`--exe-arm64`, ZERO `cc`, ZERO `ld`!).
+    // Automatically binds `_pthread_create` & `_pthread_join` from `/usr/lib/libSystem.B.dylib`
+    // via `LC_DYLD_CHAINED_FIXUPS` + `__DATA,__got` for native multi-core OS threads!
     if is_exe {
+        let pc_id1 = sym_map.get_or("_pthread_create", 0);
+        let pj_id1 = sym_map.get_or("_pthread_join", 0);
+        let has_pthreads = (pc_id1 != 0 && sym_sec[pc_id1 - 1] == 0)
+            || (pj_id1 != 0 && sym_sec[pj_id1 - 1] == 0);
+        let mut stub_pc_w: u64 = 0;
+        let mut stub_pj_w: u64 = 0;
+        if has_pthreads {
+            stub_pc_w = State[0].tmp;
+            obj_push_raw(2415919120); // adrp x16, __got (patched below)
+            obj_push_raw(4181721616); // ldr x16, [x16, #0]
+            obj_push_raw(3592356352); // br x16
+            stub_pj_w = State[0].tmp;
+            obj_push_raw(2415919120); // adrp x16, __got (patched below)
+            obj_push_raw(4181722640); // ldr x16, [x16, #8]
+            obj_push_raw(3592356352); // br x16
+            if pc_id1 != 0 && sym_sec[pc_id1 - 1] == 0 {
+                sym_sec[pc_id1 - 1] = 1;
+                sym_off[pc_id1 - 1] = stub_pc_w * 4;
+            }
+            if pj_id1 != 0 && sym_sec[pj_id1 - 1] == 0 {
+                sym_sec[pj_id1 - 1] = 1;
+                sym_off[pj_id1 - 1] = stub_pj_w * 4;
+            }
+        }
         let nwords = State[0].tmp;
         let text_vmaddr: u64 = 4294967296; // 0x100000000
         let page_sz: u64 = 16384;
@@ -1305,14 +1460,30 @@ fn emit_arm64_obj_inner(mode: u64, is_exe: bool, strict_exe: bool, is_linux: boo
         let const_size = CodeBytes.len();
         let text_seg_size = (const_off + const_size + page_sz - 1) / page_sz * page_sz;
         let data_vmaddr = text_vmaddr + text_seg_size;
-        let mut data_vmsize = (bss_size + page_sz - 1) / page_sz * page_sz;
-        if data_vmsize == 0 {
-            data_vmsize = page_sz;
+        let got_file_sz: u64 = if has_pthreads { page_sz } else { 0 };
+        let bss_vmaddr = data_vmaddr + got_file_sz;
+        let mut bss_vmsz = (bss_size + page_sz - 1) / page_sz * page_sz;
+        if bss_vmsz == 0 {
+            bss_vmsz = page_sz;
         }
+        let data_vmsize = got_file_sz + bss_vmsz;
         let linkedit_vmaddr = data_vmaddr + data_vmsize;
-        let n_slots = text_seg_size / 4096;
+        let linkedit_off = text_seg_size + got_file_sz;
+        let fixups_pad: u64 = if has_pthreads { 128 } else { 0 };
+        let cs_off = linkedit_off + fixups_pad;
+        let n_slots = (cs_off + 4095) / 4096;
         let super_len = 118 + n_slots * 32;
-        let linkedit_vmsize = (super_len + page_sz - 1) / page_sz * page_sz;
+        let linkedit_filesz = fixups_pad + super_len;
+        let linkedit_vmsize = (linkedit_filesz + page_sz - 1) / page_sz * page_sz;
+
+        if has_pthreads {
+            let pc_pc = text_vmaddr + text_off + stub_pc_w * 4;
+            let pd1 = (data_vmaddr / 4096) -% (pc_pc / 4096);
+            A64Words[stub_pc_w].insn = 2415919120 | ((pd1 & 3) << 29) | (((pd1 >> 2) & 524287) << 5);
+            let pj_pc = text_vmaddr + text_off + stub_pj_w * 4;
+            let pd2 = (data_vmaddr / 4096) -% (pj_pc / 4096);
+            A64Words[stub_pj_w].insn = 2415919120 | ((pd2 & 3) << 29) | (((pd2 >> 2) & 524287) << 5);
+        }
 
         // Patch ALL remaining relocations (`PAGE21`, `PAGEOFF12`, `BRANCH26`) in place!
         let nreloc = rel_addr.len();
@@ -1334,7 +1505,7 @@ fn emit_arm64_obj_inner(mode: u64, is_exe: bool, strict_exe: bool, is_linux: boo
             if sec == 2 {
                 target_va = text_vmaddr + const_off + sym_off[sid];
             } else if sec == 3 {
-                target_va = data_vmaddr + sym_off[sid];
+                target_va = bss_vmaddr + sym_off[sid];
             }
             let w = rel_addr[ri] / 4;
             let pc_va = text_vmaddr + text_off + rel_addr[ri];
@@ -1366,13 +1537,15 @@ fn emit_arm64_obj_inner(mode: u64, is_exe: bool, strict_exe: bool, is_linux: boo
         }
         let entry_off = text_off + sym_off[main_id1 - 1];
 
-        // 1. mach_header_64 (32 bytes): MH_EXECUTE, 9 load commands, sizeofcmds = 680
+        // 1. mach_header_64 (32 bytes): MH_EXECUTE, 9 or 10 load commands
+        let ncmds: u64 = if has_pthreads { 10 } else { 9 };
+        let sizeofcmds: u64 = if has_pthreads { 776 } else { 680 };
         out_u32le(4277009103); // MH_MAGIC_64
         out_u32le(16777228); // CPU_TYPE_ARM64
         out_u32le(0);
         out_u32le(2); // MH_EXECUTE
-        out_u32le(9); // ncmds
-        out_u32le(680); // sizeofcmds
+        out_u32le(ncmds);
+        out_u32le(sizeofcmds);
         out_u32le(2097285); // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
         out_u32le(0);
 
@@ -1398,14 +1571,20 @@ fn emit_arm64_obj_inner(mode: u64, is_exe: bool, strict_exe: bool, is_linux: boo
         out_u32le(const_off); out_u32le(4); out_u32le(0); out_u32le(0);
         out_u32le(0); out_u32le(0); out_u32le(0); out_u32le(0);
 
-        // 4. LC_SEGMENT_64 __DATA + __bss (72 + 80 = 152 bytes, zero-fill)
-        out_u32le(25); out_u32le(152);
+        // 4. LC_SEGMENT_64 __DATA (+ optional __got + __bss)
+        out_u32le(25); out_u32le(if has_pthreads { 232 } else { 152 });
         obj_out_padded("__DATA", 16);
         out_u64le(data_vmaddr); out_u64le(data_vmsize);
-        out_u64le(text_seg_size); out_u64le(0);
-        out_u32le(3); out_u32le(3); out_u32le(1); out_u32le(0);
+        out_u64le(text_seg_size); out_u64le(got_file_sz);
+        out_u32le(3); out_u32le(3); out_u32le(if has_pthreads { 2 } else { 1 }); out_u32le(0);
+        if has_pthreads {
+            obj_out_padded("__got", 16); obj_out_padded("__DATA", 16);
+            out_u64le(data_vmaddr); out_u64le(16);
+            out_u32le(text_seg_size); out_u32le(3); out_u32le(0); out_u32le(0);
+            out_u32le(0); out_u32le(0); out_u32le(0); out_u32le(0);
+        }
         obj_out_padded("__bss", 16); obj_out_padded("__DATA", 16);
-        out_u64le(data_vmaddr); out_u64le(bss_size);
+        out_u64le(bss_vmaddr); out_u64le(bss_size);
         out_u32le(0); out_u32le(3); out_u32le(0); out_u32le(0);
         out_u32le(1); out_u32le(0); out_u32le(0); out_u32le(0);
 
@@ -1413,7 +1592,7 @@ fn emit_arm64_obj_inner(mode: u64, is_exe: bool, strict_exe: bool, is_linux: boo
         out_u32le(25); out_u32le(72);
         obj_out_padded("__LINKEDIT", 16);
         out_u64le(linkedit_vmaddr); out_u64le(linkedit_vmsize);
-        out_u64le(text_seg_size); out_u64le(super_len);
+        out_u64le(linkedit_off); out_u64le(linkedit_filesz);
         out_u32le(1); out_u32le(1); out_u32le(0); out_u32le(0);
 
         // 6. LC_LOAD_DYLINKER (32 bytes)
@@ -1433,9 +1612,15 @@ fn emit_arm64_obj_inner(mode: u64, is_exe: bool, strict_exe: bool, is_linux: boo
         out_u32le(50); out_u32le(24); out_u32le(1);
         out_u32le(917504); out_u32le(917504); out_u32le(0);
 
-        // 10. LC_CODE_SIGNATURE (16 bytes)
+        // 10. Optional LC_DYLD_CHAINED_FIXUPS (16 bytes)
+        if has_pthreads {
+            out_u32le(2147483700); out_u32le(16); // 0x80000034 LC_DYLD_CHAINED_FIXUPS
+            out_u32le(linkedit_off); out_u32le(120);
+        }
+
+        // 11. LC_CODE_SIGNATURE (16 bytes)
         out_u32le(29); out_u32le(16);
-        out_u32le(text_seg_size); out_u32le(super_len);
+        out_u32le(cs_off); out_u32le(super_len);
 
         obj_pad_to(text_off);
         let mut wi: u64 = 0;
@@ -1446,7 +1631,29 @@ fn emit_arm64_obj_inner(mode: u64, is_exe: bool, strict_exe: bool, is_linux: boo
         obj_pad_to(const_off);
         out_code_bytes(0, const_size);
         obj_pad_to(text_seg_size);
-        Out.sign_macho(text_seg_size);
+        if has_pthreads {
+            // `__DATA,__got` chained bind slots: [0]=_pthread_create (next=2 -> +8B), [1]=_pthread_join (next=0)
+            out_u64le(9227875636482146304); // 0x8010000000000000
+            out_u64le(9223372036854775809); // 0x8000000000000001
+            obj_pad_to(linkedit_off);
+            // `dyld_chained_fixups_header` (32 bytes)
+            out_u32le(0); out_u32le(32); out_u32le(80); out_u32le(88);
+            out_u32le(2); out_u32le(1); out_u32le(0); out_u32le(0);
+            // `dyld_chained_starts_in_image` (24 bytes: seg_count=4, seg[2] -> +24)
+            out_u32le(4); out_u32le(0); out_u32le(0); out_u32le(24); out_u32le(0); out_u32le(0);
+            // `dyld_chained_starts_in_segment` (24 bytes: page_size=16384, fmt=6, seg_off=text_seg_size)
+            out_u32le(24); obj_out_u16le(16384); obj_out_u16le(6);
+            out_u64le(text_seg_size); out_u32le(0); obj_out_u16le(1); obj_out_u16le(0);
+            // `dyld_chained_import[2]` (8 bytes: lib=1, name_off=1 & 17)
+            out_u32le(513);  // 0x00000201 _pthread_create
+            out_u32le(8705); // 0x00002201 _pthread_join
+            // Symbol pool (32 bytes: "\0_pthread_create\0_pthread_join\0\0")
+            Out.byte(0);
+            obj_out_padded("_pthread_create", 16);
+            obj_out_padded("_pthread_join", 15);
+            obj_pad_to(cs_off);
+        }
+        Out.sign_macho(cs_off);
         return Out.len();
     }
 

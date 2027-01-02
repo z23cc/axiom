@@ -106,7 +106,552 @@ fn mir_type_words(ty: u64) -> u64
 }
 
 // ============================================================================
-// PART 1: FLAT-TABLE TYPED SSA MIR LOWERING
+// PART 0: CROSS-FUNCTION MIR/AST INLINER + CONSTANT FOLDING
+//
+// Inlines hot pure & borrowed-Vec helper functions BEFORE mid-end interval/BCE
+// optimization and BEFORE codegen (so ARM64, Linux ARM64, x86_64, and Windows PE32+
+// ALL get cross-function inlining + constant parameter propagation + BCE inheritance!):
+//   - Supports multi-statement bodies, `let`/`mut` locals, `if`/`else`, `while`/`for`
+//   - Substitutes borrowed `Vec`/`Vec<u8>` parameters directly (0 copy, 0 double-drop,
+//     full caller `Vec.len()` BCE inheritance!)
+//   - Substitutes compile-time constant arguments directly and folds arithmetic/shifts
+//   - Only inlines `requires`-guarded callees when every precondition proves `true` at
+//     the call site under constant parameter substitution (100% contract-sound!)
+// ============================================================================
+
+fn mir_inline_body_ok(nid: u64, callee: u64, mut cnt: Vec<u64>, depth: u64) -> bool
+    uses { AstNodes, ListItems, Methods }
+{
+    if nid == 0 { return true; }
+    if depth > 32 || cnt[0] > 85 { return false; }
+    cnt[0] += 1;
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 2 || k == 5 || k == 9 || k == 251 || k == 272 { return true; }
+    if k == 3 || k == 33 {
+        return mir_inline_body_ok(AstNodes[nid].b, callee, mut cnt, depth + 1)
+            && mir_inline_body_ok(AstNodes[nid].c, callee, mut cnt, depth + 1);
+    }
+    if k == 6 || k == 32 || k == 15 || k == 273 {
+        return mir_inline_body_ok(AstNodes[nid].a, callee, mut cnt, depth + 1);
+    }
+    if k == 10 {
+        return mir_inline_body_ok(AstNodes[nid].c, callee, mut cnt, depth + 1);
+    }
+    if k == 11 {
+        if AstNodes[AstNodes[nid].a].kind != 2 { return false; }
+        return mir_inline_body_ok(AstNodes[nid].c, callee, mut cnt, depth + 1);
+    }
+    if k == 13 || k == 25 {
+        return mir_inline_body_ok(AstNodes[nid].a, callee, mut cnt, depth + 1)
+            && mir_inline_body_ok(AstNodes[nid].b, callee, mut cnt, depth + 1)
+            && mir_inline_body_ok(AstNodes[nid].c, callee, mut cnt, depth + 1);
+    }
+    if k == 14 {
+        return mir_inline_body_ok(AstNodes[nid].a, callee, mut cnt, depth + 1)
+            && mir_inline_body_ok(AstNodes[nid].b, callee, mut cnt, depth + 1);
+    }
+    if k == 270 {
+        return mir_inline_body_ok(AstNodes[nid].a, callee, mut cnt, depth + 1)
+            && mir_inline_body_ok(AstNodes[nid].b, callee, mut cnt, depth + 1)
+            && mir_inline_body_ok(AstNodes[nid].c, callee, mut cnt, depth + 1);
+    }
+    if k == 20 {
+        let mut cur = AstNodes[nid].a;
+        while cur != 0 {
+            if !mir_inline_body_ok(ListItems[cur].node_id, callee, mut cnt, depth + 1) { return false; }
+            cur = ListItems[cur].next;
+        }
+        return mir_inline_body_ok(AstNodes[nid].b, callee, mut cnt, depth + 1);
+    }
+    if k == 22 || k == 113 {
+        return mir_inline_body_ok(AstNodes[nid].b, callee, mut cnt, depth + 1);
+    }
+    if k == 4 {
+        if AstNodes[nid].e == callee { return false; }
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            if !mir_inline_body_ok(ListItems[cur].node_id, callee, mut cnt, depth + 1) { return false; }
+            cur = ListItems[cur].next;
+        }
+        return true;
+    }
+    if k == 7 || k == 100 || k == 112 {
+        let d = AstNodes[nid].d;
+        if d != 1 && d != 2 && k != 100 && k != 112 { return false; }
+        if d == 1 && Methods[AstNodes[nid].e].needs.len() > 0 { return false; }
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            if !mir_inline_body_ok(ListItems[cur].node_id, callee, mut cnt, depth + 1) { return false; }
+            cur = ListItems[cur].next;
+        }
+        return true;
+    }
+    false
+}
+
+fn mir_callee_inlinable(callee: u64) -> bool
+    uses { State, Tokens, AstNodes, ListItems, Params, Methods, Fns, SymTab }
+{
+    if Fns[callee].body == 0 || Fns[callee].generic_def != 0 || Fns[callee].receiver != 0 || Fns[callee].is_gpu {
+        return false;
+    }
+    if Fns[callee].uses_head != 0 || Fns[callee].ens_head != 0 {
+        return false;
+    }
+    let pc = Fns[callee].param_count;
+    let ns = Fns[callee].slots;
+    if pc > 6 || ns > 16 { return false; }
+    let ntok = Fns[callee].name_tok;
+    if Tokens[ntok].kind != 20 { return false; }
+    let nstart = Tokens[ntok].start;
+    let nlen = Tokens[ntok].len;
+    if nlen == 4 && State[0].text.slice_eq(nstart, nstart + 4, "main") { return false; }
+    if nlen > 7 && State[0].text.slice_eq(nstart, nstart + 7, "__axrt_") { return false; }
+    let ret = Fns[callee].ret;
+    if !(ret == 1 || ret == 2 || ret == 3 || ret == 6 || ret == 7) { return false; }
+    let mut p = Fns[callee].param_head;
+    while p != 0 {
+        if vector_mode(p) == 93 { return false; }
+        let pty = Params[p].ty;
+        if !(pty == 2 || pty == 3 || pty == 4 || pty == 5 || pty == 6 || pty == 7 || pty == 10) {
+            return false;
+        }
+        p = Params[p].next;
+    }
+    let first = Fns[callee].first_sym;
+    let mut s = pc;
+    while s < ns {
+        let lty = SymTab[first + s].ty;
+        if !(lty == 2 || lty == 3 || lty == 6 || lty == 7) { return false; }
+        s += 1;
+    }
+    let mut cnt: Vec<u64> = [0];
+    mir_inline_body_ok(Fns[callee].body, callee, mut cnt, 0)
+}
+
+// Evaluates a pure `u64` / `bool` constant expression under constant parameter bindings.
+// `out[0]` = 1 if known u64, 2 if known bool, 0 if unknown; `out[1]` = value.
+fn mir_eval_const_req(nid: u64, cv: Vec<u64>, cval: Vec<u64>, cty: Vec<u64>, mut out: Vec<u64>, depth: u64)
+    uses { AstNodes }
+{
+    out[0] = 0; out[1] = 0;
+    if nid == 0 || depth > 16 { return; }
+    let k = AstNodes[nid].kind;
+    if k == 1 && AstNodes[nid].ty == 2 { out[0] = 1; out[1] = AstNodes[nid].a; return; }
+    if k == 9 { out[0] = 2; out[1] = AstNodes[nid].a; return; }
+    if k == 2 {
+        let s = AstNodes[nid].e;
+        if s < cv.len() && cv[s] != 0 {
+            out[0] = if cty[s] == 3 { 2 } else if cty[s] == 2 { 1 } else { 0 };
+            out[1] = cval[s];
+        }
+        return;
+    }
+    if k == 6 {
+        mir_eval_const_req(AstNodes[nid].a, cv, cval, cty, mut out, depth + 1);
+        if out[0] == 2 { out[1] = if out[1] == 0 { 1 } else { 0 }; }
+        return;
+    }
+    if k == 3 || k == 33 {
+        let mut l: Vec<u64> = [0, 0];
+        let mut r: Vec<u64> = [0, 0];
+        mir_eval_const_req(AstNodes[nid].b, cv, cval, cty, mut l, depth + 1);
+        mir_eval_const_req(AstNodes[nid].c, cv, cval, cty, mut r, depth + 1);
+        let op = AstNodes[nid].a;
+        if l[0] == 2 && r[0] == 2 {
+            if op == 70 { out[0] = 2; out[1] = if l[1] != 0 && r[1] != 0 { 1 } else { 0 }; return; }
+            if op == 71 { out[0] = 2; out[1] = if l[1] != 0 || r[1] != 0 { 1 } else { 0 }; return; }
+            if op == 60 { out[0] = 2; out[1] = if l[1] == r[1] { 1 } else { 0 }; return; }
+            if op == 61 { out[0] = 2; out[1] = if l[1] != r[1] { 1 } else { 0 }; return; }
+        }
+        if l[0] == 1 && r[0] == 1 {
+            let a = l[1]; let b = r[1];
+            if op == 60 { out[0] = 2; out[1] = if a == b { 1 } else { 0 }; return; }
+            if op == 61 { out[0] = 2; out[1] = if a != b { 1 } else { 0 }; return; }
+            if op == 62 { out[0] = 2; out[1] = if a < b { 1 } else { 0 }; return; }
+            if op == 63 { out[0] = 2; out[1] = if a <= b { 1 } else { 0 }; return; }
+            if op == 64 { out[0] = 2; out[1] = if a > b { 1 } else { 0 }; return; }
+            if op == 65 { out[0] = 2; out[1] = if a >= b { 1 } else { 0 }; return; }
+            if op == 40 && a <= (0 -% 1) - b { out[0] = 1; out[1] = a + b; return; }
+            if op == 41 && a >= b { out[0] = 1; out[1] = a - b; return; }
+            if op == 72 { out[0] = 1; out[1] = a +% b; return; }
+            if op == 73 { out[0] = 1; out[1] = a -% b; return; }
+        }
+    }
+}
+
+fn mir_add_node(k: u64, tok: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, ty: u64, ms: bool) -> u64
+    uses { AstNodes }
+{
+    let id = AstNodes.len();
+    let _k = AstNodes.insert(k, tok, a, b, c, d, e, f, ty, ms);
+    id
+}
+
+fn mir_add_list(node_id: u64, next: u64) -> u64
+    uses { ListItems }
+{
+    let id = ListItems.len();
+    let _k = ListItems.insert(node_id, next);
+    id
+}
+
+fn mir_inline_clone_list(head: u64, smap: Vec<u64>, cv: Vec<u64>, cval: Vec<u64>, cty: Vec<u64>, depth: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    if head == 0 { return 0; }
+    let mut nh: u64 = 0;
+    let mut nt: u64 = 0;
+    let mut cur = head;
+    while cur != 0 {
+        let cn = mir_inline_clone(ListItems[cur].node_id, smap, cv, cval, cty, depth + 1);
+        let lid = mir_add_list(cn, 0);
+        if nh == 0 { nh = lid; } else { ListItems[nt].next = lid; }
+        nt = lid;
+        cur = ListItems[cur].next;
+    }
+    nh
+}
+
+fn mir_inline_clone(nid: u64, smap: Vec<u64>, cv: Vec<u64>, cval: Vec<u64>, cty: Vec<u64>, depth: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    if nid == 0 || depth > 48 { return 0; }
+    let k = AstNodes[nid].kind;
+    let tok = AstNodes[nid].tok;
+    let a = AstNodes[nid].a;
+    let b = AstNodes[nid].b;
+    let c = AstNodes[nid].c;
+    let d = AstNodes[nid].d;
+    let e = AstNodes[nid].e;
+    let f = AstNodes[nid].f;
+    let ty = AstNodes[nid].ty;
+    let ms = AstNodes[nid].mixed_signed;
+
+    if k == 1 || k == 5 || k == 9 || k == 272 {
+        return mir_add_node(k, tok, a, b, c, d, e, f, ty, ms);
+    }
+    if k == 2 {
+        if e < cv.len() && cv[e] != 0 {
+            let ck = if cty[e] == 3 { 9 } else { 1 };
+            return mir_add_node(ck, tok, cval[e], 0, 0, 0, 0, 0, cty[e], false);
+        }
+        let ns = if e < smap.len() { smap[e] } else { e };
+        return mir_add_node(k, tok, a, b, c, d, ns, f, ty, ms);
+    }
+    if k == 251 {
+        let ns = if e < smap.len() { smap[e] } else { e };
+        return mir_add_node(k, tok, a, b, c, d, ns, f, ty, ms);
+    }
+    if k == 3 || k == 33 {
+        let nb = mir_inline_clone(b, smap, cv, cval, cty, depth + 1);
+        let nc = mir_inline_clone(c, smap, cv, cval, cty, depth + 1);
+        // On-the-fly constant folding for u64 literals (e.g., `32 - 6` -> `26`, `n & 31`, etc.)!
+        if AstNodes[nb].kind == 1 && AstNodes[nb].ty == 2 && AstNodes[nc].kind == 1 && AstNodes[nc].ty == 2 {
+            let lv = AstNodes[nb].a;
+            let rv = AstNodes[nc].a;
+            if a == 40 && lv <= (0 -% 1) - rv { return mir_add_node(1, tok, lv + rv, 0, 0, 0, 0, 0, 2, false); }
+            if a == 41 && lv >= rv { return mir_add_node(1, tok, lv - rv, 0, 0, 0, 0, 0, 2, false); }
+            if a == 42 && (lv == 0 || rv <= (0 -% 1) / lv) { return mir_add_node(1, tok, lv * rv, 0, 0, 0, 0, 0, 2, false); }
+            if a == 43 && rv != 0 { return mir_add_node(1, tok, lv / rv, 0, 0, 0, 0, 0, 2, false); }
+            if a == 44 && rv != 0 { return mir_add_node(1, tok, lv % rv, 0, 0, 0, 0, 0, 2, false); }
+            if a == 72 { return mir_add_node(1, tok, lv +% rv, 0, 0, 0, 0, 0, 2, false); }
+            if a == 73 { return mir_add_node(1, tok, lv -% rv, 0, 0, 0, 0, 0, 2, false); }
+            if a == 74 { return mir_add_node(1, tok, lv *% rv, 0, 0, 0, 0, 0, 2, false); }
+            if a == 75 { return mir_add_node(1, tok, lv & rv, 0, 0, 0, 0, 0, 2, false); }
+            if a == 47 { return mir_add_node(1, tok, lv | rv, 0, 0, 0, 0, 0, 2, false); }
+            if a == 76 { return mir_add_node(1, tok, lv ^ rv, 0, 0, 0, 0, 0, 2, false); }
+            if a == 77 && rv < 64 { return mir_add_node(1, tok, lv << rv, 0, 0, 0, 0, 0, 2, false); }
+            if a == 78 && rv < 64 { return mir_add_node(1, tok, lv >> rv, 0, 0, 0, 0, 0, 2, false); }
+            if a == 60 { return mir_add_node(9, tok, if lv == rv { 1 } else { 0 }, 0, 0, 0, 0, 0, 3, false); }
+            if a == 61 { return mir_add_node(9, tok, if lv != rv { 1 } else { 0 }, 0, 0, 0, 0, 0, 3, false); }
+            if a == 62 { return mir_add_node(9, tok, if lv < rv { 1 } else { 0 }, 0, 0, 0, 0, 0, 3, false); }
+            if a == 63 { return mir_add_node(9, tok, if lv <= rv { 1 } else { 0 }, 0, 0, 0, 0, 0, 3, false); }
+            if a == 64 { return mir_add_node(9, tok, if lv > rv { 1 } else { 0 }, 0, 0, 0, 0, 0, 3, false); }
+            if a == 65 { return mir_add_node(9, tok, if lv >= rv { 1 } else { 0 }, 0, 0, 0, 0, 0, 3, false); }
+        }
+        return mir_add_node(k, tok, a, nb, nc, d, e, f, ty, ms);
+    }
+    if k == 6 || k == 32 || k == 15 || k == 273 {
+        let na = mir_inline_clone(a, smap, cv, cval, cty, depth + 1);
+        if k == 6 && AstNodes[na].kind == 9 {
+            return mir_add_node(9, tok, if AstNodes[na].a == 0 { 1 } else { 0 }, 0, 0, 0, 0, 0, 3, false);
+        }
+        return mir_add_node(k, tok, na, b, c, d, e, f, ty, ms);
+    }
+    if k == 10 {
+        let nc = mir_inline_clone(c, smap, cv, cval, cty, depth + 1);
+        let ns = if e < smap.len() { smap[e] } else { e };
+        return mir_add_node(k, tok, a, b, nc, d, ns, f, ty, ms);
+    }
+    if k == 11 {
+        let na = mir_inline_clone(a, smap, cv, cval, cty, depth + 1);
+        let nc = mir_inline_clone(c, smap, cv, cval, cty, depth + 1);
+        let ns = if e < smap.len() { smap[e] } else { e };
+        return mir_add_node(k, tok, na, b, nc, d, ns, f, ty, ms);
+    }
+    if k == 13 || k == 25 {
+        let na = mir_inline_clone(a, smap, cv, cval, cty, depth + 1);
+        let nb = mir_inline_clone(b, smap, cv, cval, cty, depth + 1);
+        let nc = mir_inline_clone(c, smap, cv, cval, cty, depth + 1);
+        return mir_add_node(k, tok, na, nb, nc, d, e, f, ty, ms);
+    }
+    if k == 14 {
+        let na = mir_inline_clone(a, smap, cv, cval, cty, depth + 1);
+        let nb = mir_inline_clone(b, smap, cv, cval, cty, depth + 1);
+        return mir_add_node(k, tok, na, nb, c, d, e, f, ty, ms);
+    }
+    if k == 270 {
+        let na = mir_inline_clone(a, smap, cv, cval, cty, depth + 1);
+        let nb = mir_inline_clone(b, smap, cv, cval, cty, depth + 1);
+        let nc = mir_inline_clone(c, smap, cv, cval, cty, depth + 1);
+        let ns = if e < smap.len() { smap[e] } else { e };
+        return mir_add_node(k, tok, na, nb, nc, d, ns, f, ty, ms);
+    }
+    if k == 20 {
+        let na = mir_inline_clone_list(a, smap, cv, cval, cty, depth + 1);
+        let nb = mir_inline_clone(b, smap, cv, cval, cty, depth + 1);
+        return mir_add_node(k, tok, na, nb, c, d, e, f, ty, ms);
+    }
+    if k == 22 || k == 113 {
+        let nb = mir_inline_clone(b, smap, cv, cval, cty, depth + 1);
+        let ns = if e < smap.len() { smap[e] } else { e };
+        return mir_add_node(k, tok, a, nb, c, d, ns, f, ty, ms);
+    }
+    if k == 4 {
+        let nb = mir_inline_clone_list(b, smap, cv, cval, cty, depth + 1);
+        return mir_add_node(k, tok, a, nb, c, d, e, f, ty, ms);
+    }
+    if k == 7 || k == 100 || k == 112 {
+        let nb = mir_inline_clone_list(b, smap, cv, cval, cty, depth + 1);
+        let nf = if (d == 2 || k == 100 || k == 112) && f < smap.len() { smap[f] } else { f };
+        return mir_add_node(k, tok, a, nb, c, d, e, nf, ty, ms);
+    }
+    mir_add_node(k, tok, a, b, c, d, e, f, ty, ms)
+}
+
+fn mir_try_inline_call(caller: u64, call_nid: u64, elig: Vec<u64>, mut budget: Vec<u64>) -> bool
+    uses { AstNodes, ListItems, Params, Fns, SymTab }
+{
+    if budget[0] >= 24 { return false; }
+    let callee = AstNodes[call_nid].e;
+    if callee == caller || callee >= elig.len() || elig[callee] == 0 { return false; }
+    let pc = Fns[callee].param_count;
+    let cslots = Fns[callee].slots;
+    let cfirst = Fns[callee].first_sym;
+
+    let mut smap: Vec<u64> = [];
+    let mut cv: Vec<u64> = [];
+    let mut cval: Vec<u64> = [];
+    let mut cty: Vec<u64> = [];
+    let mut arg_nodes: Vec<u64> = [];
+    let mut need_let: Vec<u64> = [];
+    let mut i: u64 = 0;
+    while i < cslots {
+        smap.push(0); cv.push(0); cval.push(0); cty.push(0); need_let.push(0);
+        i += 1;
+    }
+
+    let mut cur_a = AstNodes[call_nid].b;
+    let mut cur_p = Fns[callee].param_head;
+    let mut extra: u64 = 0;
+    i = 0;
+    while i < pc {
+        if cur_a == 0 || cur_p == 0 { return false; }
+        let an = ListItems[cur_a].node_id;
+        let pty = Params[cur_p].ty;
+        arg_nodes.push(an);
+        if pty == 5 || pty == 10 {
+            // Borrowed Vec / Vec<u8> parameter: require direct variable/mut-borrow -> zero-copy slot substitution!
+            if AstNodes[an].kind != 2 && AstNodes[an].kind != 251 { return false; }
+            smap[i] = AstNodes[an].e;
+        } else if (AstNodes[an].kind == 1 || AstNodes[an].kind == 9) && SymTab[cfirst + i].is_mut == 0 {
+            cv[i] = 1;
+            cval[i] = AstNodes[an].a;
+            cty[i] = AstNodes[an].ty;
+        } else {
+            need_let[i] = 1;
+            extra += 1;
+        }
+        cur_a = ListItems[cur_a].next;
+        cur_p = Params[cur_p].next;
+        i += 1;
+    }
+    extra += (cslots - pc);
+    if Fns[caller].slots + extra > 60 { return false; }
+
+    // If callee has `requires`, verify every clause evaluates to compile-time `true` at this call site!
+    let mut rq = Fns[callee].req_head;
+    while rq != 0 {
+        let mut rv: Vec<u64> = [0, 0];
+        mir_eval_const_req(ListItems[rq].node_id, cv, cval, cty, mut rv, 0);
+        if rv[0] != 2 || rv[1] == 0 { return false; }
+        rq = ListItems[rq].next;
+    }
+
+    // Extend caller's contiguous `SymTab` slice at the end of `SymTab` and assign remapped slot IDs.
+    let old_first = Fns[caller].first_sym;
+    let old_slots = Fns[caller].slots;
+    if extra > 0 {
+        let new_first = SymTab.len();
+        i = 0;
+        while i < old_slots {
+            let os = old_first + i;
+            let _cp = SymTab.insert(
+                SymTab[os].name_tok, SymTab[os].is_mut, SymTab[os].slot, SymTab[os].active,
+                SymTab[os].ty, SymTab[os].arenas, SymTab[os].open, 0, SymTab[os].of_union
+            );
+            i += 1;
+        }
+        let mut nxt = old_slots;
+        i = 0;
+        while i < cslots {
+            if (i < pc && need_let[i] != 0) || i >= pc {
+                let cs = cfirst + i;
+                smap[i] = nxt;
+                let _ns = SymTab.insert(
+                    SymTab[cs].name_tok, 1, nxt, 1, SymTab[cs].ty, 0, 0, 0, false
+                );
+                nxt += 1;
+            }
+            i += 1;
+        }
+        Fns[caller].first_sym = new_first;
+        Fns[caller].slots = nxt;
+    }
+
+    // Build `let p_i = arg_i;` bindings for non-const scalar parameters.
+    let mut head: u64 = 0;
+    let mut tail: u64 = 0;
+    i = 0;
+    while i < pc {
+        if need_let[i] != 0 {
+            let an = arg_nodes[i];
+            let lnode = mir_add_node(10, AstNodes[an].tok, 0, 0, an, 0, smap[i], 0, 1, false);
+            let lid = mir_add_list(lnode, 0);
+            if head == 0 { head = lid; } else { ListItems[tail].next = lid; }
+            tail = lid;
+        }
+        i += 1;
+    }
+
+    // Clone callee body block with slot remap + constant substitution + constant folding.
+    let cbody = Fns[callee].body;
+    let cloned_stmts = mir_inline_clone_list(AstNodes[cbody].a, smap, cv, cval, cty, 0);
+    let cloned_tail = mir_inline_clone(AstNodes[cbody].b, smap, cv, cval, cty, 0);
+    if cloned_stmts != 0 {
+        if head == 0 { head = cloned_stmts; } else { ListItems[tail].next = cloned_stmts; }
+    }
+    // Rewrite call node IN PLACE into an inline block expression (`kind = 20`)!
+    AstNodes[call_nid].kind = 20;
+    AstNodes[call_nid].a = head;
+    AstNodes[call_nid].b = cloned_tail;
+    AstNodes[call_nid].c = 0;
+    AstNodes[call_nid].d = 0;
+    AstNodes[call_nid].e = 0;
+    AstNodes[call_nid].f = 0;
+    budget[0] += 1;
+    true
+}
+
+fn mir_inline_walk_list(caller: u64, head: u64, elig: Vec<u64>, mut budget: Vec<u64>, depth: u64)
+    uses { AstNodes, ListItems, Params, Fns, SymTab }
+{
+    let mut cur = head;
+    while cur != 0 {
+        mir_inline_walk(caller, ListItems[cur].node_id, elig, mut budget, depth + 1);
+        cur = ListItems[cur].next;
+    }
+}
+
+fn mir_inline_walk(caller: u64, nid: u64, elig: Vec<u64>, mut budget: Vec<u64>, depth: u64)
+    uses { AstNodes, ListItems, Params, Fns, SymTab }
+{
+    if nid == 0 || depth > 64 || budget[0] >= 24 { return; }
+    let k = AstNodes[nid].kind;
+    if k == 4 {
+        mir_inline_walk_list(caller, AstNodes[nid].b, elig, mut budget, depth + 1);
+        let _ok = mir_try_inline_call(caller, nid, elig, mut budget);
+        return;
+    }
+    if k == 20 {
+        mir_inline_walk_list(caller, AstNodes[nid].a, elig, mut budget, depth + 1);
+        mir_inline_walk(caller, AstNodes[nid].b, elig, mut budget, depth + 1);
+        return;
+    }
+    if k == 3 || k == 33 {
+        mir_inline_walk(caller, AstNodes[nid].b, elig, mut budget, depth + 1);
+        mir_inline_walk(caller, AstNodes[nid].c, elig, mut budget, depth + 1);
+        return;
+    }
+    if k == 6 || k == 12 || k == 15 || k == 17 || k == 32 || k == 151 || k == 175 || k == 190 || k == 191 || k == 192 || k == 214 || k == 240 || k == 244 || k == 250 || k == 273 {
+        mir_inline_walk(caller, AstNodes[nid].a, elig, mut budget, depth + 1);
+        return;
+    }
+    if k == 10 || k == 11 {
+        mir_inline_walk(caller, AstNodes[nid].c, elig, mut budget, depth + 1);
+        return;
+    }
+    if k == 13 || k == 25 {
+        mir_inline_walk(caller, AstNodes[nid].a, elig, mut budget, depth + 1);
+        mir_inline_walk(caller, AstNodes[nid].b, elig, mut budget, depth + 1);
+        mir_inline_walk(caller, AstNodes[nid].c, elig, mut budget, depth + 1);
+        return;
+    }
+    if k == 14 {
+        mir_inline_walk(caller, AstNodes[nid].a, elig, mut budget, depth + 1);
+        mir_inline_walk(caller, AstNodes[nid].b, elig, mut budget, depth + 1);
+        return;
+    }
+    if k == 270 {
+        mir_inline_walk(caller, AstNodes[nid].a, elig, mut budget, depth + 1);
+        mir_inline_walk(caller, AstNodes[nid].c, elig, mut budget, depth + 1);
+        mir_inline_walk(caller, AstNodes[nid].b, elig, mut budget, depth + 1);
+        return;
+    }
+    if k == 16 {
+        mir_inline_walk(caller, AstNodes[nid].b, elig, mut budget, depth + 1);
+        mir_inline_walk(caller, AstNodes[nid].c, elig, mut budget, depth + 1);
+        return;
+    }
+    if k == 8 || k == 22 || k == 113 {
+        mir_inline_walk(caller, AstNodes[nid].b, elig, mut budget, depth + 1);
+        return;
+    }
+    if k == 7 || k == 100 || k == 112 || k == 21 || k == 41 || k == 72 || k == 171 || k == 180 || k == 181 || k == 242 || k == 253 || k == 254 {
+        mir_inline_walk_list(caller, AstNodes[nid].b, elig, mut budget, depth + 1);
+        return;
+    }
+}
+
+fn mir_inline_all(mut fn_inlined: Vec<u64>)
+    uses { State, Tokens, AstNodes, ListItems, Params, Methods, Fns, SymTab }
+{
+    let nf = Fns.len();
+    let mut elig: Vec<u64> = [];
+    let mut fi: u64 = 0;
+    while fi < nf {
+        elig.push(if mir_callee_inlinable(fi) { 1 } else { 0 });
+        fi += 1;
+    }
+    // 2 transitive passes so e.g. `chacha20_block -> chacha_qr -> rotl32` and `x25519 -> fe_add -> fe_carry` fully inline!
+    let mut pass: u64 = 0;
+    while pass < 2 {
+        fi = 0;
+        while fi < nf {
+            if Fns[fi].body != 0 && Fns[fi].generic_def != 1 {
+                let mut budget: Vec<u64> = [fn_inlined[fi]];
+                mir_inline_walk(fi, Fns[fi].body, elig, mut budget, 0);
+                fn_inlined[fi] = budget[0];
+            }
+            fi += 1;
+        }
+        pass += 1;
+    }
+}
+
+// ============================================================================
+// PART 1: FLAT-TABLE MULTI-BLOCK TYPED SSA CFG MIR LOWERING
 // ============================================================================
 
 fn mir_emit_inst(op: u64, vty: u64, a: u64, b: u64, c: u64, ast_nid: u64, flags: u64) -> u64
@@ -116,8 +661,24 @@ fn mir_emit_inst(op: u64, vty: u64, a: u64, b: u64, c: u64, ast_nid: u64, flags:
     MirInsts.len()
 }
 
-fn mir_lower_expr(nid: u64, depth: u64) -> u64
-    uses { AstNodes, ListItems, Methods, MirInsts, OptNodes }
+fn mir_new_block(fi: u64) -> u64
+    uses { MirBlocks, MirInsts }
+{
+    let id = MirBlocks.len();
+    let _k = MirBlocks.insert(fi, MirInsts.len(), 0, 0, 0);
+    id
+}
+
+fn mir_seal_block(bid: u64, sa: u64, sb: u64)
+    uses { MirBlocks, MirInsts }
+{
+    MirBlocks[bid].inst_count = MirInsts.len() - MirBlocks[bid].first_inst;
+    MirBlocks[bid].succ_a = sa;
+    MirBlocks[bid].succ_b = sb;
+}
+
+fn mir_lower_expr(fi: u64, nid: u64, mut cur_b: Vec<u64>, depth: u64) -> u64
+    uses { AstNodes, ListItems, Methods, MirBlocks, MirInsts, OptNodes }
 {
     if nid == 0 || depth > 96 { return 0; }
     let k = AstNodes[nid].kind;
@@ -130,26 +691,26 @@ fn mir_lower_expr(nid: u64, depth: u64) -> u64
         return mir_emit_inst(2, vty, AstNodes[nid].e, 0, 0, nid, fl);
     }
     if k == 3 || k == 33 {
-        let lv = mir_lower_expr(AstNodes[nid].b, depth + 1);
-        let rv = mir_lower_expr(AstNodes[nid].c, depth + 1);
+        let lv = mir_lower_expr(fi, AstNodes[nid].b, mut cur_b, depth + 1);
+        let rv = mir_lower_expr(fi, AstNodes[nid].c, mut cur_b, depth + 1);
         return mir_emit_inst(4, vty, AstNodes[nid].a, lv, rv, nid, fl);
     }
     if k == 6 || k == 32 || k == 214 || k == 175 || k == 240 || k == 244 {
-        let sv = mir_lower_expr(AstNodes[nid].a, depth + 1);
+        let sv = mir_lower_expr(fi, AstNodes[nid].a, mut cur_b, depth + 1);
         return mir_emit_inst(5, vty, k, sv, 0, nid, fl);
     }
     if k == 22 || k == 113 {
-        let iv = mir_lower_expr(AstNodes[nid].b, depth + 1);
+        let iv = mir_lower_expr(fi, AstNodes[nid].b, mut cur_b, depth + 1);
         return mir_emit_inst(7, vty, AstNodes[nid].e, iv, 0, nid, fl);
     }
     if k == 8 {
-        let iv = mir_lower_expr(AstNodes[nid].b, depth + 1);
+        let iv = mir_lower_expr(fi, AstNodes[nid].b, mut cur_b, depth + 1);
         return mir_emit_inst(13, vty, AstNodes[nid].e, AstNodes[nid].f, iv, nid, fl);
     }
     if k == 4 {
         let mut cur = AstNodes[nid].b;
         while cur != 0 {
-            let _a = mir_lower_expr(ListItems[cur].node_id, depth + 1);
+            let _a = mir_lower_expr(fi, ListItems[cur].node_id, mut cur_b, depth + 1);
             cur = ListItems[cur].next;
         }
         return mir_emit_inst(9, vty, AstNodes[nid].e, AstNodes[nid].c, 0, nid, fl);
@@ -164,100 +725,151 @@ fn mir_lower_expr(nid: u64, depth: u64) -> u64
                 return mir_emit_inst(6, vty, slot, 0, 0, nid, fl);
             }
             if same_text(sym, "axiom_vec_get") || same_text(sym, "axiom_vec_u8_get") {
-                let iv = if AstNodes[nid].b != 0 { mir_lower_expr(ListItems[AstNodes[nid].b].node_id, depth + 1) } else { 0 };
+                let iv = if AstNodes[nid].b != 0 { mir_lower_expr(fi, ListItems[AstNodes[nid].b].node_id, mut cur_b, depth + 1) } else { 0 };
                 return mir_emit_inst(7, vty, slot, iv, 0, nid, fl);
             }
             if same_text(sym, "axiom_vec_set") || same_text(sym, "axiom_vec_u8_set") {
                 let a0 = AstNodes[nid].b;
-                let iv = if a0 != 0 { mir_lower_expr(ListItems[a0].node_id, depth + 1) } else { 0 };
+                let iv = if a0 != 0 { mir_lower_expr(fi, ListItems[a0].node_id, mut cur_b, depth + 1) } else { 0 };
                 let a1 = if a0 != 0 { ListItems[a0].next } else { 0 };
-                let vv = if a1 != 0 { mir_lower_expr(ListItems[a1].node_id, depth + 1) } else { 0 };
+                let vv = if a1 != 0 { mir_lower_expr(fi, ListItems[a1].node_id, mut cur_b, depth + 1) } else { 0 };
                 return mir_emit_inst(8, vty, slot, iv, vv, nid, fl);
             }
         }
         let mut cur = AstNodes[nid].b;
         while cur != 0 {
-            let _a = mir_lower_expr(ListItems[cur].node_id, depth + 1);
+            let _a = mir_lower_expr(fi, ListItems[cur].node_id, mut cur_b, depth + 1);
             cur = ListItems[cur].next;
         }
         return mir_emit_inst(9, vty, tgt, AstNodes[nid].c, cls, nid, fl);
     }
     if k == 25 {
-        let cv = mir_lower_expr(AstNodes[nid].a, depth + 1);
-        let tv = mir_lower_expr(AstNodes[nid].b, depth + 1);
-        let ev = mir_lower_expr(AstNodes[nid].c, depth + 1);
-        return mir_emit_inst(10, vty, cv, tv, ev, nid, fl);
+        let cv = mir_lower_expr(fi, AstNodes[nid].a, mut cur_b, depth + 1);
+        let tv = mir_lower_expr(fi, AstNodes[nid].b, mut cur_b, depth + 1);
+        let ev = mir_lower_expr(fi, AstNodes[nid].c, mut cur_b, depth + 1);
+        return mir_emit_inst(15, vty, cv, tv, ev, nid, fl); // SSA select/phi
     }
     if k == 20 {
         let mut cur = AstNodes[nid].a;
         while cur != 0 {
-            mir_lower_stmt(ListItems[cur].node_id, depth + 1);
+            mir_lower_stmt(fi, ListItems[cur].node_id, mut cur_b, depth + 1);
             cur = ListItems[cur].next;
         }
         if AstNodes[nid].b != 0 {
-            return mir_lower_expr(AstNodes[nid].b, depth + 1);
+            return mir_lower_expr(fi, AstNodes[nid].b, mut cur_b, depth + 1);
         }
         return 0;
     }
     0
 }
 
-fn mir_lower_stmt(nid: u64, depth: u64)
-    uses { AstNodes, ListItems, Methods, MirInsts, OptNodes }
+fn mir_lower_stmt(fi: u64, nid: u64, mut cur_b: Vec<u64>, depth: u64)
+    uses { AstNodes, ListItems, Methods, MirBlocks, MirInsts, OptNodes }
 {
     if nid == 0 || depth > 96 { return; }
     let k = AstNodes[nid].kind;
     if k == 10 || k == 11 {
-        let rv = mir_lower_expr(AstNodes[nid].c, depth + 1);
+        let rv = mir_lower_expr(fi, AstNodes[nid].c, mut cur_b, depth + 1);
         let _s = mir_emit_inst(3, AstNodes[AstNodes[nid].c].ty, AstNodes[nid].e, rv, 0, nid, mir_opt_flags(nid));
         return;
     }
     if k == 12 {
-        let rv = if AstNodes[nid].a != 0 { mir_lower_expr(AstNodes[nid].a, depth + 1) } else { 0 };
+        let rv = if AstNodes[nid].a != 0 { mir_lower_expr(fi, AstNodes[nid].a, mut cur_b, depth + 1) } else { 0 };
         let _r = mir_emit_inst(12, 1, rv, 0, 0, nid, 0);
         return;
     }
     if k == 15 {
-        let _e = mir_lower_expr(AstNodes[nid].a, depth + 1);
+        let _e = mir_lower_expr(fi, AstNodes[nid].a, mut cur_b, depth + 1);
         return;
     }
     if k == 16 {
-        let iv = mir_lower_expr(AstNodes[nid].b, depth + 1);
-        let vv = mir_lower_expr(AstNodes[nid].c, depth + 1);
+        let iv = mir_lower_expr(fi, AstNodes[nid].b, mut cur_b, depth + 1);
+        let vv = mir_lower_expr(fi, AstNodes[nid].c, mut cur_b, depth + 1);
         let _w = mir_emit_inst(14, 1, AstNodes[nid].e, iv, vv, nid, mir_opt_flags(nid));
         return;
     }
     if k == 13 {
-        let cv = mir_lower_expr(AstNodes[nid].a, depth + 1);
-        let _br = mir_emit_inst(10, 1, cv, 0, 0, nid, 0);
-        let _t = mir_lower_expr(AstNodes[nid].b, depth + 1);
+        let cv = mir_lower_expr(fi, AstNodes[nid].a, mut cur_b, depth + 1);
+        let entry_b = cur_b[0];
+        let br_inst = mir_emit_inst(10, 1, cv, 0, 0, nid, 0);
+        MirBlocks[entry_b].inst_count = MirInsts.len() - MirBlocks[entry_b].first_inst;
+        let then_b = mir_new_block(fi);
+        cur_b[0] = then_b;
+        let _t = mir_lower_expr(fi, AstNodes[nid].b, mut cur_b, depth + 1);
+        let then_end = cur_b[0];
+        let mut else_b: u64 = 0;
+        let mut else_end: u64 = 0;
         if AstNodes[nid].c != 0 {
-            let _e = mir_lower_expr(AstNodes[nid].c, depth + 1);
+            else_b = mir_new_block(fi);
+            cur_b[0] = else_b;
+            let _e = mir_lower_expr(fi, AstNodes[nid].c, mut cur_b, depth + 1);
+            else_end = cur_b[0];
         }
+        let merge_b = mir_new_block(fi);
+        let false_tgt = if else_b != 0 { else_b } else { merge_b };
+        MirBlocks[entry_b].succ_a = then_b + 1;
+        MirBlocks[entry_b].succ_b = false_tgt + 1;
+        MirInsts[br_inst - 1].b = then_b;
+        MirInsts[br_inst - 1].c = false_tgt;
+        mir_seal_block(then_end, merge_b + 1, 0);
+        if else_b != 0 { mir_seal_block(else_end, merge_b + 1, 0); }
+        cur_b[0] = merge_b;
         return;
     }
     if k == 14 {
-        let cv = mir_lower_expr(AstNodes[nid].a, depth + 1);
-        let _br = mir_emit_inst(10, 1, cv, 0, 0, nid, 0);
-        let _b = mir_lower_expr(AstNodes[nid].b, depth + 1);
-        let _j = mir_emit_inst(11, 1, 0, 0, 0, nid, 0);
+        let pre_b = cur_b[0];
+        let _j0 = mir_emit_inst(11, 1, 0, 0, 0, nid, 0);
+        let hdr_b = mir_new_block(fi);
+        mir_seal_block(pre_b, hdr_b + 1, 0);
+        cur_b[0] = hdr_b;
+        let cv = mir_lower_expr(fi, AstNodes[nid].a, mut cur_b, depth + 1);
+        let br_inst = mir_emit_inst(10, 1, cv, 0, 0, nid, 0);
+        MirBlocks[hdr_b].inst_count = MirInsts.len() - MirBlocks[hdr_b].first_inst;
+        let body_b = mir_new_block(fi);
+        cur_b[0] = body_b;
+        let _b = mir_lower_expr(fi, AstNodes[nid].b, mut cur_b, depth + 1);
+        let _j1 = mir_emit_inst(11, 1, hdr_b, 0, 0, nid, 0);
+        let body_end = cur_b[0];
+        let exit_b = mir_new_block(fi);
+        MirBlocks[hdr_b].succ_a = body_b + 1;
+        MirBlocks[hdr_b].succ_b = exit_b + 1;
+        MirInsts[br_inst - 1].b = body_b;
+        MirInsts[br_inst - 1].c = exit_b;
+        mir_seal_block(body_end, hdr_b + 1, 0);
+        cur_b[0] = exit_b;
         return;
     }
     if k == 270 {
-        let sv = mir_lower_expr(AstNodes[nid].a, depth + 1);
+        let sv = mir_lower_expr(fi, AstNodes[nid].a, mut cur_b, depth + 1);
         let _st = mir_emit_inst(3, AstNodes[nid].ty, AstNodes[nid].e, sv, 0, nid, 0);
-        let ev = mir_lower_expr(AstNodes[nid].c, depth + 1);
-        let _br = mir_emit_inst(10, 1, ev, 0, 0, nid, 0);
-        let _b = mir_lower_expr(AstNodes[nid].b, depth + 1);
-        let _j = mir_emit_inst(11, 1, 0, 0, 0, nid, 0);
+        let ev = mir_lower_expr(fi, AstNodes[nid].c, mut cur_b, depth + 1);
+        let pre_b = cur_b[0];
+        let hdr_b = mir_new_block(fi);
+        mir_seal_block(pre_b, hdr_b + 1, 0);
+        cur_b[0] = hdr_b;
+        let _phi = mir_emit_inst(15, AstNodes[nid].ty, AstNodes[nid].e, sv, ev, nid, 0);
+        let br_inst = mir_emit_inst(10, 1, ev, 0, 0, nid, 0);
+        MirBlocks[hdr_b].inst_count = MirInsts.len() - MirBlocks[hdr_b].first_inst;
+        let body_b = mir_new_block(fi);
+        cur_b[0] = body_b;
+        let _b = mir_lower_expr(fi, AstNodes[nid].b, mut cur_b, depth + 1);
+        let _j = mir_emit_inst(11, 1, hdr_b, 0, 0, nid, 0);
+        let body_end = cur_b[0];
+        let exit_b = mir_new_block(fi);
+        MirBlocks[hdr_b].succ_a = body_b + 1;
+        MirBlocks[hdr_b].succ_b = exit_b + 1;
+        MirInsts[br_inst - 1].b = body_b;
+        MirInsts[br_inst - 1].c = exit_b;
+        mir_seal_block(body_end, hdr_b + 1, 0);
+        cur_b[0] = exit_b;
         return;
     }
     if k == 17 {
-        let _a = mir_lower_expr(AstNodes[nid].a, depth + 1);
+        let _a = mir_lower_expr(fi, AstNodes[nid].a, mut cur_b, depth + 1);
         return;
     }
     if k == 20 {
-        let _b = mir_lower_expr(nid, depth + 1);
+        let _b = mir_lower_expr(fi, nid, mut cur_b, depth + 1);
     }
 }
 
@@ -1352,6 +1964,9 @@ fn mir_opt_expr(
         if mir_idx_in_vec(idx, vs, lo, hi, has_hi, rel_k, rel_a, rel_b, rel_c) {
             mir_set_flag(nid, 1);
             stats[0] += 1;
+        } else if AstNodes[idx].kind == 2 && AstNodes[idx].ty == 2 {
+            // Dominated BCE: successful bounds check establishes `idx < len(vs)` for dominated uses.
+            mir_env_add_rel(3, AstNodes[idx].e, vs, 0, mut rel_k, mut rel_a, mut rel_b, mut rel_c);
         }
         return;
     }
@@ -1382,9 +1997,14 @@ fn mir_opt_expr(
                 || same_text(sym, "axiom_vec_set") || same_text(sym, "axiom_vec_u8_set")
             {
                 let a0 = AstNodes[nid].b;
-                if a0 != 0 && mir_idx_in_vec(ListItems[a0].node_id, f, lo, hi, has_hi, rel_k, rel_a, rel_b, rel_c) {
-                    mir_set_flag(nid, 1);
-                    stats[0] += 1;
+                if a0 != 0 {
+                    let idx_n = ListItems[a0].node_id;
+                    if mir_idx_in_vec(idx_n, f, lo, hi, has_hi, rel_k, rel_a, rel_b, rel_c) {
+                        mir_set_flag(nid, 1);
+                        stats[0] += 1;
+                    } else if AstNodes[idx_n].kind == 2 && AstNodes[idx_n].ty == 2 {
+                        mir_env_add_rel(3, AstNodes[idx_n].e, f, 0, mut rel_k, mut rel_a, mut rel_b, mut rel_c);
+                    }
                 }
             } else if same_text(sym, "axiom_vec_push") || same_text(sym, "axiom_vec_u8_push") {
                 mir_env_kill_vec_len(f, false, mut rel_k, rel_a, rel_b, rel_c);
@@ -1508,6 +2128,43 @@ fn mir_body_has_continue(nid: u64, depth: u64) -> bool
     }
     if k == 13 {
         return mir_body_has_continue(AstNodes[nid].b, depth + 1) || mir_body_has_continue(AstNodes[nid].c, depth + 1);
+    }
+    false
+}
+
+fn mir_body_has_break(nid: u64, depth: u64) -> bool
+    uses { AstNodes, ListItems }
+{
+    if nid == 0 { return false; }
+    if depth > 48 { return true; }
+    let k = AstNodes[nid].kind;
+    if k == 160 { return true; }
+    if k == 14 || k == 270 { return false; }
+    if k == 20 {
+        let mut cur = AstNodes[nid].a;
+        while cur != 0 {
+            if mir_body_has_break(ListItems[cur].node_id, depth + 1) { return true; }
+            cur = ListItems[cur].next;
+        }
+        return false;
+    }
+    if k == 13 || k == 152 {
+        return mir_body_has_break(AstNodes[nid].b, depth + 1) || mir_body_has_break(AstNodes[nid].c, depth + 1);
+    }
+    if k == 17 {
+        return mir_body_has_break(AstNodes[nid].a, depth + 1);
+    }
+    if k == 193 || k == 243 {
+        let hb = if AstNodes[nid].b != 0 { mir_body_has_break(AstNodes[AstNodes[nid].b].a, depth + 1) } else { false };
+        let hc = if AstNodes[nid].c != 0 { mir_body_has_break(AstNodes[AstNodes[nid].c].a, depth + 1) } else { false };
+        return hb || hc;
+    }
+    if k == 210 {
+        let mut arm = AstNodes[nid].b;
+        while arm != 0 {
+            if mir_body_has_break(AstNodes[ListItems[arm].node_id].a, depth + 1) { return true; }
+            arm = ListItems[arm].next;
+        }
     }
     false
 }
@@ -1847,15 +2504,38 @@ fn mir_opt_stmt(
             bi += 1;
         }
 
-        // Analyze condition under loop-invariant facts!
-        mir_opt_expr(AstNodes[nid].a, mut lo, mut hi, mut has_hi, mut nn_i64, mut nz_i64, mut rel_k, mut rel_a, mut rel_b, mut rel_c, mut stats, depth + 1);
+        // Analyze condition under loop-invariant facts (in a cloned env so `break` cannot
+        // observe condition-evaluated facts if the loop exits prematurely!).
+        let mut c_lo = lo.clone(); let mut c_hi = hi.clone(); let mut c_hhi = has_hi.clone();
+        let mut c_nn = nn_i64.clone(); let mut c_nz = nz_i64.clone();
+        let mut c_rk = rel_k.clone(); let mut c_ra = rel_a.clone(); let mut c_rb = rel_b.clone(); let mut c_rc = rel_c.clone();
+        mir_opt_expr(AstNodes[nid].a, mut c_lo, mut c_hi, mut c_hhi, mut c_nn, mut c_nz, mut c_rk, mut c_ra, mut c_rb, mut c_rc, mut stats, depth + 1);
 
-        // Inside body, `cond` is guaranteed true on every iteration!
-        let mut b_lo = lo.clone(); let mut b_hi = hi.clone(); let mut b_hhi = has_hi.clone();
-        let mut b_nn = nn_i64.clone(); let mut b_nz = nz_i64.clone();
-        let mut b_rk = rel_k.clone(); let mut b_ra = rel_a.clone(); let mut b_rb = rel_b.clone(); let mut b_rc = rel_c.clone();
+        // Inside body, `cond` has just been evaluated and returned true!
+        let mut b_lo = c_lo.clone(); let mut b_hi = c_hi.clone(); let mut b_hhi = c_hhi.clone();
+        let mut b_nn = c_nn.clone(); let mut b_nz = c_nz.clone();
+        let mut b_rk = c_rk.clone(); let mut b_ra = c_ra.clone(); let mut b_rb = c_rb.clone(); let mut b_rc = c_rc.clone();
         mir_assume_cond(AstNodes[nid].a, true, mut b_lo, mut b_hi, mut b_hhi, mut b_nn, mut b_nz, mut b_rk, mut b_ra, mut b_rb, mut b_rc, 0);
         mir_opt_expr(AstNodes[nid].b, mut b_lo, mut b_hi, mut b_hhi, mut b_nn, mut b_nz, mut b_rk, mut b_ra, mut b_rb, mut b_rc, mut stats, depth + 1);
+
+        // If the body contains NO `break`, the loop can ONLY exit when `cond` just evaluated to `false`!
+        if !mir_body_has_break(AstNodes[nid].b, 0) {
+            let mut ci: u64 = 0;
+            while ci < ns {
+                lo[ci] = c_lo[ci]; hi[ci] = c_hi[ci]; has_hi[ci] = c_hhi[ci];
+                nn_i64[ci] = c_nn[ci]; nz_i64[ci] = c_nz[ci];
+                ci += 1;
+            }
+            let ncr = c_rk.len();
+            ci = 0;
+            while ci < ncr {
+                if c_rk[ci] != 0 {
+                    mir_env_add_rel(c_rk[ci], c_ra[ci], c_rb[ci], c_rc[ci], mut rel_k, mut rel_a, mut rel_b, mut rel_c);
+                }
+                ci += 1;
+            }
+            mir_assume_cond(AstNodes[nid].a, false, mut lo, mut hi, mut has_hi, mut nn_i64, mut nz_i64, mut rel_k, mut rel_a, mut rel_b, mut rel_c, 0);
+        }
         return;
     }
 
@@ -1940,7 +2620,7 @@ fn mir_opt_stmt(
     }
 }
 
-fn mir_optimize_fn(fi: u64)
+fn mir_optimize_fn(fi: u64, inlined_cnt: u64)
     uses { AstNodes, ListItems, Methods, Fns, SymTab, MirFns, MirBlocks, MirInsts, OptNodes }
 {
     let raw_slots = Fns[fi].slots;
@@ -1974,48 +2654,68 @@ fn mir_optimize_fn(fi: u64)
 
     mir_opt_expr(Fns[fi].body, mut lo, mut hi, mut has_hi, mut nn_i64, mut nz_i64, mut rel_k, mut rel_a, mut rel_b, mut rel_c, mut stats, 0);
 
-    // Lower function to flat-table Typed SSA MIR (capturing finalized `OptNodes` flags!).
+    // Lower function to multi-block Typed SSA CFG MIR (capturing finalized `OptNodes` flags!).
     let first_blk = MirBlocks.len();
     let first_inst = MirInsts.len();
-    let _b0 = mir_lower_expr(Fns[fi].body, 0);
+    let b0 = mir_new_block(fi);
+    let mut cur_b: Vec<u64> = [b0];
+    let _res = mir_lower_expr(fi, Fns[fi].body, mut cur_b, 0);
+    MirBlocks[cur_b[0]].inst_count = MirInsts.len() - MirBlocks[cur_b[0]].first_inst;
+    let blk_cnt = MirBlocks.len() - first_blk;
     let inst_cnt = MirInsts.len() - first_inst;
-    let _blk = MirBlocks.insert(fi, first_inst, inst_cnt, 0, 0);
-    let _mf = MirFns.insert(fi, first_blk, 1, first_inst, inst_cnt, stats[0], stats[1], stats[2], 0);
+    let _mf = MirFns.insert(fi, first_blk, blk_cnt, first_inst, inst_cnt, stats[0], stats[1], stats[2], 0, inlined_cnt);
 }
 
 pub fn mir_optimize_all()
-    uses { AstNodes, ListItems, Methods, Fns, SymTab, MirFns, MirBlocks, MirInsts, OptNodes }
+    uses { State, Tokens, AstNodes, ListItems, Params, Methods, Fns, SymTab, MirFns, MirBlocks, MirInsts, OptNodes }
 {
     MirFns.clear();
     MirBlocks.clear();
     MirInsts.clear();
     OptNodes.clear();
+
+    // Pass 0: Cross-function MIR/AST inlining + constant parameter propagation + constant folding.
+    let nf = Fns.len();
+    let mut fn_inlined: Vec<u64> = [];
+    let mut fi: u64 = 0;
+    while fi < nf { fn_inlined.push(0); fi += 1; }
+    mir_inline_all(mut fn_inlined);
+
     let n_ast = AstNodes.len();
     let mut i: u64 = 0;
     while i < n_ast {
         let _o = OptNodes.insert(0, 0);
         i += 1;
     }
-    let nf = Fns.len();
-    let mut fi: u64 = 0;
+    fi = 0;
     while fi < nf {
         if Fns[fi].body != 0 && Fns[fi].generic_def != 1 {
-            mir_optimize_fn(fi);
+            mir_optimize_fn(fi, fn_inlined[fi]);
         }
         fi += 1;
     }
 }
 
 // ============================================================================
-// PART 3: LOOP-AWARE LIVE-INTERVAL LINEAR-SCAN REGISTER ALLOCATOR
+// PART 3: CHAITIN-BRIGGS INTERFERENCE GRAPH-COLORING & MOVE-COALESCING REGALLOC
 //
-// Assigns physical callee-saved registers (`reg_idx + 1` in `SymTab[first+s].last_use`)
-// using priority-ordered interval coloring:
-//   - Hottest inner-loop scalar variables always get hardware registers first.
-//   - Non-overlapping sequential local variables SHARE the same physical register!
-//   - Loop-carried variables automatically extend their live interval to `loop_end`.
-//   - Owned/resource slots and TCO parameter slots extend to `max_pos` for 100% drop/TCO safety.
+// Builds exact interference graph `adj[u]`, tracks call-crossing positions and
+// copy-affinity pairs (`let y = x` / `y = x`), runs Chaitin-Briggs simplification
+// (`deg < K`) + spill-cost priority stack + biased move-coalescing color selection:
+//   - ARM64: callee-saved `x19..x28` (10 GPRs) + `d8..d15` (8 FPRs)
+//   - x86_64: callee-saved `rbx, r12..r15` (5) + caller-saved `r8, r9` (2 extra
+//     zero-push/pop registers for strictly call-free non-param scalar variables!)
 // ============================================================================
+
+fn mir_popcnt64(x0: u64) -> u64 {
+    let mut x = x0;
+    let mut c: u64 = 0;
+    while x != 0 {
+        x &= x - 1;
+        c += 1;
+    }
+    c
+}
 
 fn mir_touch_slot(s: u64, is_def: bool, w: u64, pos: u64, mut def_p: Vec<u64>, mut end_p: Vec<u64>, mut weights: Vec<u64>) {
     if s >= def_p.len() { return; }
@@ -2030,18 +2730,26 @@ fn mir_touch_slot(s: u64, is_def: bool, w: u64, pos: u64, mut def_p: Vec<u64>, m
     }
 }
 
-fn mir_scan_list(head: u64, w: u64, depth: u64, fi: u64, mut cursor: Vec<u64>, mut def_p: Vec<u64>, mut end_p: Vec<u64>, mut weights: Vec<u64>)
-    uses { AstNodes, ListItems }
+fn mir_scan_list(
+    head: u64, w: u64, depth: u64, fi: u64,
+    mut cursor: Vec<u64>, mut def_p: Vec<u64>, mut end_p: Vec<u64>, mut weights: Vec<u64>,
+    mut call_pos: Vec<u64>, mut aff_a: Vec<u64>, mut aff_b: Vec<u64>
+)
+    uses { Types, AstNodes, ListItems, Params, Methods }
 {
     let mut cur = head;
     while cur != 0 {
-        mir_scan_node(ListItems[cur].node_id, w, depth, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(ListItems[cur].node_id, w, depth, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         cur = ListItems[cur].next;
     }
 }
 
-fn mir_scan_node(nid: u64, w: u64, depth: u64, fi: u64, mut cursor: Vec<u64>, mut def_p: Vec<u64>, mut end_p: Vec<u64>, mut weights: Vec<u64>)
-    uses { AstNodes, ListItems }
+fn mir_scan_node(
+    nid: u64, w: u64, depth: u64, fi: u64,
+    mut cursor: Vec<u64>, mut def_p: Vec<u64>, mut end_p: Vec<u64>, mut weights: Vec<u64>,
+    mut call_pos: Vec<u64>, mut aff_a: Vec<u64>, mut aff_b: Vec<u64>
+)
+    uses { Types, AstNodes, ListItems, Params, Methods }
 {
     if nid == 0 || depth > 96 { return; }
     cursor[0] += 1;
@@ -2053,45 +2761,84 @@ fn mir_scan_node(nid: u64, w: u64, depth: u64, fi: u64, mut cursor: Vec<u64>, mu
     }
     if k == 221 {
         mir_touch_slot(AstNodes[nid].e, false, w, p, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        call_pos.push(cursor[0]);
         return;
     }
-    if k == 3 || k == 33 || k == 277 {
-        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+    if k == 3 || k == 33 {
+        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        if AstNodes[nid].ty == 4 || (AstNodes[nid].b != 0 && AstNodes[AstNodes[nid].b].ty == 4) {
+            call_pos.push(cursor[0]);
+        }
         return;
     }
-    if k == 4 || k == 72 || k == 21 || k == 180 || k == 41 || k == 125 || k == 173 || k == 242 || k == 171 {
+    if k == 277 {
+        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        cursor[0] += 1;
+        mir_touch_slot(AstNodes[nid].e, true, w, cursor[0], mut def_p, mut end_p, mut weights);
+        let mut fcur = AstNodes[nid].f;
+        while fcur != 0 {
+            let s1 = ListItems[fcur].node_id;
+            if s1 != 0 {
+                mir_touch_slot(s1 - 1, true, w, cursor[0], mut def_p, mut end_p, mut weights);
+            }
+            fcur = ListItems[fcur].next;
+        }
+        return;
+    }
+    if k == 279 {
+        // `spawn { ... }`: `.b` is a linked list of `(slot, ty)` capture pairs (NOT AST node IDs!).
+        let mut ccur = AstNodes[nid].b;
+        while ccur != 0 {
+            mir_touch_slot(ListItems[ccur].node_id, false, w, p, mut def_p, mut end_p, mut weights);
+            ccur = ListItems[ccur].next;
+        }
+        call_pos.push(cursor[0]);
+        return;
+    }
+    if k == 281 {
+        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        call_pos.push(cursor[0]);
+        return;
+    }
+    if k == 4 || k == 72 || k == 21 || k == 180 || k == 41 || k == 125 || k == 173 || k == 242 || k == 171 || k == 282 {
         if k == 4 && AstNodes[nid].e == fi {
             cursor[1] = 1; // self-call present (TCO possible)
         }
         if k == 72 {
             mir_touch_slot(AstNodes[nid].e, false, w, p, mut def_p, mut end_p, mut weights);
         }
-        mir_scan_list(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_list(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        call_pos.push(cursor[0]);
         return;
     }
     if k == 122 {
-        mir_scan_list(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_list(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        call_pos.push(cursor[0]);
         return;
     }
-    if k == 6 || k == 32 || k == 12 || k == 15 || k == 17 || k == 24 || k == 126 || k == 151 || k == 172 || k == 175 || k == 190 || k == 191 || k == 192 || k == 195 || k == 200 || k == 214 || k == 215 || k == 244 || k == 250 {
-        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+    if k == 6 || k == 32 || k == 12 || k == 15 || k == 17 || k == 24 || k == 126 || k == 151 || k == 172 || k == 175 || k == 190 || k == 191 || k == 192 || k == 195 || k == 200 || k == 214 || k == 215 || k == 244 || k == 250 || k == 273 {
+        if k == 17 || k == 24 || k == 192 || k == 200 || k == 214 || k == 215 || k == 273 { call_pos.push(p); }
+        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        if k == 17 { call_pos.push(cursor[0]); }
         return;
     }
     if k == 252 {
         mir_touch_slot(AstNodes[nid].f, false, w, p, mut def_p, mut end_p, mut weights);
         mir_touch_slot(AstNodes[nid].e, true, w, p, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        call_pos.push(cursor[0]);
         return;
     }
     if k == 213 {
         if AstNodes[nid].c == 0 {
             mir_touch_slot(AstNodes[nid].e, false, w, p, mut def_p, mut end_p, mut weights);
         }
-        mir_scan_list(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_list(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        call_pos.push(cursor[0]);
         return;
     }
     if k == 7 || k == 100 || k == 112 || k == 181 || k == 253 || k == 254 {
@@ -2099,50 +2846,75 @@ fn mir_scan_node(nid: u64, w: u64, depth: u64, fi: u64, mut cursor: Vec<u64>, mu
             mir_touch_slot(AstNodes[nid].f, false, w, p, mut def_p, mut end_p, mut weights);
         }
         if k == 181 {
-            mir_scan_node(AstNodes[nid].d, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+            mir_scan_node(AstNodes[nid].d, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         }
-        mir_scan_list(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_list(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        // Only treat inline Vec len/get/set as call-free; all other methods may clobber caller-saved regs!
+        let mut is_inline_vec = false;
+        if (k == 7 && AstNodes[nid].d == 2) || k == 100 {
+            let sym = Methods[AstNodes[nid].e].symbol;
+            if same_text(sym, "axiom_vec_len") || same_text(sym, "axiom_vec_u8_len")
+                || same_text(sym, "axiom_vec_get") || same_text(sym, "axiom_vec_u8_get")
+                || same_text(sym, "axiom_vec_set") || same_text(sym, "axiom_vec_u8_set")
+            {
+                is_inline_vec = true;
+            }
+        }
+        if !is_inline_vec {
+            call_pos.push(cursor[0]);
+        }
         return;
     }
     if k == 8 {
-        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         return;
     }
     if k == 10 || k == 11 {
-        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        let rhs = AstNodes[nid].c;
+        mir_scan_node(rhs, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        if k == 11 && AstNodes[nid].a != 0 && AstNodes[AstNodes[nid].a].kind == 43 {
+            mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        }
         cursor[0] += 1;
-        mir_touch_slot(AstNodes[nid].e, k == 10, w, cursor[0], mut def_p, mut end_p, mut weights);
+        let dst_s = AstNodes[nid].e;
+        if k == 11 && is_owner(AstNodes[rhs].ty) {
+            call_pos.push(cursor[0]);
+        }
+        mir_touch_slot(dst_s, k == 10, w, cursor[0], mut def_p, mut end_p, mut weights);
+        if AstNodes[rhs].kind == 2 && dst_s != AstNodes[rhs].e && aff_a.len() < 64 {
+            aff_a.push(dst_s);
+            aff_b.push(AstNodes[rhs].e);
+        }
         return;
     }
     if k == 13 || k == 25 || k == 152 {
-        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         if k == 152 {
             mir_touch_slot(AstNodes[nid].e, true, w, cursor[0], mut def_p, mut end_p, mut weights);
         }
-        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         return;
     }
     if k == 193 || k == 243 {
-        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         if AstNodes[nid].b != 0 {
             mir_touch_slot(AstNodes[AstNodes[nid].b].e, true, w, cursor[0], mut def_p, mut end_p, mut weights);
-            mir_scan_node(AstNodes[AstNodes[nid].b].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+            mir_scan_node(AstNodes[AstNodes[nid].b].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         }
         if AstNodes[nid].c != 0 {
             mir_touch_slot(AstNodes[AstNodes[nid].c].e, true, w, cursor[0], mut def_p, mut end_p, mut weights);
-            mir_scan_node(AstNodes[AstNodes[nid].c].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+            mir_scan_node(AstNodes[AstNodes[nid].c].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         }
         return;
     }
     if k == 14 {
         let loop_start = p;
         let nw = if w < 4096 { w * 8 } else { 4096 };
-        mir_scan_node(AstNodes[nid].a, nw, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].b, nw, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(AstNodes[nid].a, nw, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        mir_scan_node(AstNodes[nid].b, nw, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         let loop_end = cursor[0] + 1;
         cursor[0] = loop_end;
-        // Extend any slot defined before the loop and referenced inside it to `loop_end`.
         let ns = def_p.len();
         let mut s: u64 = 0;
         while s < ns {
@@ -2155,13 +2927,12 @@ fn mir_scan_node(nid: u64, w: u64, depth: u64, fi: u64, mut cursor: Vec<u64>, mu
     }
     if k == 270 {
         let nw = if w < 4096 { w * 8 } else { 4096 };
-        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
-        // Codegen writes induction slot `e` before evaluating end bound `c`!
+        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         let loop_start = cursor[0] + 1;
         cursor[0] = loop_start;
         mir_touch_slot(AstNodes[nid].e, true, nw, loop_start, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].b, nw, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        mir_scan_node(AstNodes[nid].b, nw, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         let loop_end = cursor[0] + 1;
         cursor[0] = loop_end;
         mir_touch_slot(AstNodes[nid].e, false, nw, loop_end, mut def_p, mut end_p, mut weights);
@@ -2176,44 +2947,45 @@ fn mir_scan_node(nid: u64, w: u64, depth: u64, fi: u64, mut cursor: Vec<u64>, mu
         return;
     }
     if k == 16 {
-        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        mir_scan_node(AstNodes[nid].c, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        call_pos.push(cursor[0]);
         return;
     }
     if k == 20 {
-        mir_scan_list(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_list(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         return;
     }
     if k == 22 || k == 113 {
         mir_touch_slot(AstNodes[nid].e, false, w, p, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         return;
     }
     if k == 42 || k == 240 {
-        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        if k == 240 { call_pos.push(cursor[0]); }
         return;
     }
     if k == 210 {
-        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         let mut arm = AstNodes[nid].b;
         while arm != 0 {
             let aid = ListItems[arm].node_id;
             mir_touch_slot(AstNodes[aid].e, true, w, cursor[0], mut def_p, mut end_p, mut weights);
-            mir_scan_node(AstNodes[aid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+            mir_scan_node(AstNodes[aid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
             arm = ListItems[arm].next;
         }
         return;
     }
     if k == 110 || k == 111 {
-        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
-        // Codegen writes binder slot `e` before evaluating upper bound `b`!
+        mir_scan_node(AstNodes[nid].a, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         let loop_start = cursor[0] + 1;
         cursor[0] = loop_start;
         let nw = if w < 4096 { w * 8 } else { 4096 };
         mir_touch_slot(AstNodes[nid].e, true, nw, loop_start, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
-        mir_scan_node(AstNodes[nid].c, nw, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights);
+        mir_scan_node(AstNodes[nid].b, w, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+        mir_scan_node(AstNodes[nid].c, nw, depth + 1, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
         let loop_end = cursor[0] + 1;
         cursor[0] = loop_end;
         mir_touch_slot(AstNodes[nid].e, false, nw, loop_end, mut def_p, mut end_p, mut weights);
@@ -2229,7 +3001,7 @@ fn mir_scan_node(nid: u64, w: u64, depth: u64, fi: u64, mut cursor: Vec<u64>, mu
 }
 
 pub fn mir_assign_regs_linear_scan(fi: u64, max_regs: u64, separate_f64: bool)
-    uses { AstNodes, ListItems, Params, Fns, SymTab }
+    uses { Types, AstNodes, ListItems, Params, Methods, Fns, SymTab }
 {
     let n = Fns[fi].slots;
     let first = Fns[fi].first_sym;
@@ -2238,6 +3010,7 @@ pub fn mir_assign_regs_linear_scan(fi: u64, max_regs: u64, separate_f64: bool)
     let mut end_p: Vec<u64> = [];
     let mut weights: Vec<u64> = [];
     let mut eligible: Vec<u64> = [];
+    let mut has_indirect = false;
     let mut s: u64 = 0;
     while s < n {
         SymTab[first + s].last_use = 0;
@@ -2245,7 +3018,9 @@ pub fn mir_assign_regs_linear_scan(fi: u64, max_regs: u64, separate_f64: bool)
         end_p.push(if s < pc { 1 } else { 0 });
         weights.push(if s < pc { 1 } else { 0 });
         let ty = mir_unwrap_state(SymTab[first + s].ty);
-        let mut ok = mir_type_words(ty) == 1 && !is_struct_type(ty);
+        let w = mir_type_words(ty);
+        if w > 1 || is_struct_type(ty) { has_indirect = true; }
+        let mut ok = w == 1 && !is_struct_type(ty);
         if separate_f64 && ty == 6 {
             ok = false;
         }
@@ -2258,15 +3033,14 @@ pub fn mir_assign_regs_linear_scan(fi: u64, max_regs: u64, separate_f64: bool)
     if n == 0 { return; }
 
     let mut cursor: Vec<u64> = [1, 0];
-    mir_scan_list(Fns[fi].req_head, 1, 0, fi, mut cursor, mut def_p, mut end_p, mut weights);
-    mir_scan_node(Fns[fi].body, 1, 0, fi, mut cursor, mut def_p, mut end_p, mut weights);
+    let mut call_pos: Vec<u64> = [];
+    let mut aff_a: Vec<u64> = [];
+    let mut aff_b: Vec<u64> = [];
+    mir_scan_list(Fns[fi].req_head, 1, 0, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
+    mir_scan_node(Fns[fi].body, 1, 0, fi, mut cursor, mut def_p, mut end_p, mut weights, mut call_pos, mut aff_a, mut aff_b);
     let max_pos = cursor[0] + 2;
     let has_self_call = cursor[1] != 0;
 
-    // Conservative live-range extensions for 100% soundness:
-    //   - Owned/resource locals stay live until `max_pos` so block cleanup never reads a reused reg.
-    //   - Parameters stay live until `max_pos` if the function can self-tail-call.
-    //   - Unreferenced slots get a full range so they never accidentally share with live slots.
     s = 0;
     while s < n {
         let ty = SymTab[first + s].ty;
@@ -2280,21 +3054,183 @@ pub fn mir_assign_regs_linear_scan(fi: u64, max_regs: u64, separate_f64: bool)
         s += 1;
     }
 
-    // Track assigned intervals `(iv_reg, iv_start, iv_end)` for conflict-free register sharing.
-    let mut iv_reg: Vec<u64> = [];
-    let mut iv_start: Vec<u64> = [];
-    let mut iv_end: Vec<u64> = [];
+    // Per-slot register ceiling: on x86_64 (`!separate_f64 && max_regs == 7`), slots crossing
+    // a call, params, or functions with indirect struct memcpy restrict to callee-saved `0..4`
+    // (`rbx, r12..r15`), while call-free local scalars may ALSO use caller-saved `5..6` (`r8, r9`)!
+    let callee_lim: u64 = if !separate_f64 && max_regs > 5 { 5 } else { max_regs };
+    let mut slot_lim: Vec<u64> = [];
+    let ncalls = call_pos.len();
+    s = 0;
+    while s < n {
+        let mut lim = max_regs;
+        if callee_lim < max_regs {
+            if has_indirect || s < pc {
+                lim = callee_lim;
+            } else {
+                let ds = def_p[s];
+                let es = end_p[s];
+                let mut ci: u64 = 0;
+                while ci < ncalls {
+                    let cp = call_pos[ci];
+                    if cp >= ds && cp <= es {
+                        lim = callee_lim;
+                        break;
+                    }
+                    ci += 1;
+                }
+            }
+        }
+        slot_lim.push(lim);
+        s += 1;
+    }
+
     let mut start_reg: u64 = 0;
     if Fns[fi].receiver == 2 {
         SymTab[first].last_use = 1;
-        iv_reg.push(0);
-        iv_start.push(0);
-        iv_end.push(max_pos);
         start_reg = 1;
     }
 
-    // Priority-ordered interval coloring: pick highest-weight remaining slot, assign lowest
-    // physical register `r in start_reg..max_regs-1` whose intervals are strictly disjoint!
+    // Chaitin-Briggs Interference Graph Coloring + Biased Move Coalescing for `n <= 64`!
+    if n <= 64 {
+        let mut adj: Vec<u64> = [];
+        let mut active: Vec<u64> = [];
+        s = 0;
+        while s < n {
+            adj.push(0);
+            active.push(eligible[s]);
+            s += 1;
+        }
+        // Build exact undirected 64-bit bitmask interference graph.
+        let mut u: u64 = 0;
+        while u < n {
+            if eligible[u] != 0 {
+                let du = def_p[u];
+                let eu = end_p[u];
+                let mut v = u + 1;
+                while v < n {
+                    if eligible[v] != 0 && !(eu < def_p[v] || end_p[v] < du) {
+                        adj[u] |= 1 << v;
+                        adj[v] |= 1 << u;
+                    }
+                    v += 1;
+                }
+            }
+            u += 1;
+        }
+
+        // Simplify phase: repeatedly push any node with `deg < K` onto stack; if none,
+        // push minimum spill-cost node `weight / (deg + 1)` so hottest variables color FIRST!
+        let mut stack: Vec<u64> = [];
+        let mut cur_adj = adj.clone();
+        while true {
+            let mut pick = n;
+            // First try Chaitin simplify (`deg < avail_k`)
+            u = 0;
+            while u < n {
+                if active[u] != 0 {
+                    let avail = if slot_lim[u] > start_reg { slot_lim[u] - start_reg } else { 0 };
+                    if mir_popcnt64(cur_adj[u]) < avail {
+                        pick = u;
+                        break;
+                    }
+                }
+                u += 1;
+            }
+            // Potential spill: pick node with LOWEST spill-priority `(weight + 1) * 16 / (deg + 1)`
+            if pick >= n {
+                let mut worst_score: u64 = 0 -% 1;
+                u = 0;
+                while u < n {
+                    if active[u] != 0 {
+                        let deg = mir_popcnt64(cur_adj[u]);
+                        let sc = (weights[u] + 1) * 16 / (deg + 1);
+                        if sc < worst_score {
+                            worst_score = sc;
+                            pick = u;
+                        }
+                    }
+                    u += 1;
+                }
+            }
+            if pick >= n { break; }
+            active[pick] = 0;
+            stack.push(pick);
+            let mut nb = cur_adj[pick];
+            let bit = 1 << pick;
+            let mut vi: u64 = 0;
+            while nb != 0 {
+                if (nb & 1) != 0 {
+                    cur_adj[vi] &= bit ^ (0 -% 1);
+                }
+                nb >>= 1;
+                vi += 1;
+            }
+            cur_adj[pick] = 0;
+        }
+
+        // Select phase: pop in reverse order (hottest / highest-priority first!) with biased move coalescing.
+        let mut sp = stack.len();
+        let naff = aff_a.len();
+        while sp > 0 {
+            sp -= 1;
+            let node = stack[sp];
+            let mut used_mask: u64 = 0;
+            let mut nb = adj[node];
+            let mut vi: u64 = 0;
+            while nb != 0 {
+                if (nb & 1) != 0 {
+                    let c1 = SymTab[first + vi].last_use;
+                    if c1 != 0 { used_mask |= 1 << (c1 - 1); }
+                }
+                nb >>= 1;
+                vi += 1;
+            }
+            let lim = slot_lim[node];
+            let mut chosen = lim;
+            // Biased coalescing: prefer the color of any already-colored non-interfering copy partner!
+            let mut ai: u64 = 0;
+            while ai < naff {
+                let mut partner = n;
+                if aff_a[ai] == node { partner = aff_b[ai]; }
+                else if aff_b[ai] == node { partner = aff_a[ai]; }
+                if partner < n {
+                    let pc1 = SymTab[first + partner].last_use;
+                    if pc1 != 0 {
+                        let cr = pc1 - 1;
+                        if cr >= start_reg && cr < lim && (used_mask & (1 << cr)) == 0 {
+                            chosen = cr;
+                            break;
+                        }
+                    }
+                }
+                ai += 1;
+            }
+            if chosen >= lim {
+                let mut r = start_reg;
+                while r < lim {
+                    if (used_mask & (1 << r)) == 0 {
+                        chosen = r;
+                        break;
+                    }
+                    r += 1;
+                }
+            }
+            if chosen < lim {
+                SymTab[first + node].last_use = chosen + 1;
+            }
+        }
+        return;
+    }
+
+    // Fallback for huge functions (`n > 64`): priority-ordered interval coloring.
+    let mut iv_reg: Vec<u64> = [];
+    let mut iv_start: Vec<u64> = [];
+    let mut iv_end: Vec<u64> = [];
+    if Fns[fi].receiver == 2 {
+        iv_reg.push(0);
+        iv_start.push(0);
+        iv_end.push(max_pos);
+    }
     let mut done: u64 = 0;
     while done < n {
         let mut best_s = n;
@@ -2303,30 +3239,25 @@ pub fn mir_assign_regs_linear_scan(fi: u64, max_regs: u64, separate_f64: bool)
         while s < n {
             if eligible[s] != 0 {
                 let sw = weights[s] + 1;
-                if sw > best_w {
-                    best_w = sw;
-                    best_s = s;
-                }
+                if sw > best_w { best_w = sw; best_s = s; }
             }
             s += 1;
         }
         if best_s >= n { break; }
         eligible[best_s] = 0;
         done += 1;
-
         let ds = def_p[best_s];
         let es = end_p[best_s];
+        let lim = slot_lim[best_s];
         let mut r = start_reg;
-        while r < max_regs {
+        while r < lim {
             let mut clash = false;
             let niv = iv_reg.len();
             let mut k: u64 = 0;
             while k < niv {
-                if iv_reg[k] == r {
-                    if !(iv_end[k] < ds || es < iv_start[k]) {
-                        clash = true;
-                        break;
-                    }
+                if iv_reg[k] == r && !(iv_end[k] < ds || es < iv_start[k]) {
+                    clash = true;
+                    break;
                 }
                 k += 1;
             }
@@ -2361,31 +3292,40 @@ fn mir_op_name(op: u64) -> str {
     if op == 12 { return "ret"; }
     if op == 13 { return "tbl_read"; }
     if op == 14 { return "tbl_write"; }
+    if op == 15 { return "phi"; }
     "nop"
 }
 
 pub fn mir_dump_report(as_json: bool) -> str
-    uses { State, Tokens, Fns, MirFns, MirInsts }
+    uses { State, Tokens, Fns, MirFns, MirBlocks, MirInsts }
 {
     let mut sb = StrBuf.with_capacity(4096);
     let nf = MirFns.len();
+    let mut tot_blks: u64 = 0;
     let mut tot_insts: u64 = 0;
     let mut tot_bce: u64 = 0;
     let mut tot_ovf: u64 = 0;
     let mut tot_div: u64 = 0;
+    let mut tot_inl: u64 = 0;
     let mut i: u64 = 0;
     while i < nf {
+        tot_blks += MirFns[i].blk_count;
         tot_insts += MirFns[i].inst_count;
         tot_bce += MirFns[i].bce_elided;
         tot_ovf += MirFns[i].ovf_elided;
         tot_div += MirFns[i].div_elided;
+        tot_inl += MirFns[i].inlined_calls;
         i += 1;
     }
     if as_json {
         sb.push_str("{\"mir_fns\":");
         sb.push_u64(nf);
+        sb.push_str(",\"mir_blocks\":");
+        sb.push_u64(tot_blks);
         sb.push_str(",\"mir_insts\":");
         sb.push_u64(tot_insts);
+        sb.push_str(",\"inlined_calls\":");
+        sb.push_u64(tot_inl);
         sb.push_str(",\"bce_elided\":");
         sb.push_u64(tot_bce);
         sb.push_str(",\"ovf_elided\":");
@@ -2404,8 +3344,12 @@ pub fn mir_dump_report(as_json: bool) -> str
             } else {
                 sb.push_str("anon");
             }
-            sb.push_str("\",\"insts\":");
+            sb.push_str("\",\"blocks\":");
+            sb.push_u64(MirFns[i].blk_count);
+            sb.push_str(",\"insts\":");
             sb.push_u64(MirFns[i].inst_count);
+            sb.push_str(",\"inlined_calls\":");
+            sb.push_u64(MirFns[i].inlined_calls);
             sb.push_str(",\"bce_elided\":");
             sb.push_u64(MirFns[i].bce_elided);
             sb.push_str(",\"ovf_elided\":");
@@ -2418,10 +3362,14 @@ pub fn mir_dump_report(as_json: bool) -> str
         sb.push_str("]}\n");
         return sb.as_str();
     }
-    sb.push_str("; Axiom Flat-Table Typed SSA MIR | fns=");
+    sb.push_str("; Axiom Multi-Block Typed SSA MIR | fns=");
     sb.push_u64(nf);
+    sb.push_str(" blocks=");
+    sb.push_u64(tot_blks);
     sb.push_str(" insts=");
     sb.push_u64(tot_insts);
+    sb.push_str(" inlined=");
+    sb.push_u64(tot_inl);
     sb.push_str(" bce_elided=");
     sb.push_u64(tot_bce);
     sb.push_str(" ovf_elided=");
@@ -2439,37 +3387,59 @@ pub fn mir_dump_report(as_json: bool) -> str
         } else {
             sb.push_str("anon");
         }
-        sb.push_str(" ; bce=");
+        sb.push_str(" ; blocks=");
+        sb.push_u64(MirFns[i].blk_count);
+        sb.push_str(" inlined=");
+        sb.push_u64(MirFns[i].inlined_calls);
+        sb.push_str(" bce=");
         sb.push_u64(MirFns[i].bce_elided);
         sb.push_str(" ovf=");
         sb.push_u64(MirFns[i].ovf_elided);
         sb.push_str(" div=");
         sb.push_u64(MirFns[i].div_elided);
         sb.push_str(" {\n");
-        let start = MirFns[i].first_inst;
-        let end = start + MirFns[i].inst_count;
-        let mut ii = start;
-        while ii < end {
-            sb.push_str("  %");
-            sb.push_u64(ii + 1);
-            sb.push_str(" = ");
-            sb.push_str(mir_op_name(MirInsts[ii].op));
-            sb.push_byte(32);
-            sb.push_u64(MirInsts[ii].a);
-            if MirInsts[ii].b != 0 || MirInsts[ii].c != 0 {
-                sb.push_str(", ");
-                sb.push_u64(MirInsts[ii].b);
+        let bstart = MirFns[i].first_blk;
+        let bend = bstart + MirFns[i].blk_count;
+        let mut bi = bstart;
+        while bi < bend {
+            sb.push_str("  bb");
+            sb.push_u64(bi - bstart);
+            sb.push_byte(58);
+            if MirBlocks[bi].succ_a != 0 {
+                sb.push_str(" ; -> bb");
+                sb.push_u64((MirBlocks[bi].succ_a - 1) - bstart);
+                if MirBlocks[bi].succ_b != 0 {
+                    sb.push_str(", bb");
+                    sb.push_u64((MirBlocks[bi].succ_b - 1) - bstart);
+                }
             }
-            if MirInsts[ii].c != 0 {
-                sb.push_str(", ");
-                sb.push_u64(MirInsts[ii].c);
-            }
-            let fl = MirInsts[ii].flags;
-            if (fl & 1) != 0 { sb.push_str(" [NO_BOUNDS]"); }
-            if (fl & 2) != 0 { sb.push_str(" [NO_DIV0]"); }
-            if (fl & 4) != 0 { sb.push_str(" [NO_OVF]"); }
             sb.push_byte(10);
-            ii += 1;
+            let istart = MirBlocks[bi].first_inst;
+            let iend = istart + MirBlocks[bi].inst_count;
+            let mut ii = istart;
+            while ii < iend {
+                sb.push_str("    %");
+                sb.push_u64(ii + 1);
+                sb.push_str(" = ");
+                sb.push_str(mir_op_name(MirInsts[ii].op));
+                sb.push_byte(32);
+                sb.push_u64(MirInsts[ii].a);
+                if MirInsts[ii].b != 0 || MirInsts[ii].c != 0 {
+                    sb.push_str(", ");
+                    sb.push_u64(MirInsts[ii].b);
+                }
+                if MirInsts[ii].c != 0 {
+                    sb.push_str(", ");
+                    sb.push_u64(MirInsts[ii].c);
+                }
+                let fl = MirInsts[ii].flags;
+                if (fl & 1) != 0 { sb.push_str(" [NO_BOUNDS]"); }
+                if (fl & 2) != 0 { sb.push_str(" [NO_DIV0]"); }
+                if (fl & 4) != 0 { sb.push_str(" [NO_OVF]"); }
+                sb.push_byte(10);
+                ii += 1;
+            }
+            bi += 1;
         }
         sb.push_str("}\n");
         i += 1;

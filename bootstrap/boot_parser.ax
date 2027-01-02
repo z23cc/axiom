@@ -3011,7 +3011,7 @@ fn parse_value_type(self_ty: u64) -> u64
 fn parse_param_type(self_ty: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Io, Out, Console }
 {
-    if self_ty == 0 && eat(2) {
+    if (self_ty == 0 || is_struct_type(self_ty)) && eat(2) {
         let signature = "a pure callback of type fn(u64) -> u64";
         let _lp = expect(30, signature);
         let arg = expect(20, signature);

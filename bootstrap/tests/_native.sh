@@ -7,6 +7,7 @@ case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)
         AX_OBJ_MODE="--obj-arm64"
         AX_ASM_MODE="--asm-arm64"
+        AX_EXE_MODE="--exe-arm64"
         AX_RT_MODE="--rt-obj-arm64"
         AX_SYM_PFX="_"
         AX_HOST_OS="Darwin"
@@ -14,6 +15,7 @@ case "$(uname -s)-$(uname -m)" in
     Linux-x86_64)
         AX_OBJ_MODE="--obj-x86_64"
         AX_ASM_MODE="--asm-x86_64"
+        AX_EXE_MODE="--exe-x86_64"
         AX_RT_MODE="--rt-obj-x86_64"
         AX_SYM_PFX=""
         AX_HOST_OS="Linux"
@@ -21,6 +23,7 @@ case "$(uname -s)-$(uname -m)" in
     Linux-aarch64|Linux-arm64)
         AX_OBJ_MODE="--asm-linux-arm64"
         AX_ASM_MODE="--asm-linux-arm64"
+        AX_EXE_MODE="--exe-linux-arm64"
         AX_RT_MODE="--rt-asm-linux-arm64"
         AX_SYM_PFX=""
         AX_HOST_OS="Linux-arm64"

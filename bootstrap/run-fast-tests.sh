@@ -41,7 +41,7 @@ SUITES = [
     "ledger-proof", "str-methods", "text", "elements", "moves", "str-records",
     "enum-result", "visibility", "inherent", "json-value", "frontend", "vecmove",
     "ffi", "billing", "containers", "loops", "proof-mix", "echo", "resp", "names",
-    "old-syntax", "ownership",
+    "old-syntax", "ownership", "threads", "hw_crypto", "mir_opt",
 ]
 
 t0 = time.perf_counter()
