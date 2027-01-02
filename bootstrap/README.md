@@ -1,20 +1,22 @@
-# Build the Axiom self-hosting compiler from pure assembly (Zero Rust)
+# Build the Axiom self-hosting compiler from pure assembly (Zero Rust, Zero LLVM, Zero C Runtime)
 
 Run `sh bootstrap/rebuild-asm.sh` (or `sh bootstrap/rebuild-asm.sh --fast` for a ~3s
-3-stage fixed-point build) from the repository root on macOS arm64 or Linux x86_64.
-Install `cc` (Clang/GCC), a system linker, C headers and Z3. No Rust, Cargo, LLVM IR
-seed, or network access is required.
+3-stage bit-for-bit executable fixed-point build) from the repository root on macOS arm64
+or Linux x86_64. `--fast` needs only `cc` to assemble Stage 0 (zero C files, zero Z3,
+zero Rust, zero LLVM); full `bootstrap/check.sh` also uses `z3` for quantified/multi-var
+verification suites.
 
 The script verifies the SHA-256 digests of the pure-assembly Stage-0 seeds
 (`bootstrap/seed/axiomc-darwin-arm64.s` and `bootstrap/seed/axiomc-linux-x86_64.s`),
-assembles Stage 0 with `cc`, then compiles the 23-module compiler through Stage 1,
-Stage 2, and Stage 3 purely via Axiom's in-memory native `.o` backends (`--obj-arm64`
-/ `--obj-x86_64`). Stage 2 and Stage 3 object files must be bit-for-bit identical.
+assembles Stage 0 with `cc` (with **zero `.c` files**), then runs Stage 1, Stage 2,
+Stage 3, and `--verify-only` in an **empty `PATH` (`PATH="/nonexistent"`)** purely via
+Axiom's direct executable emitters (`--exe-arm64` / `--exe-x86_64`), pure-Axiom runtime
+(`boot_rt.ax`), and built-in SMT solver (`boot_smt.ax`). Stage 2 and Stage 3 executables
+must be bit-for-bit identical (`cmp second third`).
 
-The rebuilt compiler runs `--verify-only` on its own source and (without `--fast`)
-executes all 65+ compiler suites in `bootstrap/check.sh`. A successful rebuild
-publishes the standalone native binary at `target/bootstrap/axiomc-native` (and
-`target/bootstrap/axiomc`), invoked via `./axiom` or `./bootstrap/axiomc`.
+The rebuilt compiler publishes the standalone ~825 KB native binary at
+`target/bootstrap/axiomc-native` (and `target/bootstrap/axiomc`), invoked via `./axiom`
+or `./bootstrap/axiomc`.
 
 ```sh
 sh bootstrap/rebuild-asm.sh --fast
@@ -22,10 +24,10 @@ sh bootstrap/rebuild-asm.sh --fast
 sh bootstrap/check.sh "$PWD/target/bootstrap/axiomc-native"
 ```
 
-### Native Self-Hosting Backends (`--obj-arm64`, `--obj-x86_64`) — Zero Rust, Zero LLVM, Zero `as`
+### Pure Self-Hosting Architecture (`boot_rt.ax`, `boot_smt.ax`, `--exe-arm64`, `--exe-x86_64`)
 
-The self-hosting compiler (`axiomc_self.ax`, 23 modules, 1,137 functions) compiles
-the full LLVM subset—including **100% (14/14) of the standard library**
+The self-hosting compiler (`axiomc_self.ax`, 24 modules, 1,218 functions) compiles
+itself and the full language—including **100% (14/14) of the standard library**
 (`std_bytes`, `std_codec`, `std_collections`, `std_compact`, `std_ffi`, `std_gguf`,
 `std_http`, `std_json`, `std_json_value`, `std_kv`, `std_math` with all 18 pure
 contract functions Z3-proven, `std_result`, `std_tokenizer`, `std_tuple`),
@@ -37,28 +39,32 @@ contract functions Z3-proven, `std_result`, `std_tokenizer`, `std_tuple`),
 **owned-container struct moves/borrows**, **hardened zero-LLVM aggregate ABI**,
 **capturing & callback closures**, **real OS multi-threaded `Channel<T>` / `spawn` / `Task.join_all()`**,
 **typed holes (`?name`)**, and **algebraic `effect` / `handle ... with ...`**—directly
-into relocatable object files on **both** Apple Silicon and Linux x86_64 with
-**zero Rust, zero LLVM, and zero `/usr/bin/as`** on Stage-2 and Stage-3:
+into standalone executables (`--exe-arm64` / `--exe-x86_64`) or relocatable object
+files (`--obj-arm64` / `--obj-x86_64`) on **both** Apple Silicon and Linux x86_64 with
+**zero Rust, zero LLVM, zero C runtime linked into the compiler, zero `cc`/`as`/`ld`,
+and zero external `z3`** on Stage 1–3:
 
-- **Apple Silicon (`Darwin-arm64`) — `--obj-arm64` (`boot_arm64_obj.ax`)**:
-  Pure-Axiom two-pass in-memory AArch64 assembler (with **callee-saved FP register
-  residency `d8..d15`**, direct FP expression evaluation with zero GPR↔FPR
-  round-trips, 8-bit `fmov dD, #imm` immediates, inline `f64` param aliasing reaching
-  **`1.07×` of `clang -O2`** on 10M `f64` compute), tiny pure-leaf function inlining,
-  streaming machine-code peephole optimizer, and Mach-O `MH_OBJECT` (`.o`) writer.
-  Compiles the full 1,137-function compiler in **`~335 ms`** cold (with Z3 proofs,
-  165K instructions -> 1.36 MB `.o`) or **`~28 ms`** warm via the SHA-256
-  content-addressed cache (`boot_cache.ax`), converging bit-for-bit
-  (`stage2.o == stage3.o`).
-- **Linux x86_64 (`Linux-x86_64`) — `--obj-x86_64` (`boot_x86_64_obj.ax`)**:
-  Pure-Axiom two-pass in-memory System V AMD64 assembler (with native SSE2
-  `movq`/`addsd`/`subsd`/`mulsd`/`divsd`/`ucomisd`/`cvtsi2sd`, direct scalar
-  register call arguments, and redundant `mov r, r` peephole elimination) and
-  ELF64 `ET_REL` (`.o`) writer (`.text`, `.rodata`, `.bss`, `.note.GNU-stack`,
-  `.rela.text`, `.symtab`). Verified instruction-for-instruction and
-  relocation-for-relocation against Clang (`--target=x86_64-unknown-linux-gnu`)
-  and live-executed under Rosetta 2 to a bit-for-bit x86_64 self-hosting fixed
-  point.
+- **Pure-Axiom Runtime (`boot_rt.ax`) + Minimal Portable Shim (`runtime/ax_sys_shim.c`)**:
+  All 80 compiler runtime primitives—direct kernel `mmap` chunk allocator, O(1) length-headed
+  strings, `Vec<u64>`, `Vec<u8>`, `Map<u64, u64>`, `Map<str, u64>`, `StrBuf`, `Out`,
+  FIPS 180-4 SHA-256, Apple Silicon Mach-O ad-hoc CodeDirectory signing, decimal-to-IEEE-754
+  `f64` parsing, buffered stdout, directory traversal, `realpath`, `fork`/`execve`/`wait4`,
+  and Z3 fallback pipes—are written in 100% pure Axiom using `RawMem` intrinsics (`svc #0x80`
+  on Darwin arm64 / `syscall` on Linux x86_64). A minimal ~110-line portable C POSIX shim
+  (`runtime/ax_sys_shim.c`) is also provided for C-hosted ports.
+- **Built-in Pure-Axiom SMT Solver (`boot_smt.ax`)**:
+  Sound and complete decision procedure for quantifier-free Boolean + 1-variable linear
+  integer arithmetic with exact 128-bit signed arithmetic and inline `define-fun` expansion.
+  Proves all 8 compiler contracts in < 1 ms with zero external `z3` process, falling back
+  seamlessly to external `z3` for quantified, array, or multi-variable obligations.
+- **Apple Silicon (`Darwin-arm64`) — `--exe-arm64` & `--obj-arm64` (`boot_arm64_obj.ax`)**:
+  Pure-Axiom two-pass in-memory AArch64 assembler, streaming machine-code peephole
+  optimizer, and both Mach-O `MH_EXECUTE` (ad-hoc SHA-256 signed, ~825 KB standalone
+  compiler binary) and `MH_OBJECT` (`.o`) emitters.
+- **Linux x86_64 (`Linux-x86_64`) — `--exe-x86_64` & `--obj-x86_64` (`boot_x86_64_obj.ax`)**:
+  Pure-Axiom two-pass in-memory System V AMD64 assembler (with native SSE2 `f64`) and
+  both static `ET_EXEC` ELF64 (~1.07 MB zero-libc static executable) and `ET_REL` (`.o`)
+  emitters.
 - **Native Test Runner (`--test-obj-arm64` / `--test-obj-x86_64`)**:
   Compiles and runs every `test "..." { ... }` block natively with per-test
   table isolation.

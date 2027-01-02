@@ -1,16 +1,18 @@
 #!/bin/sh
 # Rebuild the Axiom self-hosting compiler cleanly from the checked-in pure assembly
-# seed, compiler sources, C runtime, Z3, and the system linker:
+# seed with ZERO external compiler, linker, C runtime, or SMT solver at Stage 1-3:
 #   - ZERO Rust
-#   - ZERO LLVM IR (even at Stage 0!)
-#   - ZERO `/usr/bin/as` on Stage-1 / Stage-2 / Stage-3 via `--obj-arm64` / `--obj-x86_64`
+#   - ZERO LLVM IR / ZERO Clang
+#   - ZERO C runtime files linked into the compiler (100% pure-Axiom `boot_rt.ax`!)
+#   - ZERO `cc` / ZERO `as` / ZERO `ld` at Stage 1 -> Stage 2 -> Stage 3 (`--exe-arm64` / `--exe-x86_64`)
+#   - ZERO external `z3` at Stage 1 -> Stage 2 -> Stage 3 (pure-Axiom `boot_smt.ax`!)
 #
 # Supported hosts:
-#   - Darwin-arm64 (Apple Silicon): bootstrap/seed/axiomc-darwin-arm64.s + `--obj-arm64`
-#   - Linux-x86_64:                 bootstrap/seed/axiomc-linux-x86_64.s + `--obj-x86_64`
+#   - Darwin-arm64 (Apple Silicon): bootstrap/seed/axiomc-darwin-arm64.s + `--exe-arm64`
+#   - Linux-x86_64:                 bootstrap/seed/axiomc-linux-x86_64.s + `--exe-x86_64`
 #
-# Pass `--fast` to verify the full 3-stage bit-for-bit fixed point + `--verify-only`
-# + `numbers.awk` without running the full 65+ suite `bootstrap/check.sh`.
+# Pass `--fast` to verify the full 3-stage bit-for-bit executable fixed point (`second == third`)
+# + `--verify-only` (in an empty PATH!) + `numbers.awk` without running `bootstrap/check.sh`.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -23,19 +25,23 @@ host="$(uname -s)-$(uname -m)"
 case "$host" in
     Darwin-arm64)
         seed="bootstrap/seed/axiomc-darwin-arm64.s"
-        mode="--obj-arm64"
-        need_tools="z3 cc"
+        exe_mode="--exe-arm64"
         ;;
     Linux-x86_64)
         seed="bootstrap/seed/axiomc-linux-x86_64.s"
-        mode="--obj-x86_64"
-        need_tools="z3 cc"
+        exe_mode="--exe-x86_64"
         ;;
     *)
-        echo "Supported hosts: Darwin-arm64 (--obj-arm64) and Linux-x86_64 (--obj-x86_64); got $host" >&2
+        echo "Supported hosts: Darwin-arm64 (--exe-arm64) and Linux-x86_64 (--exe-x86_64); got $host" >&2
         exit 1
         ;;
 esac
+
+if [ "$FAST" -eq 0 ]; then
+    need_tools="z3 cc"
+else
+    need_tools="cc"
+fi
 
 mkdir -p target/bootstrap/runtime
 work=$(mktemp -d "$PWD/target/bootstrap/native-build.XXXXXXXX")
@@ -60,38 +66,36 @@ else
     sha256sum -c bootstrap/seed/SHA256SUMS
 fi
 
+# Stage 0: assemble the checked-in pure assembly seed with ZERO C files!
+case "$host" in
+    Darwin-arm64)
+        cc "$seed" -Wl,-dead_strip -o "$work/seed"
+        ;;
+    Linux-x86_64)
+        cc "$seed" -Wl,--gc-sections -o "$work/seed"
+        ;;
+esac
+
+# Stage 0 -> Stage 1 -> Stage 2 -> Stage 3 in an EMPTY PATH:
+#   ZERO cc, ZERO as, ZERO ld, ZERO clang, ZERO z3, ZERO C files, ZERO Rust!
+PATH="/nonexistent" "$work/seed" "$exe_mode" bootstrap/axiomc_self.ax "$work/first"
+PATH="/nonexistent" "$work/first" "$exe_mode" bootstrap/axiomc_self.ax "$work/second"
+PATH="/nonexistent" "$work/second" "$exe_mode" bootstrap/axiomc_self.ax "$work/third"
+cmp "$work/second" "$work/third"
+if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$work/second" "$work/third"
+else
+    sha256sum "$work/second" "$work/third"
+fi
+
+# Self-verify all 8 compiler contracts in an EMPTY PATH (pure-Axiom `boot_smt.ax`, ZERO external z3!).
+PATH="/nonexistent" "$work/second" --verify-only bootstrap/axiomc_self.ax
+
+# Prebuild user-program runtime `.o` units for `./axiom build` / `./axiom run`.
 for unit in axiom_core ax_bytes_hw ax_tensor; do
     cc -O2 -ffunction-sections -fdata-sections -c "runtime/$unit.c" -o "$work/$unit.o"
 done
 
-link_stage() {
-    case "$host" in
-        Darwin-arm64)
-            cc "$1" "$work/axiom_core.o" -Wl,-dead_strip -o "$2"
-            ;;
-        Linux-x86_64)
-            cc "$1" "$work/axiom_core.o" -Wl,--gc-sections -pthread -lm -o "$2"
-            ;;
-    esac
-}
-
-# Stage 0: assemble pure assembly seed directly with system `cc` (ZERO Rust, ZERO LLVM).
-link_stage "$seed" "$work/seed"
-
-# Stage 0 -> Stage 1 -> Stage 2 -> Stage 3 purely via self-hosted direct `.o` backend!
-"$work/seed" "$mode" bootstrap/axiomc_self.ax "$work/first.o"
-link_stage "$work/first.o" "$work/first"
-"$work/first" "$mode" bootstrap/axiomc_self.ax "$work/second.o"
-link_stage "$work/second.o" "$work/second"
-"$work/second" "$mode" bootstrap/axiomc_self.ax "$work/third.o"
-cmp "$work/second.o" "$work/third.o"
-if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$work/second.o" "$work/third.o"
-else
-    sha256sum "$work/second.o" "$work/third.o"
-fi
-
-"$work/second" --verify-only bootstrap/axiomc_self.ax
 if [ "$FAST" -eq 0 ]; then
     sh bootstrap/check.sh "$work/second"
 else
@@ -104,4 +108,4 @@ cp -f "$work/ax_tensor.o" target/bootstrap/runtime/ax_tensor.o
 cp -f "$work/second" target/bootstrap/axiomc-native
 cp -f "$work/second" target/bootstrap/axiomc
 mv -f "$work/second" target/bootstrap/axiomc-asm
-echo "Pure-assembly zero-Rust self-hosting fixed point ($mode) verified. Compiler: target/bootstrap/axiomc-native"
+echo "Pure zero-Rust/zero-LLVM/zero-cc/zero-z3 self-hosting executable fixed point ($exe_mode) verified. Compiler: target/bootstrap/axiomc-native"

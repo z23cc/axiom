@@ -87,7 +87,14 @@ fn x64a_fn_sym(fi: u64)
     uses { State, Tokens, Types, Fns, Out }
 {
     x64a_pfx();
-    if Tokens[Fns[fi].name_tok].kind != 20 {
+    let ntok = Fns[fi].name_tok;
+    if Tokens[ntok].kind == 20 && Tokens[ntok].len > 7
+        && State[0].text.slice_eq(Tokens[ntok].start, Tokens[ntok].start + 7, "__axrt_")
+    {
+        Out.slice(State[0].text, Tokens[ntok].start + 7, Tokens[ntok].len - 7);
+        return;
+    }
+    if Tokens[ntok].kind != 20 {
         Out.str("s1_closure_");
         Out.u64(fi);
         return;
@@ -3462,6 +3469,31 @@ fn x64a_emit_prelude()
     Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_io_read_file:\n  push rbp\n  mov rbp, rsp\n  call "); x64a_pfx(); Out.str("axiom_io_try_read_file\n");
     Out.str("  mov rdx, rax\n  test rdx, rdx\n  setne al\n  movzx rax, al\n  pop rbp\n  ret\n");
 
+    // Raw memory & Linux x86_64 kernel syscall helpers for pure-Axiom runtime (`boot_rt.ax`).
+    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_mem_load64:\n  mov rax, [rdi]\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_store64:\n  mov [rdi], rsi\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_load8:\n  movzx eax, byte ptr [rdi]\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_store8:\n  mov eax, esi\n  mov byte ptr [rdi], al\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_str_addr:\n  mov rax, rdi\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_addr_str:\n  mov rax, rdi\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_syscall:\n");
+    Out.str("  mov rax, rdi\n  mov rdi, rsi\n  mov rsi, rdx\n  mov rdx, rcx\n  mov r10, r8\n  mov r8, r9\n  xor r9d, r9d\n  syscall\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_pipe:\n");
+    Out.str("  mov r9, rdi\n  sub rsp, 16\n  mov rdi, rsp\n  mov eax, 22\n  syscall\n  cmp rax, 0\n  jl 1f\n");
+    Out.str("  mov eax, dword ptr [rsp]\n  mov [r9], rax\n  mov eax, dword ptr [rsp + 4]\n  mov [r9 + 8], rax\n  xor eax, eax\n1:\n  add rsp, 16\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_fork:\n  mov eax, 57\n  syscall\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_argc:\n  mov rax, [rip + "); x64a_pfx(); Out.str("ax_rt_argc]\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_argv:\n  mov rax, [rip + "); x64a_pfx(); Out.str("ax_rt_argv]\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_envp:\n  mov rax, [rip + "); x64a_pfx(); Out.str("ax_rt_envp]\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_apple:\n  mov rax, [rip + "); x64a_pfx(); Out.str("ax_rt_apple]\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_is_darwin:\n  xor eax, eax\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_rt_base:\n  lea rax, [rip + "); x64a_pfx(); Out.str("ax_rt_globals]\n  ret\n");
+    // Direct static ELF64 entry point (used as `e_entry` by `--exe-x86_64`, ZERO libc/crt1!).
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_elf_start:\n");
+    Out.str("  mov rdi, [rsp]\n  lea rsi, [rsp + 8]\n  mov rdx, rdi\n  inc rdx\n  shl rdx, 3\n  add rdx, rsi\n");
+    Out.str("  and rsp, -16\n  call "); x64a_pfx(); Out.str("main\n");
+    Out.str("  mov edi, eax\n  mov eax, 231\n  syscall\n");
+
     Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_map_get_or:\n");
     Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  sub rsp, 8\n  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n");
     Out.str("  call "); x64a_pfx(); Out.str("axiom_map_has\n  test al, 1\n  jz 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_map_get\n  jmp 2f\n1:\n  mov rax, r13\n2:\n  add rsp, 8\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
@@ -3618,7 +3650,10 @@ fn emit_x86_64_asm_inner(darwin: bool, is_tests: bool) -> u64
     x64a_pfx();
     Out.str("main\n.p2align 4\n");
     x64a_pfx();
-    Out.str("main:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  sub rsp, 8\n  call ");
+    Out.str("main:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  sub rsp, 8\n");
+    Out.str("  mov [rip + "); x64a_pfx(); Out.str("ax_rt_argc], rdi\n");
+    Out.str("  mov [rip + "); x64a_pfx(); Out.str("ax_rt_argv], rsi\n");
+    Out.str("  mov [rip + "); x64a_pfx(); Out.str("ax_rt_envp], rdx\n  call ");
     x64a_pfx();
     Out.str("axiom_io_set_args\n");
     if is_tests {
@@ -3702,8 +3737,18 @@ fn emit_x86_64_asm_inner(darwin: bool, is_tests: bool) -> u64
 
     if darwin {
         Out.str("\n.zerofill __DATA,__bss,_ax_audit_seq,8,3\n");
+        Out.str(".zerofill __DATA,__bss,_ax_rt_argc,8,3\n");
+        Out.str(".zerofill __DATA,__bss,_ax_rt_argv,8,3\n");
+        Out.str(".zerofill __DATA,__bss,_ax_rt_envp,8,3\n");
+        Out.str(".zerofill __DATA,__bss,_ax_rt_apple,8,3\n");
+        Out.str(".zerofill __DATA,__bss,_ax_rt_globals,8192,4\n");
     } else {
         Out.str("\n.bss\n.lcomm ax_audit_seq, 8\n");
+        Out.str(".lcomm ax_rt_argc, 8\n");
+        Out.str(".lcomm ax_rt_argv, 8\n");
+        Out.str(".lcomm ax_rt_envp, 8\n");
+        Out.str(".lcomm ax_rt_apple, 8\n");
+        Out.str(".lcomm ax_rt_globals, 8192\n");
     }
     let mut en: u64 = 1;
     while en < AstNodes.len() {

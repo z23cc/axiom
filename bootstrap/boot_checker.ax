@@ -57,7 +57,7 @@ fn is_builtin_name(tok: u64) -> bool
     if first < 65 || first > 90 {
         return builtin_type(tok) != 0;
     }
-    tok_is(tok, "Str") || tok_is(tok, "Clock") || tok_is(tok, "Io") || tok_is(tok, "Out")
+    tok_is(tok, "Str") || tok_is(tok, "Clock") || tok_is(tok, "Io") || tok_is(tok, "Out") || tok_is(tok, "RawMem")
         || tok_is(tok, "Vec") || tok_is(tok, "Map") || tok_is(tok, "Console") || tok_is(tok, "Range")
         || tok_is(tok, "Some") || tok_is(tok, "None") || tok_is(tok, "Result") || tok_is(tok, "Ok")
         || tok_is(tok, "Err") || tok_is(tok, "Option") || tok_is(tok, "HttpHandler")

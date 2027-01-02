@@ -7,14 +7,14 @@
 
 Axiom is a programming language for software written with AI assistance. A person specifies properties, an agent supplies the implementation, and Z3 proves the contracts or returns a minimal counterexample.
 
-- **Zero Rust / Zero LLVM bootstrap & testing**: Stage 0 assembles directly from reviewed pure assembly seeds ([`bootstrap/seed/axiomc-darwin-arm64.s`](bootstrap/seed/axiomc-darwin-arm64.s) / [`bootstrap/seed/axiomc-linux-x86_64.s`](bootstrap/seed/axiomc-linux-x86_64.s)); Stage 1–3 compile the entire 22-module, 1,044-function compiler directly into Mach-O / ELF64 `.o` object files (`--obj-arm64` / `--obj-x86_64`) to a bit-for-bit fixed point (`stage2.o == stage3.o`), and all 65+ compiler test suites + 9,514 ownership tests execute natively on the self-hosted backend with zero LLVM IR and zero `clang` dependency.
-- **Single native binary**: compiler, Z3 prover, formatter, `fix --syntax`, native test runner, deterministic simulator, fuzzer, cluster simulator, spec inference, LSP 3.17 server, and 17-tool MCP server in one executable (`target/bootstrap/axiomc-native`, invoked via `./axiom` or `./bootstrap/axiomc`).
+- **100% Pure Self-Hosting (Zero Rust, Zero LLVM, Zero C Runtime, Zero `cc`/`ld`/`z3` at Stage 1–3)**: Stage 0 assembles directly from reviewed pure assembly seeds ([`bootstrap/seed/axiomc-darwin-arm64.s`](bootstrap/seed/axiomc-darwin-arm64.s) / [`bootstrap/seed/axiomc-linux-x86_64.s`](bootstrap/seed/axiomc-linux-x86_64.s)) with **zero C files**. Stage 1–3 run in an **empty `PATH`** (`PATH="/nonexistent"`): the 24-module, 1,218-function compiler—carrying its own pure-Axiom runtime & kernel syscall engine (`boot_rt.ax`) and built-in SMT solver (`boot_smt.ax`)—compiles itself directly into standalone ad-hoc-signed Apple Silicon Mach-O (`--exe-arm64`) or static Linux ELF64 (`--exe-x86_64`) executables to a bit-for-bit fixed point (`stage2 == stage3`).
+- **Single native binary (~825 KB on arm64)**: compiler, built-in SMT prover + Z3 fallback, formatter, `fix --syntax`, native test runner, deterministic simulator, fuzzer, cluster simulator, spec inference, LSP 3.17 server, and 17-tool MCP server in one zero-C executable (`target/bootstrap/axiomc-native`, invoked via `./axiom` or `./bootstrap/axiomc`).
 
 [Documentation](docs/README.md) · [Self-Hosting Architecture](bootstrap/README.md) · [Try the Ledger](examples/ledger/README.md) · [AI Tools & MCP](docs/ai-tools.md)
 
-## Build and verify in seconds (Zero Rust)
+## Build and verify in seconds (Zero Rust, Zero LLVM, Zero C Runtime)
 
-Requirements: `cc` (Clang/GCC), system linker, and `z3` on `PATH` on macOS arm64 or Linux x86_64.
+Requirements: `cc` (only to assemble the Stage-0 `.s` seed; Stage 1–3 run with `PATH="/nonexistent"` — no `cc`, `ld`, `as`, `clang`, `z3`, or C runtime needed!). Add `z3` to run the full 65+ test suite (`make bootstrap`).
 
 ```sh
 # Fast 3-stage pure-assembly self-hosting fixed point (~3s)

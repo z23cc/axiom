@@ -7,6 +7,7 @@ import boot_loader;
 import boot_lexer;
 import boot_parser;
 import boot_checker;
+import boot_smt;
 
 // ============================================================================
 // SECTION 7: Z3 SMT-LIB2 CONTRACT PROVER
@@ -2596,7 +2597,7 @@ fn has_input(fi: u64) -> bool
         Out.str("true");
         close_parens(opened);
         Out.str("))\n(check-sat)\n");
-        let safe = Io.check_z3_buf();
+        let safe = smt_check_buf();
         if safe == 1 {
             refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (unsafe `requires`) for ", "");
         }
@@ -2606,7 +2607,7 @@ fn has_input(fi: u64) -> bool
     }
     smt_header(fi);
     Out.str("(check-sat)\n");
-    let answer = Io.check_z3_buf();
+    let answer = smt_check_buf();
     if answer == 0 {
         refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (no input satisfies `requires`) for ", "");
     }
@@ -3295,7 +3296,7 @@ fn prove_orders(fi: u64)
             Out.str(") ");
             smt_order(nid, "first", "(+ last 1)");
             Out.str("))))\n(check-sat)\n");
-            if Io.check_z3_buf() == 0 {
+            if smt_check_buf() == 0 {
                 AstNodes[nid].f = 1;
             }
         }
@@ -3581,7 +3582,7 @@ fn solve_formula(fi: u64, probe: u64) -> u64
     let body = Fns[fi].body;
     vc_stmts(fi, AstNodes[body].a, AstNodes[body].b, 0);
     Out.str("))\n(check-sat)\n");
-    Io.check_z3_buf()
+    smt_check_buf()
 }
 
 fn has_range_loop(fi: u64) -> bool
@@ -3892,7 +3893,7 @@ fn prove_call_inputs(fi: u64, call: u64) -> bool
     smt_contract(call, callee, false);
     close_parens(opened);
     Out.str("))\n(check-sat)\n");
-    Io.check_z3_buf() == 0
+    smt_check_buf() == 0
 }
 
 pub fn report_proofs(proven: u64, verify_only: bool)

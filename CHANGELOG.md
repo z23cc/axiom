@@ -1,10 +1,24 @@
 # Axiom release notes
 
-## Unreleased — 100% Pure Self-Hosting (Zero Rust, Zero LLVM, Pure-Assembly Bootstrap)
+## Unreleased — 100% Pure Self-Hosting (Zero Rust, Zero LLVM, Zero C Runtime, Zero `cc`/`ld`/`z3` at Stage 1–3)
 
+- Added pure-Axiom self-hosting runtime (`bootstrap/boot_rt.ax`) implementing all 80
+  compiler runtime functions (`mmap` chunk allocator, O(1) length-headed strings,
+  `Vec`/`Vec<u8>`/`Map`/`StrMap`/`StrBuf`/`Out`, FIPS 180-4 SHA-256, Apple Silicon
+  Mach-O CodeDirectory signer, IEEE-754 `f64` parser, and direct kernel syscalls on
+  Darwin arm64 & Linux x86_64) via `RawMem` intrinsics, plus minimal portable C shim
+  (`runtime/ax_sys_shim.c`). The self-hosted compiler now links **zero C files**.
+- Added direct standalone executable emitters (`--exe-arm64` Mach-O `MH_EXECUTE` and
+  `--exe-x86_64` static `ET_EXEC` ELF64) in `boot_arm64_obj.ax` and `boot_x86_64_obj.ax`.
+  Stage 1–3 self-hosting (`bootstrap/rebuild-asm.sh` and `./axiom self-host`) now runs
+  in `PATH="/nonexistent"` (zero `cc`, zero `as`, zero `ld`, zero `z3`) to a bit-for-bit
+  executable fixed point (`stage2 == stage3`, ~825 KB on arm64).
+- Added built-in pure-Axiom SMT-LIB2 prover (`bootstrap/boot_smt.ax`) with exact 128-bit
+  signed arithmetic and `define-fun` expansion, proving all 8 self-hosting compiler
+  contracts with zero external `z3` process (with automatic Z3 fallback for general proofs).
 - Removed the Rust compiler workspace (`crates/`, `src/`, `Cargo.toml`, `Cargo.lock`,
   and Cargo integration harnesses). Axiom is now built and evolved solely via its
-  pure-Axiom self-hosted compiler (`bootstrap/axiomc_self.ax`) and lightweight C runtime.
+  pure-Axiom self-hosted compiler (`bootstrap/axiomc_self.ax`).
 - Removed the legacy LLVM IR backend (`bootstrap/boot_llvm.ax`, 2,845 lines) and all
   `clang` / `.ll` dependencies across `bootstrap/rebuild-asm.sh`, `bootstrap/check.sh`,
   all 65+ `bootstrap/tests/` suites (including the 9,514-case ownership matrix), and CI.

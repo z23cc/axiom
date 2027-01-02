@@ -219,6 +219,23 @@ pub fn build_methods()
     method("Out", "append_cert", "su", 1, "Out", 0, "axiom_out_append_cert");
     method("Out", "write_file", "s", 3, "Out", 0, "axiom_out_write_file");
     method("Out", "write_exec_file", "s", 3, "Out", 0, "axiom_out_write_exec_file");
+    // Raw low-level memory & kernel syscall intrinsics for pure-Axiom runtime (`boot_rt.ax`).
+    method("RawMem", "load64", "u", 2, "", 0, "ax.mem_load64");
+    method("RawMem", "store64", "uu", 1, "", 0, "ax.mem_store64");
+    method("RawMem", "load8", "u", 2, "", 0, "ax.mem_load8");
+    method("RawMem", "store8", "uu", 1, "", 0, "ax.mem_store8");
+    method("RawMem", "str_addr", "s", 2, "", 0, "ax.mem_str_addr");
+    method("RawMem", "addr_str", "u", 4, "", 0, "ax.mem_addr_str");
+    method("RawMem", "f64_to_bits", "f", 2, "", 0, "ax.mem_str_addr");
+    method("RawMem", "syscall", "uuuuuu", 2, "", 0, "ax.mem_syscall");
+    method("RawMem", "pipe", "u", 2, "", 0, "ax.mem_pipe");
+    method("RawMem", "fork", "", 2, "", 0, "ax.mem_fork");
+    method("RawMem", "argc", "", 2, "", 0, "ax.mem_argc");
+    method("RawMem", "argv", "", 2, "", 0, "ax.mem_argv");
+    method("RawMem", "envp", "", 2, "", 0, "ax.mem_envp");
+    method("RawMem", "apple", "", 2, "", 0, "ax.mem_apple");
+    method("RawMem", "is_darwin", "", 3, "", 0, "ax.mem_is_darwin");
+    method("RawMem", "rt_base", "", 2, "", 0, "ax.mem_rt_base");
     method("Vec", "new", "", 5, "", 0, "axiom_vec_new");
     method("Vec", "push", "u", 1, "", 2, "axiom_vec_push");
     // No program can write the name `[i]`. It is the read of `v[i]` and `m[k]`, which ends the

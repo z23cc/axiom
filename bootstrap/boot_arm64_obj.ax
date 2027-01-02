@@ -349,6 +349,12 @@ fn obj_assemble_insn(s: str, p0: u64, end: u64)
         return;
     }
 
+    // `svc #0x80` ('s' = 115, 'v' = 118, 'c' = 99)
+    if b0 == 115 && b1 == 118 && b2 == 99 {
+        obj_emit_word(3556773889); // 0xd4001001
+        return;
+    }
+
     // `b`, `bl`, `blr`, `b.<cc>` ('b' = 98)
     if b0 == 98 {
         if mlen == 1 {
@@ -858,7 +864,7 @@ fn obj_resolve_num_lbl(digit: u64, forward: bool, cur_w: u64, num_digits: Vec<u6
     cur_w
 }
 
-fn emit_arm64_obj_inner(is_tests: bool) -> u64
+fn emit_arm64_obj_inner(is_tests: bool, is_exe: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
     if is_tests {
@@ -1095,6 +1101,159 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
             }
         }
         fi += 1;
+    }
+
+    // Direct standalone Apple Silicon Mach-O executable (`--exe-arm64`, ZERO `cc`, ZERO `ld`!).
+    if is_exe {
+        let nwords = State[0].tmp;
+        let text_vmaddr: u64 = 4294967296; // 0x100000000
+        let page_sz: u64 = 16384;
+        let text_off: u64 = 1024;
+        let text_size = nwords * 4;
+        let const_off = (text_off + text_size + 15) / 16 * 16;
+        let const_size = CodeBytes.len();
+        let text_seg_size = (const_off + const_size + page_sz - 1) / page_sz * page_sz;
+        let data_vmaddr = text_vmaddr + text_seg_size;
+        let mut data_vmsize = (bss_size + page_sz - 1) / page_sz * page_sz;
+        if data_vmsize == 0 {
+            data_vmsize = page_sz;
+        }
+        let linkedit_vmaddr = data_vmaddr + data_vmsize;
+        let n_slots = text_seg_size / 4096;
+        let super_len = 118 + n_slots * 32;
+        let linkedit_vmsize = (super_len + page_sz - 1) / page_sz * page_sz;
+
+        // Patch ALL remaining relocations (`PAGE21`, `PAGEOFF12`, `BRANCH26`) in place!
+        let nreloc = rel_addr.len();
+        let mut ri: u64 = 0;
+        while ri < nreloc {
+            let sid = rel_sym[ri];
+            let sec = sym_sec[sid];
+            if sec == 0 {
+                let mut ubuf = StrBuf.with_capacity(64);
+                ubuf.push_slice(s, sym_name_s[sid], sym_name_s[sid] + sym_name_l[sid]);
+                Console.print("error: --exe-arm64 unresolved symbol:", ubuf.as_str());
+                Io.exit(1);
+                return 0;
+            }
+            let mut target_va = text_vmaddr + text_off + sym_off[sid];
+            if sec == 2 {
+                target_va = text_vmaddr + const_off + sym_off[sid];
+            } else if sec == 3 {
+                target_va = data_vmaddr + sym_off[sid];
+            }
+            let w = rel_addr[ri] / 4;
+            let pc_va = text_vmaddr + text_off + rel_addr[ri];
+            let rt = rel_rtype[ri];
+            if rt == 2 {
+                let diff = (sym_off[sid] / 4) -% w;
+                A64Words[w].insn |= diff & 67108863;
+            } else if rt == 3 {
+                let pdiff = (target_va / 4096) -% (pc_va / 4096);
+                let immlo = pdiff & 3;
+                let immhi = (pdiff >> 2) & 524287;
+                A64Words[w].insn |= (immlo << 29) | (immhi << 5);
+            } else if rt == 4 {
+                let insn = A64Words[w].insn;
+                let mut off12 = target_va & 4095;
+                if (insn & 4286578688) != 2432696320 {
+                    off12 /= 8;
+                }
+                A64Words[w].insn = insn | ((off12 & 4095) << 10);
+            }
+            ri += 1;
+        }
+
+        let main_id1 = sym_map.get_or("_main", 0);
+        if main_id1 == 0 {
+            Console.print("error: --exe-arm64 missing _main symbol");
+            Io.exit(1);
+            return 0;
+        }
+        let entry_off = text_off + sym_off[main_id1 - 1];
+
+        // 1. mach_header_64 (32 bytes): MH_EXECUTE, 9 load commands, sizeofcmds = 680
+        out_u32le(4277009103); // MH_MAGIC_64
+        out_u32le(16777228); // CPU_TYPE_ARM64
+        out_u32le(0);
+        out_u32le(2); // MH_EXECUTE
+        out_u32le(9); // ncmds
+        out_u32le(680); // sizeofcmds
+        out_u32le(2097285); // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+        out_u32le(0);
+
+        // 2. LC_SEGMENT_64 __PAGEZERO (72 bytes)
+        out_u32le(25); out_u32le(72);
+        obj_out_padded("__PAGEZERO", 16);
+        out_u64le(0); out_u64le(text_vmaddr);
+        out_u64le(0); out_u64le(0);
+        out_u32le(0); out_u32le(0); out_u32le(0); out_u32le(0);
+
+        // 3. LC_SEGMENT_64 __TEXT + __text + __const (72 + 160 = 232 bytes)
+        out_u32le(25); out_u32le(232);
+        obj_out_padded("__TEXT", 16);
+        out_u64le(text_vmaddr); out_u64le(text_seg_size);
+        out_u64le(0); out_u64le(text_seg_size);
+        out_u32le(5); out_u32le(5); out_u32le(2); out_u32le(0);
+        obj_out_padded("__text", 16); obj_out_padded("__TEXT", 16);
+        out_u64le(text_vmaddr + text_off); out_u64le(text_size);
+        out_u32le(text_off); out_u32le(2); out_u32le(0); out_u32le(0);
+        out_u32le(2147484672); out_u32le(0); out_u32le(0); out_u32le(0);
+        obj_out_padded("__const", 16); obj_out_padded("__TEXT", 16);
+        out_u64le(text_vmaddr + const_off); out_u64le(const_size);
+        out_u32le(const_off); out_u32le(4); out_u32le(0); out_u32le(0);
+        out_u32le(0); out_u32le(0); out_u32le(0); out_u32le(0);
+
+        // 4. LC_SEGMENT_64 __DATA + __bss (72 + 80 = 152 bytes, zero-fill)
+        out_u32le(25); out_u32le(152);
+        obj_out_padded("__DATA", 16);
+        out_u64le(data_vmaddr); out_u64le(data_vmsize);
+        out_u64le(text_seg_size); out_u64le(0);
+        out_u32le(3); out_u32le(3); out_u32le(1); out_u32le(0);
+        obj_out_padded("__bss", 16); obj_out_padded("__DATA", 16);
+        out_u64le(data_vmaddr); out_u64le(bss_size);
+        out_u32le(0); out_u32le(3); out_u32le(0); out_u32le(0);
+        out_u32le(1); out_u32le(0); out_u32le(0); out_u32le(0);
+
+        // 5. LC_SEGMENT_64 __LINKEDIT (72 bytes)
+        out_u32le(25); out_u32le(72);
+        obj_out_padded("__LINKEDIT", 16);
+        out_u64le(linkedit_vmaddr); out_u64le(linkedit_vmsize);
+        out_u64le(text_seg_size); out_u64le(super_len);
+        out_u32le(1); out_u32le(1); out_u32le(0); out_u32le(0);
+
+        // 6. LC_LOAD_DYLINKER (32 bytes)
+        out_u32le(14); out_u32le(32); out_u32le(12);
+        obj_out_padded("/usr/lib/dyld", 20);
+
+        // 7. LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib (56 bytes)
+        out_u32le(12); out_u32le(56); out_u32le(24); out_u32le(2);
+        out_u32le(86441984); out_u32le(65536);
+        obj_out_padded("/usr/lib/libSystem.B.dylib", 32);
+
+        // 8. LC_MAIN (24 bytes)
+        out_u32le(2147483688); out_u32le(24);
+        out_u64le(entry_off); out_u64le(0);
+
+        // 9. LC_BUILD_VERSION (24 bytes: macOS 14.0)
+        out_u32le(50); out_u32le(24); out_u32le(1);
+        out_u32le(917504); out_u32le(917504); out_u32le(0);
+
+        // 10. LC_CODE_SIGNATURE (16 bytes)
+        out_u32le(29); out_u32le(16);
+        out_u32le(text_seg_size); out_u32le(super_len);
+
+        obj_pad_to(text_off);
+        let mut wi: u64 = 0;
+        while wi < nwords {
+            out_u32le(A64Words[wi].insn);
+            wi += 1;
+        }
+        obj_pad_to(const_off);
+        out_code_bytes(0, const_size);
+        obj_pad_to(text_seg_size);
+        Out.sign_macho(text_seg_size);
+        return Out.len();
     }
 
     // Group used Mach-O symbols in canonical order:
@@ -1341,11 +1500,17 @@ fn emit_arm64_obj_inner(is_tests: bool) -> u64
 pub fn emit_arm64_obj_module() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
-    emit_arm64_obj_inner(false)
+    emit_arm64_obj_inner(false, false)
 }
 
 pub fn emit_arm64_obj_tests() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
 {
-    emit_arm64_obj_inner(true)
+    emit_arm64_obj_inner(true, false)
+}
+
+pub fn emit_arm64_exe_module() -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, A64Words, ObjFixups, CacheState, Io, Ffi, Out, Console }
+{
+    emit_arm64_obj_inner(false, true)
 }

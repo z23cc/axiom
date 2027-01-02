@@ -546,13 +546,17 @@ fn x64o_emit_insn(s: str, ms: u64, me: u64, ops_s: u64, ops_e: u64)
     let a_s = x64o_skip_ws(s, ops_s, ops_e);
     let a_e = x64o_trim_end(s, a_s, ops_e);
 
-    // 0-operand instructions: `ret`, `cqo`
+    // 0-operand instructions: `ret`, `cqo`, `syscall`
     if c0 == 114 && mlen == 3 {
         put(195); // ret
         return;
     }
     if c0 == 99 && c1 == 113 && mlen == 3 {
         put2(72, 153); // cqo (48 99)
+        return;
+    }
+    if c0 == 115 && c1 == 121 && mlen == 7 {
+        put2(15, 5); // syscall (0F 05)
         return;
     }
 
@@ -969,7 +973,7 @@ fn x64o_out_shdr(name_off: u64, sh_type: u64, flags: u64, off: u64, size: u64, l
     out_u64le(entsize);
 }
 
-fn emit_x86_64_obj_inner(is_tests: bool) -> u64
+fn emit_x86_64_obj_inner(is_tests: bool, is_exe: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
 {
     if is_tests {
@@ -1216,6 +1220,99 @@ fn emit_x86_64_obj_inner(is_tests: bool) -> u64
         fi += 1;
     }
 
+    // Direct standalone static Linux x86_64 ELF64 executable (`--exe-x86_64`, ZERO `cc`, ZERO `ld`, ZERO `libc`!).
+    if is_exe {
+        let base_va: u64 = 4194304; // 0x400000
+        let text_off: u64 = 4096;
+        let text_size = CodeBytes.len();
+        let rodata_off = x64o_align(text_off + text_size, 16);
+        let rodata_size = rodata.len();
+        let text_seg_end = x64o_align(rodata_off + rodata_size, 4096);
+        let bss_va = base_va + text_seg_end;
+        let mut bss_memsz = x64o_align(bss_size, 4096);
+        if bss_memsz == 0 {
+            bss_memsz = 4096;
+        }
+
+        // Patch ALL remaining relocations in place!
+        let nreloc = rel_off.len();
+        let mut ri: u64 = 0;
+        while ri < nreloc {
+            let sid = rel_sym[ri];
+            let sec = sym_sec[sid];
+            if sec == 0 {
+                let mut ubuf = StrBuf.with_capacity(64);
+                ubuf.push_slice(s, sym_name_s[sid], sym_name_s[sid] + sym_name_l[sid]);
+                Console.print("error: --exe-x86_64 unresolved symbol:", ubuf.as_str());
+                Io.exit(1);
+                return 0;
+            }
+            let mut target_va = base_va + text_off + sym_off[sid];
+            if sec == 2 {
+                target_va = base_va + rodata_off + sym_off[sid];
+            } else if sec == 3 {
+                target_va = bss_va + sym_off[sid];
+            }
+            let patch_va = base_va + text_off + rel_off[ri];
+            let rel = target_va +% rel_addend[ri] -% patch_va;
+            x64o_patch_u32(rel_off[ri], rel);
+            ri += 1;
+        }
+
+        let start_id1 = sym_map.get_or("ax_elf_start", 0);
+        if start_id1 == 0 {
+            Console.print("error: --exe-x86_64 missing ax_elf_start symbol");
+            Io.exit(1);
+            return 0;
+        }
+        let entry_va = base_va + text_off + sym_off[start_id1 - 1];
+
+        // 1. Elf64_Ehdr (64 bytes, ET_EXEC, 2 program headers)
+        Out.byte(127); Out.byte(69); Out.byte(76); Out.byte(70);
+        Out.byte(2); Out.byte(1); Out.byte(1); Out.byte(0);
+        out_u64le(0);
+        x64o_out_u16le(2); // ET_EXEC
+        x64o_out_u16le(62); // EM_X86_64
+        out_u32le(1);
+        out_u64le(entry_va);
+        out_u64le(64); // e_phoff
+        out_u64le(0); // e_shoff
+        out_u32le(0);
+        x64o_out_u16le(64); // e_ehsize
+        x64o_out_u16le(56); // e_phentsize
+        x64o_out_u16le(2); // e_phnum
+        x64o_out_u16le(0); x64o_out_u16le(0); x64o_out_u16le(0);
+
+        // 2. Phdr[0]: PT_LOAD RX (headers + .text + .rodata)
+        out_u32le(1); // PT_LOAD
+        out_u32le(5); // PF_R | PF_X
+        out_u64le(0); // p_offset
+        out_u64le(base_va); out_u64le(base_va);
+        out_u64le(rodata_off + rodata_size);
+        out_u64le(rodata_off + rodata_size);
+        out_u64le(4096);
+
+        // 3. Phdr[1]: PT_LOAD RW (.bss zero-filled)
+        out_u32le(1); // PT_LOAD
+        out_u32le(6); // PF_R | PF_W
+        out_u64le(text_seg_end); // p_offset
+        out_u64le(bss_va); out_u64le(bss_va);
+        out_u64le(0); // p_filesz
+        out_u64le(bss_memsz); // p_memsz
+        out_u64le(4096);
+
+        x64o_pad_to(text_off);
+        out_code_bytes(0, text_size);
+        x64o_pad_to(rodata_off);
+        let mut rbi: u64 = 0;
+        while rbi < rodata_size {
+            Out.byte(rodata[rbi]);
+            rbi += 1;
+        }
+        x64o_pad_to(text_seg_end);
+        return Out.len();
+    }
+
     // Order ELF64 symbols: [0]=NULL, [1..first_global]=STB_LOCAL, [first_global..]=STB_GLOBAL (extdef + undef).
     let nraw = sym_sec.len();
     let mut elf_idx: Vec<u64> = [];
@@ -1405,11 +1502,17 @@ fn emit_x86_64_obj_inner(is_tests: bool) -> u64
 pub fn emit_x86_64_obj_module() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
 {
-    emit_x86_64_obj_inner(false)
+    emit_x86_64_obj_inner(false, false)
 }
 
 pub fn emit_x86_64_obj_tests() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
 {
-    emit_x86_64_obj_inner(true)
+    emit_x86_64_obj_inner(true, false)
+}
+
+pub fn emit_x86_64_exe_module() -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, CodeBytes, ObjFixups, X64Mem, CacheState, Io, Ffi, Out, Console }
+{
+    emit_x86_64_obj_inner(false, true)
 }
