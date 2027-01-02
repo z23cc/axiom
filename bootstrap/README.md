@@ -23,9 +23,11 @@ sh bootstrap/check.sh "$PWD/target/bootstrap/axiomc"
 ### Native ARM64 Assembly Self-Hosting (`--asm-arm64`, Zero LLVM)
 
 On Apple Silicon (`Darwin-arm64`), `boot_arm64_asm.ax` compiles the entire
-self-hosting compiler (`axiomc_self.ax` and all 16 modules) directly to native
-ARM64 assembly (`.s`), assembled with `/usr/bin/as` and linked with the C
-runtime (no LLVM IR on Stage-2 or Stage-3):
+self-hosting compiler (`axiomc_self.ax` and all 16 modules) and the full
+LLVM subset (structs, nested fields, payload enums, `Result<T, E>`, `?`,
+exhaustive `match`, `mut self`, `Drop` resources, frameless pure-leaf functions,
+and Darwin ARM64 FFI) directly to native ARM64 assembly (`.s`), assembled with
+`/usr/bin/as` and linked with the C runtime (no LLVM IR on Stage-2 or Stage-3):
 
 ```sh
 sh bootstrap/rebuild-asm.sh       # Rust-free seed -> Stage-2.s == Stage-3.s + full check.sh -> target/bootstrap/axiomc-asm

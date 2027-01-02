@@ -785,6 +785,11 @@ fn stage2_arm64_asm_self_hosting_bootstrap_converges_bit_for_bit() {
             "examples/bootstrap_multifile/app_main.ax",
             "[Axiom Stage-1 Native] 400",
         ),
+        ("examples/ledger/edge.ax", "[Axiom Stage-1 Native] 42"),
+        (
+            "examples/systems/silicon_10m_gpu.ax",
+            "[Axiom Stage-1 Native] 100000060000000",
+        ),
         (
             "examples/systems/soa_perf_bench.ax",
             "[Axiom Stage-1 Native] 500014500000",

@@ -88,6 +88,7 @@ pub table Tokens {
     item: u64, // its type code, or the row (from 1) or node of the item
     next_item: u64, // in the same module
     twin: u64, // its module if an earlier one has an item of this name and kind
+    hash: u64, // FNV-1a hash of identifier tokens for fast name matching
 }
 
 // The items and inherent methods of a standard library module, as token ranges.

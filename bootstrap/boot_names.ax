@@ -23,6 +23,7 @@ pub fn move_token(from: u64, to: u64)
     Tokens[to].int_val = Tokens[from].int_val;
     Tokens[to].module_id = Tokens[from].module_id;
     Tokens[to].exported = Tokens[from].exported;
+    Tokens[to].hash = Tokens[from].hash;
 }
 
 // The freed rows at the end repeat the end of the program.
@@ -136,6 +137,23 @@ pub fn item_in(mi: u64, tok: u64) -> u64
     uses { State, LoadedMods, Tokens }
 {
     let mut decl = LoadedMods[mi].items;
+    if !is_qualified(tok) {
+        let h = Tokens[tok].hash;
+        let len = Tokens[tok].len;
+        let start = Tokens[tok].start;
+        let end = start + len;
+        let text = State[0].text;
+        while decl != 0 {
+            if Tokens[decl].hash == h && Tokens[decl].len == len {
+                let ds = Tokens[decl].start;
+                if ds == start || text.slices_eq(start, end, ds, ds + len) {
+                    return decl;
+                }
+            }
+            decl = Tokens[decl].next_item;
+        }
+        return 0;
+    }
     while decl != 0 && !same_name(tok, decl) {
         decl = Tokens[decl].next_item;
     }
