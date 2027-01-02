@@ -545,6 +545,47 @@ fn smt_lower_mod(
     r
 }
 
+// Exact LIA Euclidean integer division `(div expr d)` for positive constant `d`:
+// introduces fresh integer quotient `q` with exact axioms `d*q <= expr` and `expr < d*q + d`!
+fn smt_lower_div(
+    expr: u64, div_n: u64,
+    mut nk: Vec<u64>, mut nt: Vec<u64>, mut na: Vec<u64>, mut nb: Vec<u64>, mut nc: Vec<u64>,
+    mut used: Vec<u64>,
+    mut extra_asserts: Vec<u64>,
+    depth: u64
+) -> u64 {
+    if expr == 0 || div_n == 0 || nk[div_n] != 2 || depth > 32 { return 0; }
+    let dh = na[div_n];
+    let dl = nb[div_n];
+    if s128_is_neg(dh) || (dh == 0 && dl == 0) { return 0; }
+    if dh == 0 && dl == 1 { return expr; }
+    if nk[expr] == 16 {
+        let t_v = smt_lower_div(nb[expr], div_n, mut nk, mut nt, mut na, mut nb, mut nc, mut used, mut extra_asserts, depth + 1);
+        if t_v == 0 { return 0; }
+        let e_v = smt_lower_div(nc[expr], div_n, mut nk, mut nt, mut na, mut nb, mut nc, mut used, mut extra_asserts, depth + 1);
+        if e_v == 0 { return 0; }
+        return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 16, 1, na[expr], t_v, e_v);
+    }
+    if nk[expr] == 2 && !s128_is_neg(na[expr]) && na[expr] == 0 && dh == 0 {
+        return smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 2, 1, 0, nb[expr] / dl, 0);
+    }
+    let mut kv: Vec<u64> = [];
+    kv.push(0);
+    if smt_small_lit(nk, na, nb, div_n, mut kv) && kv[0] > 0 {
+        let q = smt_alloc_fresh_int_var(mut nk, mut nt, mut na, mut nb, mut nc, mut used);
+        if q == 0 { return 0; }
+        let dq = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 19, 1, q, kv[0], 0);
+        let d_lit = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 2, 1, 0, kv[0], 0);
+        let dq_plus_d = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 17, 1, dq, d_lit, 0);
+        let lo_ax = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 12, 0, dq, expr, 0);
+        let hi_ax = smt_add_node(mut nk, mut nt, mut na, mut nb, mut nc, 11, 0, expr, dq_plus_d, 0);
+        extra_asserts.push(lo_ax);
+        extra_asserts.push(hi_ax);
+        return q;
+    }
+    0
+}
+
 // Constant-fold simple ground integer expressions (`IntLit`, `Add`, `Sub`, `MulConst`) for quantifier bounds.
 fn smt_try_const_s128(nk: Vec<u64>, na: Vec<u64>, nb: Vec<u64>, id: u64, mut out_hl: Vec<u64>, depth: u64) -> bool {
     if id == 0 || depth > 16 { return false; }
@@ -1108,6 +1149,10 @@ fn smt_parse_expr(
     if s.slice_eq(op_s, op_e, "mod") {
         if argc != 2 || nt[args[0]] != 1 || nt[args[1]] != 1 { return 0; }
         return smt_lower_mod(args[0], args[1], mut nk, mut nt, mut na, mut nb, mut nc, mut used, mut extra_asserts, mut mod_expr, mut mod_m, mut mod_var, 0);
+    }
+    if s.slice_eq(op_s, op_e, "div") {
+        if argc != 2 || nt[args[0]] != 1 || nt[args[1]] != 1 { return 0; }
+        return smt_lower_div(args[0], args[1], mut nk, mut nt, mut na, mut nb, mut nc, mut used, mut extra_asserts, 0);
     }
     if s.slice_eq(op_s, op_e, "+") {
         if argc < 1 || nt[args[0]] != 1 { return 0; }

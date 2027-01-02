@@ -3161,6 +3161,60 @@ fn x64a_table_assign(nid: u64)
     Out.str("  mov [r11], rax\n");
 }
 
+fn x64a_is_slot_inc1(stmt: u64, slot: u64) -> bool
+    uses { AstNodes }
+{
+    if stmt == 0 || AstNodes[stmt].kind != 11 || AstNodes[stmt].e != slot { return false; }
+    if AstNodes[stmt].a != 0 && AstNodes[AstNodes[stmt].a].kind == 43 { return false; }
+    let rhs = AstNodes[stmt].c;
+    if AstNodes[rhs].kind != 3 || (AstNodes[rhs].a != 40 && AstNodes[rhs].a != 72) { return false; }
+    let l = AstNodes[rhs].b;
+    let r = AstNodes[rhs].c;
+    AstNodes[l].kind == 2 && AstNodes[l].e == slot && AstNodes[r].kind == 1 && AstNodes[r].a == 1
+}
+
+fn x64a_try_vec_u8_push_fill(nid: u64) -> bool
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
+{
+    let cond = AstNodes[nid].a;
+    let body = AstNodes[nid].b;
+    if AstNodes[cond].kind != 3 || AstNodes[cond].a != 62 || AstNodes[AstNodes[cond].b].kind != 2 || AstNodes[AstNodes[cond].b].ty != 2 {
+        return false;
+    }
+    let idx_s = AstNodes[AstNodes[cond].b].e;
+    let lim_n = AstNodes[cond].c;
+    if !(AstNodes[lim_n].kind == 1 || (AstNodes[lim_n].kind == 2 && AstNodes[lim_n].e != idx_s)) { return false; }
+    if AstNodes[body].kind != 20 || AstNodes[body].b != 0 { return false; }
+    let c1 = AstNodes[body].a;
+    if c1 == 0 { return false; }
+    let c2 = ListItems[c1].next;
+    if c2 == 0 || ListItems[c2].next != 0 { return false; }
+    let s1 = ListItems[c1].node_id;
+    let s2 = ListItems[c2].node_id;
+    if AstNodes[s1].kind != 15 || !x64a_is_slot_inc1(s2, idx_s) { return false; }
+    let call_n = AstNodes[s1].a;
+    let ck = AstNodes[call_n].kind;
+    if !((ck == 7 || ck == 100 || ck == 112 || ck == 253 || ck == 254) && AstNodes[call_n].d == 2) { return false; }
+    if !same_text(Methods[AstNodes[call_n].e].symbol, "axiom_vec_u8_push") { return false; }
+    let v_slot = AstNodes[call_n].f;
+    if v_slot == idx_s { return false; }
+    let val_n = ListItems[AstNodes[call_n].b].node_id;
+    if AstNodes[val_n].kind != 1 || AstNodes[val_n].a > 255 { return false; }
+
+    let l_skip = x64a_lbl();
+    x64a_expr(lim_n);
+    Out.str("  mov r10, rax\n");
+    x64a_load_slot(idx_s, "r11");
+    Out.str("  cmp r11, r10\n  jae .L"); Out.u64(l_skip); Out.str("\n");
+    Out.str("  mov rsi, r10\n  sub rsi, r11\n");
+    x64a_store_slot(idx_s, "r10");
+    x64a_load_slot(v_slot, "rdi");
+    Out.str("  mov edx, "); Out.u64(AstNodes[val_n].a); Out.str("\n  call ");
+    x64a_pfx(); Out.str("ax_vec_u8_push_fill\n");
+    x64a_emit_lbl(l_skip);
+    true
+}
+
 fn x64a_block(blk: u64, outer: u64) -> bool
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, OptNodes, CallTmps, StrPool, Io, Out, Console }
 {
@@ -3314,6 +3368,10 @@ fn x64a_block_inner(blk: u64, outer: u64, as_expr: bool) -> bool
             if then_ends && else_ends { return true; }
             if else_blk != 0 { x64a_emit_lbl(l_end); }
         } else if k == 14 {
+            if x64a_try_vec_u8_push_fill(nid) {
+                cur = ListItems[cur].next;
+                continue;
+            }
             let l_cond = x64a_lbl();
             let l_end = x64a_lbl();
             x64a_emit_lbl(l_cond);
@@ -3441,12 +3499,43 @@ fn x64a_fn(fi: u64)
     let saved = x64a_saved_count(fi);
     let sub_b = x64a_sub_bytes(fi);
     let ntok = Fns[fi].name_tok;
-    if Tokens[ntok].kind == 20 && Tokens[ntok].len > 7
-        && State[0].text.slice_eq(Tokens[ntok].start, Tokens[ntok].start + 7, "__axrt_")
-    {
+    let is_rt_fn = Tokens[ntok].kind == 20 && Tokens[ntok].len > 7
+        && State[0].text.slice_eq(Tokens[ntok].start, Tokens[ntok].start + 7, "__axrt_");
+    if is_rt_fn {
         Out.str(".globl ");
         x64a_fn_sym(fi);
         Out.str("\n");
+    } else {
+        let mi = Fns[fi].module_id;
+        let fpos = Tokens[ntok].start;
+        let mut fline: u64 = 1;
+        let mut lp = LoadedMods[mi].start;
+        if CallTmps[0].entry == mi + 1 && fpos >= CallTmps[0].tmp_id {
+            lp = CallTmps[0].tmp_id;
+            fline = CallTmps[0].fn_ref;
+        }
+        while lp < fpos {
+            let nl = State[0].text.find_byte(10, lp).unwrap_or(fpos);
+            if nl >= fpos { break; }
+            fline += 1;
+            lp = nl + 1;
+        }
+        CallTmps[0].entry = mi + 1;
+        CallTmps[0].tmp_id = fpos;
+        CallTmps[0].fn_ref = fline;
+        Out.str("# @axfn ");
+        if Tokens[ntok].kind == 20 {
+            Out.slice(State[0].text, Tokens[ntok].start, Tokens[ntok].len);
+        } else if Tokens[ntok].kind == 279 {
+            Out.str("spawn");
+        } else {
+            Out.str("fn");
+        }
+        Out.str(" (");
+        Out.slice(State[0].text, LoadedMods[mi].name_start, LoadedMods[mi].name_len);
+        Out.str(".ax:");
+        Out.u64(fline);
+        Out.str(")\n");
     }
     Out.str(".p2align 4\n");
     x64a_fn_sym(fi);
@@ -3645,8 +3734,8 @@ fn x64a_emit_table_bss(tbl: u64)
     }
 }
 
-fn x64a_emit_prelude(is_win: bool)
-    uses { State, Out }
+fn x64a_emit_prelude(is_win: bool, is_rt: bool)
+    uses { State, Tokens, Fns, OptNodes, Out }
 {
     Out.str("# Emitted by Axiom Native x86_64 Assembly Backend (boot_x86_64_asm.ax)\n");
     Out.str(".intel_syntax noprefix\n");
@@ -3706,8 +3795,12 @@ fn x64a_emit_prelude(is_win: bool)
     Out.str("  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n  call "); x64a_pfx(); Out.str("axiom_str_len\n");
     Out.str("  cmp r12, rax\n  jae 1f\n  movzx rax, byte ptr [rbx + r12]\n  jmp 2f\n1:\n  mov rax, r13\n2:\n  add rsp, 8\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
 
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_slice_eq:\n  sub rdx, rsi\n  jmp "); x64a_pfx(); Out.str("axiom_str_eq_slice\n");
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_slices_eq:\n  sub rdx, rsi\n  sub r8, rcx\n  cmp rdx, r8\n  jne 1f\n  jmp "); x64a_pfx(); Out.str("axiom_str_slice_eq\n1:\n  xor eax, eax\n  ret\n");
+    if is_rt || mir_rt_sym_live("axiom_str_eq_slice") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_slice_eq:\n  sub rdx, rsi\n  jmp "); x64a_pfx(); Out.str("axiom_str_eq_slice\n");
+    }
+    if is_rt || mir_rt_sym_live("axiom_str_slice_eq") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_slices_eq:\n  sub rdx, rsi\n  sub r8, rcx\n  cmp rdx, r8\n  jne 1f\n  jmp "); x64a_pfx(); Out.str("axiom_str_slice_eq\n1:\n  xor eax, eax\n  ret\n");
+    }
 
     // `_ax_sse2_sum_u64(rdi = ptr, rsi = len) -> rax`: 2-way unrolled 256-bit SSE2 vectorized sum.
     Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_sse2_sum_u64:\n");
@@ -3717,20 +3810,25 @@ fn x64a_emit_prelude(is_win: bool)
     Out.str("2:\n  paddq xmm0, xmm1\n  movq rax, xmm0\n  psrldq xmm0, 8\n  movq rcx, xmm0\n  add rax, rcx\n");
     Out.str("4:\n  test rsi, rsi\n  jz 3f\n  add rax, [rdi]\n  add rdi, 8\n  dec rsi\n  jmp 4b\n3:\n  ret\n");
 
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_parse_u64:\n");
-    Out.str("  push rbp\n  mov rbp, rsp\n  sub rsp, 16\n  mov qword ptr [rsp], 0\n  mov rsi, rsp\n  call "); x64a_pfx(); Out.str("axiom_str_parse_u64\n");
-    Out.str("  mov rdx, [rsp]\n  add rsp, 16\n  pop rbp\n  ret\n");
+    if is_rt || mir_rt_sym_live("axiom_str_parse_u64") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_parse_u64:\n");
+        Out.str("  push rbp\n  mov rbp, rsp\n  sub rsp, 16\n  mov qword ptr [rsp], 0\n  mov rsi, rsp\n  call "); x64a_pfx(); Out.str("axiom_str_parse_u64\n");
+        Out.str("  mov rdx, [rsp]\n  add rsp, 16\n  pop rbp\n  ret\n");
+    }
+    if is_rt || mir_rt_sym_live("axiom_str_find_byte") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_find_index:\n  cmp rsi, 256\n  jae "); x64a_pfx(); Out.str("ax_fault_6\n  jmp "); x64a_pfx(); Out.str("axiom_str_find_byte\n");
 
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_find_index:\n  cmp rsi, 256\n  jae "); x64a_pfx(); Out.str("ax_fault_6\n  jmp "); x64a_pfx(); Out.str("axiom_str_find_byte\n");
-
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_find_byte:\n  push rbp\n  mov rbp, rsp\n  call "); x64a_pfx(); Out.str("ax_str_find_index\n");
-    Out.str("  xor edx, edx\n  test rax, rax\n  cmovge rdx, rax\n  setge al\n  movzx rax, al\n  pop rbp\n  ret\n");
-
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_io_arg:\n  push rbp\n  mov rbp, rsp\n  call "); x64a_pfx(); Out.str("axiom_io_try_arg\n");
-    Out.str("  mov rdx, rax\n  test rdx, rdx\n  setne al\n  movzx rax, al\n  pop rbp\n  ret\n");
-
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_io_read_file:\n  push rbp\n  mov rbp, rsp\n  call "); x64a_pfx(); Out.str("axiom_io_try_read_file\n");
-    Out.str("  mov rdx, rax\n  test rdx, rdx\n  setne al\n  movzx rax, al\n  pop rbp\n  ret\n");
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_str_find_byte:\n  push rbp\n  mov rbp, rsp\n  call "); x64a_pfx(); Out.str("ax_str_find_index\n");
+        Out.str("  xor edx, edx\n  test rax, rax\n  cmovge rdx, rax\n  setge al\n  movzx rax, al\n  pop rbp\n  ret\n");
+    }
+    if is_rt || mir_rt_sym_live("axiom_io_try_arg") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_io_arg:\n  push rbp\n  mov rbp, rsp\n  call "); x64a_pfx(); Out.str("axiom_io_try_arg\n");
+        Out.str("  mov rdx, rax\n  test rdx, rdx\n  setne al\n  movzx rax, al\n  pop rbp\n  ret\n");
+    }
+    if is_rt || mir_rt_sym_live("axiom_io_try_read_file") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_io_read_file:\n  push rbp\n  mov rbp, rsp\n  call "); x64a_pfx(); Out.str("axiom_io_try_read_file\n");
+        Out.str("  mov rdx, rax\n  test rdx, rdx\n  setne al\n  movzx rax, al\n  pop rbp\n  ret\n");
+    }
 
     // Raw memory & Linux x86_64 kernel syscall helpers for pure-Axiom runtime (`boot_rt.ax`).
     Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_mem_load64:\n  mov rax, [rdi]\n  ret\n");
@@ -3768,14 +3866,65 @@ fn x64a_emit_prelude(is_win: bool)
         Out.str("  mov eax, dword ptr [rsp + 48]\n  jmp 7f\n");
         Out.str("6:\n  mov rax, -5\n");
         Out.str("7:\n  lea rsp, [rbp - 16]\n  pop r13\n  pop r12\n  pop rbp\n  ret\n");
-        Out.str("4:\n  cmp rdi, 231\n  jne 5f\n");
+        Out.str("4:\n  cmp rdi, 231\n  jne .Lwin_chk_tid\n");
         Out.str("  and rsp, -16\n  sub rsp, 32\n  mov rcx, rsi\n");
         Out.str("  mov rax, [rip + __imp_ExitProcess]\n  call rax\n");
+        // nr=186 (gettid) -> GetCurrentThreadId()
+        Out.str(".Lwin_chk_tid:\n  cmp rdi, 186\n  jne .Lwin_chk_yield\n");
+        Out.str("  push rbp\n  mov rbp, rsp\n  and rsp, -16\n  sub rsp, 32\n");
+        Out.str("  mov rax, [rip + __imp_GetCurrentThreadId]\n  call rax\n");
+        Out.str("  mov eax, eax\n  mov rsp, rbp\n  pop rbp\n  ret\n");
+        // nr=24 (sched_yield) -> SwitchToThread()
+        Out.str(".Lwin_chk_yield:\n  cmp rdi, 24\n  jne .Lwin_chk_futex\n");
+        Out.str(".Lwin_do_yield:\n  push rbp\n  mov rbp, rsp\n  and rsp, -16\n  sub rsp, 32\n");
+        Out.str("  mov rax, [rip + __imp_SwitchToThread]\n  call rax\n");
+        Out.str("  xor eax, eax\n  mov rsp, rbp\n  pop rbp\n  ret\n");
+        // nr=202 (futex): op=128 wait -> SwitchToThread(), op=129 wake -> 0
+        Out.str(".Lwin_chk_futex:\n  cmp rdi, 202\n  jne .Lwin_chk_sleep\n");
+        Out.str("  cmp rdx, 128\n  je .Lwin_do_yield\n");
+        Out.str("  xor eax, eax\n  ret\n");
+        // nr=35 (nanosleep) -> Sleep(sec*1000 + nsec/1000000)
+        Out.str(".Lwin_chk_sleep:\n  cmp rdi, 35\n  jne 5f\n");
+        Out.str("  push rbp\n  mov rbp, rsp\n  and rsp, -16\n  sub rsp, 32\n");
+        Out.str("  mov rcx, [rsi]\n  mov r8, 1000\n  imul rcx, r8\n");
+        Out.str("  mov rax, [rsi + 8]\n  mov r8, 1000000\n  xor edx, edx\n  div r8\n");
+        Out.str("  add rcx, rax\n");
+        Out.str("  mov rax, [rip + __imp_Sleep]\n  call rax\n");
+        Out.str("  xor eax, eax\n  mov rsp, rbp\n  pop rbp\n  ret\n");
         Out.str("5:\n  mov rax, -38\n  ret\n");
         Out.str(".p2align 4\nax_mem_pipe:\n  mov rax, -38\n  ret\n");
         Out.str(".p2align 4\nax_mem_fork:\n  mov rax, -38\n  ret\n");
-        Out.str(".p2align 4\nax_mem_thread_spawn:\n  mov rax, -38\n  ret\n");
-        Out.str(".p2align 4\nax_mem_thread_join:\n  xor eax, eax\n  ret\n");
+        // Microsoft x64 LPTHREAD_START_ROUTINE trampoline -> System V AMD64 Axiom thread body!
+        Out.str(".p2align 4\nax_win_thread_trampoline:\n");
+        Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push rdi\n  push rsi\n  sub rsp, 168\n");
+        Out.str("  movdqu [rsp], xmm6\n  movdqu [rsp + 16], xmm7\n  movdqu [rsp + 32], xmm8\n  movdqu [rsp + 48], xmm9\n");
+        Out.str("  movdqu [rsp + 64], xmm10\n  movdqu [rsp + 80], xmm11\n  movdqu [rsp + 96], xmm12\n  movdqu [rsp + 112], xmm13\n");
+        Out.str("  movdqu [rsp + 128], xmm14\n  movdqu [rsp + 144], xmm15\n");
+        Out.str("  mov r10, [rcx]\n  mov rdi, [rcx + 8]\n  mov rbx, [rcx + 16]\n");
+        Out.str("  call r10\n");
+        Out.str("  mov [rbx + 8], rax\n  xor eax, eax\n  xchg [rbx], rax\n");
+        Out.str("  movdqu xmm6, [rsp]\n  movdqu xmm7, [rsp + 16]\n  movdqu xmm8, [rsp + 32]\n  movdqu xmm9, [rsp + 48]\n");
+        Out.str("  movdqu xmm10, [rsp + 64]\n  movdqu xmm11, [rsp + 80]\n  movdqu xmm12, [rsp + 96]\n  movdqu xmm13, [rsp + 112]\n");
+        Out.str("  movdqu xmm14, [rsp + 128]\n  movdqu xmm15, [rsp + 144]\n");
+        Out.str("  add rsp, 168\n  pop rsi\n  pop rdi\n  pop rbx\n  pop rbp\n  xor eax, eax\n  ret\n");
+        // Windows x64 CreateThread(NULL, 0, &ax_win_thread_trampoline, pkt, 0, NULL) -> HANDLE
+        Out.str(".p2align 4\nax_mem_thread_spawn:\n");
+        Out.str("  mov [rdx - 24], rdi\n  mov [rdx - 16], rsi\n  mov [rdx - 8], rcx\n");
+        Out.str("  lea r9, [rdx - 24]\n");
+        Out.str("  push rbp\n  mov rbp, rsp\n  and rsp, -16\n  sub rsp, 48\n");
+        Out.str("  xor ecx, ecx\n  xor edx, edx\n");
+        Out.str("  lea r8, [rip + ax_win_thread_trampoline]\n");
+        Out.str("  xor eax, eax\n  mov [rsp + 32], rax\n  mov [rsp + 40], rax\n");
+        Out.str("  mov rax, [rip + __imp_CreateThread]\n  call rax\n");
+        Out.str("  mov rsp, rbp\n  pop rbp\n  ret\n");
+        // Windows x64 WaitForSingleObject(h, INFINITE) + CloseHandle(h)
+        Out.str(".p2align 4\nax_mem_thread_join:\n");
+        Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  mov rbx, rdi\n  and rsp, -16\n  sub rsp, 32\n");
+        Out.str("  mov rcx, rbx\n  mov edx, 4294967295\n");
+        Out.str("  mov rax, [rip + __imp_WaitForSingleObject]\n  call rax\n");
+        Out.str("  mov rcx, rbx\n");
+        Out.str("  mov rax, [rip + __imp_CloseHandle]\n  call rax\n");
+        Out.str("  xor eax, eax\n  lea rsp, [rbp - 8]\n  pop rbx\n  pop rbp\n  ret\n");
         Out.str(".p2align 4\nax_hw_sha256_avail:\n  xor eax, eax\n  ret\n");
         Out.str(".p2align 4\nax_hw_sha256_block:\n  xor eax, eax\n  ret\n");
     } else {
@@ -3855,6 +4004,9 @@ fn x64a_emit_prelude(is_win: bool)
     Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_rt_base:\n  lea rax, [rip + "); x64a_pfx(); Out.str("ax_rt_globals]\n  ret\n");
     Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_call1:\n  push rbp\n  mov rbp, rsp\n  mov r10, rdi\n  mov rdi, rsi\n  call r10\n  pop rbp\n  ret\n");
     Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_call2:\n  push rbp\n  mov rbp, rsp\n  mov r10, rdi\n  mov rdi, rsi\n  mov rsi, rdx\n  call r10\n  pop rbp\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_frame_ptr:\n  mov rax, rbp\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_symtab:\n  lea rax, [rip + "); x64a_pfx(); Out.str("ax_symtab]\n  ret\n");
+    Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_mem_text_anchor:\n  lea rax, [rip + "); x64a_pfx(); Out.str("ax_fault_1]\n  ret\n");
     if !is_win {
         // Direct static ELF64 entry point (used as `e_entry` by `--exe-x86_64`, ZERO libc/crt1!).
         Out.str(".p2align 4\n"); x64a_pfx(); Out.str("ax_elf_start:\n");
@@ -3863,50 +4015,71 @@ fn x64a_emit_prelude(is_win: bool)
         Out.str("  mov edi, eax\n  mov eax, 231\n  syscall\n");
     }
 
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_map_get_or:\n");
-    Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  sub rsp, 8\n  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n");
-    Out.str("  call "); x64a_pfx(); Out.str("axiom_map_has\n  test al, 1\n  jz 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_map_get\n  jmp 2f\n1:\n  mov rax, r13\n2:\n  add rsp, 8\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+    if is_rt || mir_rt_sym_live("axiom_vec_u8_reserve") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_vec_u8_push_fill:\n");
+        Out.str("  test rsi, rsi\n  jz 4f\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  sub rsp, 8\n");
+        Out.str("  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n  call "); x64a_pfx(); Out.str("axiom_vec_u8_reserve\n");
+        Out.str("  mov rdi, rax\n  mov rax, r13\n  and eax, 255\n  movabs rdx, 72340172838076673\n  imul rax, rdx\n");
+        Out.str("  mov rcx, r12\n  shr rcx, 5\n  test rcx, rcx\n  jz 2f\n");
+        Out.str("1:\n  mov [rdi], rax\n  mov [rdi + 8], rax\n  mov [rdi + 16], rax\n  mov [rdi + 24], rax\n  add rdi, 32\n  dec rcx\n  jnz 1b\n");
+        Out.str("2:\n  mov rcx, r12\n  and rcx, 31\n  test rcx, rcx\n  jz 3f\n");
+        Out.str("5:\n  mov byte ptr [rdi], al\n  inc rdi\n  dec rcx\n  jnz 5b\n");
+        Out.str("3:\n  add [rbx + 8], r12\n  add rsp, 8\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n4:\n  ret\n");
+    }
 
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_smap_get_or:\n");
-    Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  sub rsp, 8\n  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n");
-    Out.str("  call "); x64a_pfx(); Out.str("axiom_smap_has\n  test rax, rax\n  jz 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_smap_get\n  jmp 2f\n1:\n  mov rax, r13\n2:\n  add rsp, 8\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+    if is_rt || mir_rt_sym_live("axiom_map_get") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_map_get_or:\n");
+        Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  sub rsp, 8\n  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n");
+        Out.str("  call "); x64a_pfx(); Out.str("axiom_map_has\n  test al, 1\n  jz 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_map_get\n  jmp 2f\n1:\n  mov rax, r13\n2:\n  add rsp, 8\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
 
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_vec_get:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_vec_len\n");
-    Out.str("  cmp r12, rax\n  jae 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_vec_get\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_map_get:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_map_has\n");
+        Out.str("  test al, 1\n  jz 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_map_get\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
 
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_vec_u8_get:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_vec_u8_len\n");
-    Out.str("  cmp r12, rax\n  jae 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_vec_u8_get\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_map_read:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_map_has\n");
+        Out.str("  test al, 1\n  jz "); x64a_pfx(); Out.str("ax_fault_8\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_map_get\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+    }
+    if is_rt || mir_rt_sym_live("axiom_smap_get") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_smap_get_or:\n");
+        Out.str("  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  sub rsp, 8\n  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n");
+        Out.str("  call "); x64a_pfx(); Out.str("axiom_smap_has\n  test rax, rax\n  jz 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_smap_get\n  jmp 2f\n1:\n  mov rax, r13\n2:\n  add rsp, 8\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
 
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_vec_pop:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  sub rsp, 8\n  mov rbx, rdi\n  call "); x64a_pfx(); Out.str("axiom_vec_len\n");
-    Out.str("  test rax, rax\n  jz 1f\n  mov rdi, rbx\n  call "); x64a_pfx(); Out.str("axiom_vec_pop\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  add rsp, 8\n  pop rbx\n  pop rbp\n  ret\n");
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_smap_get:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_smap_has\n");
+        Out.str("  test rax, rax\n  jz 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_smap_get\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
 
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_vec_u8_pop:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  sub rsp, 8\n  mov rbx, rdi\n  call "); x64a_pfx(); Out.str("axiom_vec_u8_len\n");
-    Out.str("  test rax, rax\n  jz 1f\n  mov rdi, rbx\n  call "); x64a_pfx(); Out.str("axiom_vec_u8_pop\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  add rsp, 8\n  pop rbx\n  pop rbp\n  ret\n");
-
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_map_get:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_map_has\n");
-    Out.str("  test al, 1\n  jz 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_map_get\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
-
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_map_read:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_map_has\n");
-    Out.str("  test al, 1\n  jz "); x64a_pfx(); Out.str("ax_fault_8\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_map_get\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
-
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_smap_get:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_smap_has\n");
-    Out.str("  test rax, rax\n  jz 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_smap_get\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
-
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_smap_read:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_smap_has\n");
-    Out.str("  test rax, rax\n  jz "); x64a_pfx(); Out.str("ax_fault_8\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_smap_get\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_smap_read:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_smap_has\n");
+        Out.str("  test rax, rax\n  jz "); x64a_pfx(); Out.str("ax_fault_8\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_smap_get\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+    }
+    if is_rt || mir_rt_sym_live("axiom_vec_get") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_vec_get:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_vec_len\n");
+        Out.str("  cmp r12, rax\n  jae 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_vec_get\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+    }
+    if is_rt || mir_rt_sym_live("axiom_vec_u8_get") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_vec_u8_get:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  mov rbx, rdi\n  mov r12, rsi\n  call "); x64a_pfx(); Out.str("axiom_vec_u8_len\n");
+        Out.str("  cmp r12, rax\n  jae 1f\n  mov rdi, rbx\n  mov rsi, r12\n  call "); x64a_pfx(); Out.str("axiom_vec_u8_get\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  pop r12\n  pop rbx\n  pop rbp\n  ret\n");
+    }
+    if is_rt || mir_rt_sym_live("axiom_vec_pop") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_vec_pop:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  sub rsp, 8\n  mov rbx, rdi\n  call "); x64a_pfx(); Out.str("axiom_vec_len\n");
+        Out.str("  test rax, rax\n  jz 1f\n  mov rdi, rbx\n  call "); x64a_pfx(); Out.str("axiom_vec_pop\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  add rsp, 8\n  pop rbx\n  pop rbp\n  ret\n");
+    }
+    if is_rt || mir_rt_sym_live("axiom_vec_u8_pop") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_vec_u8_pop:\n  push rbp\n  mov rbp, rsp\n  push rbx\n  sub rsp, 8\n  mov rbx, rdi\n  call "); x64a_pfx(); Out.str("axiom_vec_u8_len\n");
+        Out.str("  test rax, rax\n  jz 1f\n  mov rdi, rbx\n  call "); x64a_pfx(); Out.str("axiom_vec_u8_pop\n  mov rdx, rax\n  mov eax, 1\n  jmp 2f\n1:\n  xor eax, eax\n  xor edx, edx\n2:\n  add rsp, 8\n  pop rbx\n  pop rbp\n  ret\n");
+    }
 
     // Bulk SoA helpers
-    Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_fill_seq:\n");
-    Out.str("  test rcx, rcx\n  jz 3f\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  push r14\n  push r15\n  sub rsp, 8\n");
-    Out.str("  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n  mov r14, rcx\n  mov r15, r8\n  mov r9, [r12]\n");
-    Out.str("  movabs rax, 1152921504606846975\n  sub rax, r9\n  cmp r14, rax\n  ja "); x64a_pfx(); Out.str("ax_fault_5\n");
-    Out.str("  lea rdx, [r9 + r14]\n  mov rsi, [r13]\n  cmp rdx, rsi\n  jbe 1f\n  mov rdi, [rbx]\n  mov rcx, 8\n  call "); x64a_pfx(); Out.str("axiom_table_realloc_col\n");
-    Out.str("  mov [rbx], rax\n  mov r9, [r12]\n  lea rdx, [r9 + r14]\n  mov [r13], rdx\n");
-    Out.str("1:\n  mov r9, [r12]\n  mov rdi, [rbx]\n  lea rdi, [rdi + r9*8]\n  mov rcx, r14\n  shr rcx, 2\n  mov rax, r15\n  test rcx, rcx\n  jz 2f\n");
-    Out.str("5:\n  mov [rdi], rax\n  inc rax\n  mov [rdi + 8], rax\n  inc rax\n  mov [rdi + 16], rax\n  inc rax\n  mov [rdi + 24], rax\n  inc rax\n  add rdi, 32\n  dec rcx\n  jnz 5b\n");
-    Out.str("2:\n  mov rcx, r14\n  and rcx, 3\n  test rcx, rcx\n  jz 4f\n");
-    Out.str("6:\n  mov [rdi], rax\n  inc rax\n  add rdi, 8\n  dec rcx\n  jnz 6b\n");
-    Out.str("4:\n  add r9, r14\n  mov [r12], r9\n  add rsp, 8\n  pop r15\n  pop r14\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n3:\n  ret\n");
+    if is_rt || mir_rt_sym_live("axiom_table_realloc_col") {
+        Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_fill_seq:\n");
+        Out.str("  test rcx, rcx\n  jz 3f\n  push rbp\n  mov rbp, rsp\n  push rbx\n  push r12\n  push r13\n  push r14\n  push r15\n  sub rsp, 8\n");
+        Out.str("  mov rbx, rdi\n  mov r12, rsi\n  mov r13, rdx\n  mov r14, rcx\n  mov r15, r8\n  mov r9, [r12]\n");
+        Out.str("  movabs rax, 1152921504606846975\n  sub rax, r9\n  cmp r14, rax\n  ja "); x64a_pfx(); Out.str("ax_fault_5\n");
+        Out.str("  lea rdx, [r9 + r14]\n  mov rsi, [r13]\n  cmp rdx, rsi\n  jbe 1f\n  mov rdi, [rbx]\n  mov rcx, 8\n  call "); x64a_pfx(); Out.str("axiom_table_realloc_col\n");
+        Out.str("  mov [rbx], rax\n  mov r9, [r12]\n  lea rdx, [r9 + r14]\n  mov [r13], rdx\n");
+        Out.str("1:\n  mov r9, [r12]\n  mov rdi, [rbx]\n  lea rdi, [rdi + r9*8]\n  mov rcx, r14\n  shr rcx, 2\n  mov rax, r15\n  test rcx, rcx\n  jz 2f\n");
+        Out.str("5:\n  mov [rdi], rax\n  inc rax\n  mov [rdi + 8], rax\n  inc rax\n  mov [rdi + 16], rax\n  inc rax\n  mov [rdi + 24], rax\n  inc rax\n  add rdi, 32\n  dec rcx\n  jnz 5b\n");
+        Out.str("2:\n  mov rcx, r14\n  and rcx, 3\n  test rcx, rcx\n  jz 4f\n");
+        Out.str("6:\n  mov [rdi], rax\n  inc rax\n  add rdi, 8\n  dec rcx\n  jnz 6b\n");
+        Out.str("4:\n  add r9, r14\n  mov [r12], r9\n  add rsp, 8\n  pop r15\n  pop r14\n  pop r13\n  pop r12\n  pop rbx\n  pop rbp\n3:\n  ret\n");
+    }
 
     Out.str("\n.p2align 4\n"); x64a_pfx(); Out.str("ax_map:\n");
     Out.str("  xor r8d, r8d\n1:\n  cmp r8, rsi\n  jae 2f\n  mov rax, [rdi + r8*8]\n  imul rax, rdx\n  add rax, rcx\n  mov [rdi + r8*8], rax\n  inc r8\n  jmp 1b\n2:\n  ret\n");
@@ -3969,7 +4142,7 @@ fn emit_x86_64_asm_inner(darwin: bool, mode: u64) -> u64
     if darwin { State[0].cur_lbl = 2; } else { State[0].cur_lbl = 0; }
     let _c0 = CallTmps.insert(0, 0, 0, 0, 0);
 
-    x64a_emit_prelude(is_win);
+    x64a_emit_prelude(is_win, is_rt);
 
     let mut ti: u64 = 0;
     while ti < Tables.len() {
@@ -3984,6 +4157,10 @@ fn emit_x86_64_asm_inner(darwin: bool, mode: u64) -> u64
     let mut miss_e: Vec<u64> = [];
     let mut fi: u64 = 0;
     while fi < cc {
+        if !is_rt && !mir_fn_is_live(fi) {
+            fi += 1;
+            continue;
+        }
         if use_fn_cache {
             let cached = cache_try_load_fn("x64", fi);
             if cached.is_some() {
@@ -4020,6 +4197,7 @@ fn emit_x86_64_asm_inner(darwin: bool, mode: u64) -> u64
             fi += 1;
         }
     }
+    Out.str("# @axfn_end\n");
 
     if !is_rt {
     Out.str(".globl ");
@@ -4106,6 +4284,7 @@ fn emit_x86_64_asm_inner(darwin: bool, mode: u64) -> u64
     Out.str(".L_true:\n  .asciz \"true\"\n");
     Out.str(".L_false:\n  .asciz \"false\"\n");
     Out.str(".L_empty:\n  .asciz \"\"\n");
+    x64a_pfx(); Out.str("ax_symtab:\n  .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0\n");
     Out.str(".L_sha_bswap32:\n  .byte 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12\n");
     let mut si: u64 = 0;
     while si < StrPool.len() {

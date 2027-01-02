@@ -420,9 +420,117 @@ fn rt_alloc_unlocked(size0: u64) -> u64 {
     blk + 32
 }
 
-fn rt_alloc(size0: u64) -> u64 {
+// Per-thread lock-free slab cache (64 cache-line-isolated 1024B thread slots at `_ax_rt_globals + 8080`).
+// Layout per 1024B thread slot:
+//   [+0]   owner_tid (atomic CAS claim, 0 = free)
+//   [+8]   bump_cur  (thread-private 256 KiB slab cursor)
+//   [+16]  bump_end  (thread-private 256 KiB slab end)
+//   [+64 + bucket*8]  (bucket 0..10) thread-private free-list head
+//   [+160 + bucket*8] (bucket 0..10) thread-private free-list length (bulk drains at 512)
+fn rt_tls_slot() -> u64 {
+    let base = RawMem.rt_base();
+    let mut tbl = RawMem.atomic_load(base + 8080);
+    if tbl == 0 {
+        rt_mt_lock(8024);
+        tbl = rt_g_get(8080);
+        if tbl == 0 {
+            let p = rt_sys_mmap(65536);
+            if !rt_is_err(p) && p != 0 {
+                RawMem.atomic_store(base + 8080, p);
+                tbl = p;
+            }
+        }
+        rt_mt_unlock(8024);
+        if tbl == 0 { return 0; }
+    }
+    let mut tid = __axrt_axiom_thread_id();
+    if tid == 0 { tid = 1; }
+    let h = (tid ^ (tid >> 7) ^ (tid >> 13)) & 63;
+    let mut i: u64 = 0;
+    while i < 64 {
+        let slot = tbl + ((h + i) & 63) * 1024;
+        let own = RawMem.load64(slot);
+        if own == tid { return slot; }
+        if own == 0 {
+            if RawMem.atomic_cas(slot, 0, tid) == 0 {
+                return slot;
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+fn rt_refill_tls_slab(slot: u64, need: u64) -> bool {
+    let slab_sz: u64 = if need > 262144 { need } else { 262144 }; // 256 KiB private bump slab
     rt_mt_lock(8024);
-    let p = rt_alloc_unlocked(size0);
+    let mut cur = rt_g_get(0);
+    let mut end = rt_g_get(8);
+    if cur == 0 || cur + slab_sz > end {
+        let chunk: u64 = 16777216;
+        let p = rt_sys_mmap(chunk);
+        if rt_is_err(p) || p == 0 {
+            rt_mt_unlock(8024);
+            rt_sys_exit(102);
+        }
+        rt_record_chunk(p, p + chunk);
+        cur = p;
+        end = p + chunk;
+        rt_g_set(8, end);
+    }
+    rt_g_set(0, cur + slab_sz);
+    rt_mt_unlock(8024);
+    RawMem.store64(slot + 8, cur);
+    RawMem.store64(slot + 16, cur + slab_sz);
+    true
+}
+
+fn rt_alloc(size0: u64) -> u64 {
+    let size = if size0 == 0 { 16 } else { size0 };
+    if RawMem.atomic_load(RawMem.rt_base() + 8016) == 0 {
+        return rt_alloc_unlocked(size);
+    }
+    if size <= 32768 {
+        let slot = rt_tls_slot();
+        if slot != 0 {
+            let mut bucket: u64 = 0;
+            let mut cls: u64 = 32;
+            while cls < size {
+                cls <<= 1;
+                bucket += 1;
+            }
+            let fl_addr = slot + 64 + bucket * 8;
+            let head = RawMem.load64(fl_addr);
+            if head != 0 {
+                RawMem.store64(fl_addr, RawMem.load64(head));
+                let cnt_addr = slot + 160 + bucket * 8;
+                let cnt = RawMem.load64(cnt_addr);
+                if cnt > 0 { RawMem.store64(cnt_addr, cnt - 1); }
+                RawMem.store64(head, rt_blk_magic());
+                RawMem.store64(head + 8, cls);
+                let p = head + 16;
+                let mut zi: u64 = 0;
+                while zi < cls {
+                    RawMem.store64(p + zi, 0);
+                    zi += 8;
+                }
+                return p;
+            }
+            let total = cls + 16;
+            let mut cur = RawMem.load64(slot + 8);
+            let mut end = RawMem.load64(slot + 16);
+            if cur == 0 || cur + total > end {
+                let _ok = rt_refill_tls_slab(slot, total);
+                cur = RawMem.load64(slot + 8);
+            }
+            RawMem.store64(cur, rt_blk_magic());
+            RawMem.store64(cur + 8, cls);
+            RawMem.store64(slot + 8, cur + total);
+            return cur + 16;
+        }
+    }
+    rt_mt_lock(8024);
+    let p = rt_alloc_unlocked(size);
     rt_mt_unlock(8024);
     p
 }
@@ -460,6 +568,36 @@ fn rt_free_unlocked(ptr: u64) {
 
 fn rt_free(ptr: u64) {
     if ptr == 0 { return; }
+    if RawMem.atomic_load(RawMem.rt_base() + 8016) == 0 {
+        rt_free_unlocked(ptr);
+        return;
+    }
+    let tag = RawMem.load64(ptr - 16);
+    if tag == rt_blk_magic() {
+        let cls = RawMem.load64(ptr - 8);
+        if cls >= 32 && cls <= 32768 {
+            let slot = rt_tls_slot();
+            if slot != 0 {
+                let mut bucket: u64 = 0;
+                let mut c: u64 = 32;
+                while c < cls && bucket < 10 {
+                    c <<= 1;
+                    bucket += 1;
+                }
+                let blk = ptr - 16;
+                let fl_addr = slot + 64 + bucket * 8;
+                let cnt_addr = slot + 160 + bucket * 8;
+                let cnt = RawMem.load64(cnt_addr);
+                if cnt < 512 {
+                    RawMem.store64(blk + 8, 0);
+                    RawMem.store64(blk, RawMem.load64(fl_addr));
+                    RawMem.store64(fl_addr, blk);
+                    RawMem.store64(cnt_addr, cnt + 1);
+                    return;
+                }
+            }
+        }
+    }
     rt_mt_lock(8024);
     rt_free_unlocked(ptr);
     rt_mt_unlock(8024);
@@ -581,6 +719,58 @@ fn rt_stderr_u64(v0: u64) {
     let _ok = rt_write_all(2, rev, n);
 }
 
+fn rt_symtab_lookup(symtab: u64, count: u64, rel_pc: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let ent = symtab + 24 + mid * 24;
+        let s_off = RawMem.load64(ent);
+        let e_off = RawMem.load64(ent + 8);
+        if rel_pc < s_off {
+            hi = mid;
+        } else if rel_pc >= e_off {
+            lo = mid + 1;
+        } else {
+            return symtab + RawMem.load64(ent + 16);
+        }
+    }
+    0
+}
+
+fn rt_print_backtrace() {
+    let symtab = RawMem.symtab_addr();
+    if symtab == 0 || RawMem.load64(symtab) != 4708605823879790914 {
+        return;
+    }
+    let count = RawMem.load64(symtab + 8);
+    let anchor_off = RawMem.load64(symtab + 16);
+    if count == 0 { return; }
+    let text_base = RawMem.text_anchor() -% anchor_off;
+    let mut fp = RawMem.frame_ptr();
+    let mut depth: u64 = 0;
+    let mut shown: u64 = 0;
+    while fp != 0 && (fp & 7) == 0 && depth < 32 && shown < 16 {
+        let next_fp = RawMem.load64(fp);
+        let lr = RawMem.load64(fp + 8) & 281474976710655;
+        if lr > text_base + 4 {
+            let rel = lr -% text_base -% 4;
+            let name_ptr = rt_symtab_lookup(symtab, count, rel);
+            if name_ptr != 0 {
+                rt_stderr_cstr(RawMem.str_addr("  at #"));
+                rt_stderr_u64(shown);
+                rt_stderr_cstr(RawMem.str_addr(" "));
+                rt_stderr_cstr(name_ptr);
+                rt_stderr_cstr(RawMem.str_addr("\n"));
+                shown += 1;
+            }
+        }
+        if next_fp <= fp || next_fp -% fp > 2097152 { break; }
+        fp = next_fp;
+        depth += 1;
+    }
+}
+
 fn rt_index_fault(kind_cstr: u64, idx: u64, len: u64) {
     rt_stdout_flush();
     rt_stderr_cstr(RawMem.str_addr("[Axiom Panic] "));
@@ -590,6 +780,7 @@ fn rt_index_fault(kind_cstr: u64, idx: u64, len: u64) {
     rt_stderr_cstr(RawMem.str_addr(" out of bounds (len="));
     rt_stderr_u64(len);
     rt_stderr_cstr(RawMem.str_addr(")\n"));
+    rt_print_backtrace();
     rt_sys_exit(102);
 }
 
@@ -623,6 +814,7 @@ pub fn __axrt_axiom_fault(code: u64) {
     } else {
         rt_stderr_cstr(RawMem.str_addr("Vec index out of bounds, or the key is not in the map\n"));
     }
+    rt_print_backtrace();
     rt_sys_exit(exit_code);
 }
 
@@ -1299,6 +1491,21 @@ pub fn __axrt_axiom_vec_u8_push(vp: u64, val: u64) {
     }
     RawMem.store8(data + len, val & 255);
     RawMem.store64(vp + 8, len + 1);
+}
+
+pub fn __axrt_axiom_vec_u8_reserve(vp: u64, extra: u64) -> u64 {
+    let mut data = RawMem.load64(vp);
+    let len = RawMem.load64(vp + 8);
+    let cap = RawMem.load64(vp + 16);
+    let need = len +% extra;
+    if need > cap {
+        let mut ncap = if cap == 0 { 16 } else { cap };
+        while ncap < need { ncap <<= 1; }
+        data = rt_realloc(data, cap, ncap);
+        RawMem.store64(vp, data);
+        RawMem.store64(vp + 16, ncap);
+    }
+    data +% len
 }
 
 pub fn __axrt_axiom_vec_u8_pop(vp: u64) -> u64 {
@@ -3744,6 +3951,71 @@ pub fn __axrt_axiom_tcp_send_fd(fd: u64, data: u64) -> u64 {
     if rt_tcp_send_all(fd, data, len) { len } else { 0 }
 }
 
+pub fn __axrt_axiom_tcp_listen_fd(port: u64) -> u64 {
+    let neg1: u64 = 0 -% 1;
+    let lfd = rt_sys_socket_tcp();
+    if rt_is_err(lfd) { return neg1; }
+    let one = rt_alloc(8);
+    rt_store32(one, 1);
+    let sol = if RawMem.is_darwin() { 65535 } else { 1 };
+    let reuse = if RawMem.is_darwin() { 4 } else { 2 };
+    let _s1 = rt_sys_setsockopt(lfd, sol, reuse, one, 4);
+    rt_free(one);
+
+    let sa = rt_alloc(32);
+    if RawMem.is_darwin() {
+        RawMem.store8(sa, 16);
+        RawMem.store8(sa + 1, 2);
+    } else {
+        RawMem.store8(sa, 2);
+        RawMem.store8(sa + 1, 0);
+    }
+    RawMem.store8(sa + 2, (port >> 8) & 255);
+    RawMem.store8(sa + 3, port & 255);
+    RawMem.store8(sa + 4, 127);
+    RawMem.store8(sa + 5, 0);
+    RawMem.store8(sa + 6, 0);
+    RawMem.store8(sa + 7, 1);
+    if rt_is_err(rt_sys_bind(lfd, sa, 16)) {
+        rt_free(sa);
+        rt_sys_close(lfd);
+        return neg1;
+    }
+    rt_free(sa);
+    if rt_is_err(rt_sys_listen(lfd, 128)) {
+        rt_sys_close(lfd);
+        return neg1;
+    }
+    lfd
+}
+
+pub fn __axrt_axiom_tcp_bound_port(lfd: u64) -> u64 {
+    let neg1: u64 = 0 -% 1;
+    if lfd == neg1 { return 0; }
+    let sa = rt_alloc(32);
+    let alen = rt_alloc(8);
+    rt_store32(alen, 16);
+    let r = rt_sys_getsockname(lfd, sa, alen);
+    let bport = if rt_is_err(r) { 0 } else { (RawMem.load8(sa + 2) << 8) | RawMem.load8(sa + 3) };
+    rt_free(sa);
+    rt_free(alen);
+    bport
+}
+
+pub fn __axrt_axiom_tcp_accept_fd(lfd: u64) -> u64 {
+    let neg1: u64 = 0 -% 1;
+    if lfd == neg1 { return neg1; }
+    while true {
+        let cfd = rt_sys_accept(lfd);
+        if rt_is_err(cfd) {
+            if cfd == (0 -% 4) { continue; }
+            return neg1;
+        }
+        return cfd;
+    }
+    neg1
+}
+
 pub fn __axrt_axiom_tcp_recv_fd(fd: u64, max_bytes: u64) -> u64 {
     let neg1: u64 = 0 -% 1;
     if fd == neg1 || max_bytes == 0 { return rt_alloc_str(0); }
@@ -3753,12 +4025,15 @@ pub fn __axrt_axiom_tcp_recv_fd(fd: u64, max_bytes: u64) -> u64 {
         let r = rt_sys_read(fd, tmp, cap);
         if rt_is_err(r) {
             if r == (0 -% 4) { continue; }
+            rt_free(tmp);
             return rt_alloc_str(0);
         }
         let out = rt_alloc_str(r);
         if r > 0 { rt_memcpy(out, tmp, r); }
+        rt_free(tmp);
         return out;
     }
+    rt_free(tmp);
     rt_alloc_str(0)
 }
 
@@ -4057,6 +4332,10 @@ pub fn __axrt_axiom_thread_join(h: u64) -> u64 {
             ret = RawMem.thread_join_os(tid);
         }
     } else {
+        let tid = RawMem.load64(h);
+        if tid != 0 {
+            let _j = RawMem.thread_join_os(tid);
+        }
         while RawMem.atomic_load(h + 24) != 0 {
             __axrt_axiom_futex_wait(h + 24, 1);
         }

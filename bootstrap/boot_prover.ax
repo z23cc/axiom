@@ -537,7 +537,11 @@ fn meaning(nid: u64) -> u64
         || (k == 8 && !number)
         || (k == 11 && AstNodes[op].kind == 43)
         || (k == 16 && !(number && (op == 50 || op == 340 || op == 341 || op == 372)))
-        || (k == 33 && !(ty == 2 && (op == 72 || op == 73)))
+        || (k == 33 && !(ty == 2 && (op == 72 || op == 73
+            || (op == 75 && ((AstNodes[AstNodes[nid].c].kind == 1 && AstNodes[AstNodes[nid].c].a < 18446744073709551615 && (AstNodes[AstNodes[nid].c].a & (AstNodes[AstNodes[nid].c].a +% 1)) == 0)
+                || (AstNodes[AstNodes[nid].b].kind == 1 && AstNodes[AstNodes[nid].b].a < 18446744073709551615 && (AstNodes[AstNodes[nid].b].a & (AstNodes[AstNodes[nid].b].a +% 1)) == 0)))
+            || (op == 78 && AstNodes[AstNodes[nid].c].kind == 1 && AstNodes[AstNodes[nid].c].a <= 62)
+            || (op == 77 && AstNodes[AstNodes[nid].c].kind == 1 && AstNodes[AstNodes[nid].c].a <= 30))))
         || (k == 43 && unsupported_proof_struct(AstNodes[nid].c)) {
         return 0;
     }
@@ -1484,15 +1488,55 @@ fn smt_term(nid: u64)
     } else if k == 1002 {
         smt_place(nid);
     } else if k == 33 {
-        if AstNodes[nid].a == 72 {
-            Out.str("(mod (+ ");
+        let bwop = AstNodes[nid].a;
+        if bwop == 75 {
+            // Bitwise `x & (2^k - 1)` is bit-exact `(mod x 2^k)` in unsigned `u64` arithmetic!
+            Out.str("(mod ");
+            if AstNodes[AstNodes[nid].c].kind == 1 {
+                smt_term(AstNodes[nid].b);
+                Out.str(" ");
+                Out.u64(AstNodes[AstNodes[nid].c].a +% 1);
+            } else {
+                smt_term(AstNodes[nid].c);
+                Out.str(" ");
+                Out.u64(AstNodes[AstNodes[nid].b].a +% 1);
+            }
+            Out.str(")");
+        } else if bwop == 78 {
+            // Logical right shift `x >> k` is bit-exact `(div x 2^k)` for `u64`!
+            let sh = AstNodes[AstNodes[nid].c].a;
+            if sh == 0 {
+                smt_term(AstNodes[nid].b);
+            } else {
+                Out.str("(div ");
+                smt_term(AstNodes[nid].b);
+                Out.str(" ");
+                Out.u64(1 << sh);
+                Out.str(")");
+            }
+        } else if bwop == 77 {
+            // Logical left shift `x << k` is `(mod (* x 2^k) 2^64)` for `u64`!
+            let sh = AstNodes[AstNodes[nid].c].a;
+            if sh == 0 {
+                smt_term(AstNodes[nid].b);
+            } else {
+                Out.str("(mod (* ");
+                smt_term(AstNodes[nid].b);
+                Out.str(" ");
+                Out.u64(1 << sh);
+                Out.str(") 18446744073709551616)");
+            }
         } else {
-            Out.str("(mod (- ");
+            if bwop == 72 {
+                Out.str("(mod (+ ");
+            } else {
+                Out.str("(mod (- ");
+            }
+            smt_term(AstNodes[nid].b);
+            Out.str(" ");
+            smt_term(AstNodes[nid].c);
+            Out.str(") 18446744073709551616)");
         }
-        smt_term(AstNodes[nid].b);
-        Out.str(" ");
-        smt_term(AstNodes[nid].c);
-        Out.str(") 18446744073709551616)");
     } else if k == 200 {
         let opened = smt_rebind("o", entry_places(nid));
         smt_term(AstNodes[nid].a);

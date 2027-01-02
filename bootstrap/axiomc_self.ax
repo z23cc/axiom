@@ -122,7 +122,12 @@ fn compile(mode: str, in_path: str, out_path: str, use_cache: bool)
         Console.print("[axiomc-self] VERIFY OK | modules:", LoadedMods.len(), "| tokens:", tokens, "| fns:", Fns.len());
         return;
     }
-    mir_optimize_all();
+    if is_exe_mode {
+        let dce_m = if is_mode(mode, "--test-exe-arm64") || is_mode(mode, "--test-exe-linux-arm64") || is_mode(mode, "--test-exe-x86_64") { 1 } else { 0 };
+        mir_optimize_all_dce(dce_m);
+    } else {
+        mir_optimize_all();
+    }
     if is_mode(mode, "--mir") {
         Out.reset();
         Out.str(mir_dump_report(false));
@@ -517,7 +522,7 @@ fn cli_try_direct_exe(src: str, out_bin: str, is_tests: bool) -> bool
     State[0].code = 5;
     let proven = prove_all();
     report_proofs(proven, false);
-    mir_optimize_all();
+    mir_optimize_all_dce(if is_tests { 1 } else { 0 });
     if is_tests {
         check_backend_tests(0);
     } else {

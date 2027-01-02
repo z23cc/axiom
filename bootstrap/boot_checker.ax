@@ -5101,10 +5101,10 @@ fn check_backend_inner(backend: u64, is_tests: bool)
             if backend != 0 && has_param_type(Fns[fi].param_head, 9) {
                 refuse_name(Fns[fi].name_tok, "", " has a callback parameter: use --obj-arm64 or --obj-x86_64");
             }
-            if backend != 0 && has_param_type(Fns[fi].param_head, 5) {
+            if backend != 0 && backend != 4 && has_param_type(Fns[fi].param_head, 5) {
                 refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> parameter: use --obj-arm64 or --obj-x86_64");
             }
-            if backend != 0 && Fns[fi].ret == 5 {
+            if backend != 0 && backend != 4 && Fns[fi].ret == 5 {
                 refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> result: use --obj-arm64 or --obj-x86_64");
             }
             if backend != 0 && has_foreign(fi) {
@@ -5133,7 +5133,12 @@ fn check_backend_inner(backend: u64, is_tests: bool)
             || (backend == 1 && Constructs[ci].wasm)
             || (backend == 2 && Constructs[ci].arm64)
             || (backend == 3 && Constructs[ci].x86_64)
-            || (backend == 4 && (Constructs[ci].wasm || ck == 32 || ck == 33 || ck == 160 || ck == 161 || ck == 270));
+            || (backend == 4 && (Constructs[ci].wasm
+                || ck == 31 || ck == 32 || ck == 33 || ck == 160 || ck == 161 || ck == 270
+                || ck == 40 || ck == 41 || ck == 42 || ck == 43
+                || ck == 21 || ck == 22 || ck == 100 || ck == 112 || ck == 113
+                || ck == 180 || ck == 181 || ck == 7 || ck == 124 || ck == 250
+                || ck == 251 || ck == 253 || ck == 254 || ck == 222 || ck == 223));
         if ok {
             ok_kind[ck] = 1;
         }

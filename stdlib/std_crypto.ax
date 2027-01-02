@@ -474,6 +474,440 @@ fn __cr_fe_to_bytes(x_in: Vec<u64>) -> str {
     sb.as_str()
 }
 
+// ---- FIPS 180-4 SHA-512 (64-bit pure Axiom, required by RFC 8032 Ed25519) ----
+
+fn __cr_rotr64(x: u64, n: u64) -> u64 {
+    (x >> n) | (x << (64 - n))
+}
+
+fn __cr_be64(s: str, off: u64) -> u64 {
+    let mut v: u64 = 0;
+    let mut i: u64 = 0;
+    while i < 8 {
+        v = (v << 8) | s.byte_at_or(off + i, 0);
+        i += 1;
+    }
+    v
+}
+
+fn __cr_sha512_k() -> Vec<u64> {
+    [
+        4794697086780616226, 8158064640168781261, 13096744586834688815, 16840607885511220156,
+        4131703408338449720, 6480981068601479193, 10538285296894168987, 12329834152419229976,
+        15566598209576043074, 1334009975649890238, 2608012711638119052, 6128411473006802146,
+        8268148722764581231, 9286055187155687089, 11230858885718282805, 13951009754708518548,
+        16472876342353939154, 17275323862435702243, 1135362057144423861, 2597628984639134821,
+        3308224258029322869, 5365058923640841347, 6679025012923562964, 8573033837759648693,
+        10970295158949994411, 12119686244451234320, 12683024718118986047, 13788192230050041572,
+        14330467153632333762, 15395433587784984357, 489312712824947311, 1452737877330783856,
+        2861767655752347644, 3322285676063803686, 5560940570517711597, 5996557281743188959,
+        7280758554555802590, 8532644243296465576, 9350256976987008742, 10552545826968843579,
+        11727347734174303076, 12113106623233404929, 14000437183269869457, 14369950271660146224,
+        15101387698204529176, 15463397548674623760, 17586052441742319658, 1182934255886127544,
+        1847814050463011016, 2177327727835720531, 2830643537854262169, 3796741975233480872,
+        4115178125766777443, 5681478168544905931, 6601373596472566643, 7507060721942968483,
+        8399075790359081724, 8693463985226723168, 9568029438360202098, 10144078919501101548,
+        10430055236837252648, 11840083180663258601, 13761210420658862357, 14299343276471374635,
+        14566680578165727644, 15097957966210449927, 16922976911328602910, 17689382322260857208,
+        500013540394364858, 748580250866718886, 1242879168328830382, 1977374033974150939,
+        2944078676154940804, 3659926193048069267, 4368137639120453308, 4836135668995329356,
+        5532061633213252278, 6448918945643986474, 6902733635092675308, 7801388544844847127
+    ]
+}
+
+fn __cr_sha512_raw(msg: str) -> str {
+    let k = __cr_sha512_k();
+    let mut h0: u64 = 7640891576956012808;
+    let mut h1: u64 = 13503953896175478587;
+    let mut h2: u64 = 4354685564936845355;
+    let mut h3: u64 = 11912009170470909681;
+    let mut h4: u64 = 5840696475078001361;
+    let mut h5: u64 = 11170449401992604703;
+    let mut h6: u64 = 2270897969802886507;
+    let mut h7: u64 = 6620516959819538809;
+
+    let mlen = msg.len();
+    let rem = (mlen + 17) % 128;
+    let pad_zeros = if rem == 0 { 0 } else { 128 - rem };
+    let mut padded = StrBuf.with_capacity(mlen + 1 + pad_zeros + 16);
+    padded.push_str(msg);
+    padded.push_byte(128);
+    let mut zi: u64 = 0;
+    while zi < pad_zeros + 8 { padded.push_byte(0); zi += 1; }
+    let bits = mlen *% 8;
+    let mut bi: u64 = 0;
+    while bi < 8 {
+        padded.push_byte((bits >> ((7 - bi) * 8)) & 255);
+        bi += 1;
+    }
+    let ps = padded.as_str();
+    let plen = ps.len();
+    let mut w: Vec<u64> = Vec.with_capacity(80);
+    let mut wi: u64 = 0;
+    while wi < 80 { w.push(0); wi += 1; }
+
+    let mut off: u64 = 0;
+    while off < plen {
+        let mut i: u64 = 0;
+        while i < 16 {
+            w[i] = __cr_be64(ps, off + i * 8);
+            i += 1;
+        }
+        while i < 80 {
+            let s0 = __cr_rotr64(w[i - 15], 1) ^ __cr_rotr64(w[i - 15], 8) ^ (w[i - 15] >> 7);
+            let s1 = __cr_rotr64(w[i - 2], 19) ^ __cr_rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16] +% s0 +% w[i - 7] +% s1;
+            i += 1;
+        }
+        let mut a = h0; let mut b = h1; let mut c = h2; let mut d = h3;
+        let mut e = h4; let mut f = h5; let mut g = h6; let mut h = h7;
+        i = 0;
+        while i < 80 {
+            let S1 = __cr_rotr64(e, 14) ^ __cr_rotr64(e, 18) ^ __cr_rotr64(e, 41);
+            let ch = (e & f) ^ ((e ^ (0 -% 1)) & g);
+            let t1 = h +% S1 +% ch +% k[i] +% w[i];
+            let S0 = __cr_rotr64(a, 28) ^ __cr_rotr64(a, 34) ^ __cr_rotr64(a, 39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = S0 +% maj;
+            h = g; g = f; f = e; e = d +% t1;
+            d = c; c = b; b = a; a = t1 +% t2;
+            i += 1;
+        }
+        h0 +%= a; h1 +%= b; h2 +%= c; h3 +%= d;
+        h4 +%= e; h5 +%= f; h6 +%= g; h7 +%= h;
+        off += 128;
+    }
+    let hw: Vec<u64> = [h0, h1, h2, h3, h4, h5, h6, h7];
+    let mut out = StrBuf.with_capacity(64);
+    let mut j: u64 = 0;
+    while j < 8 {
+        let v = hw[j];
+        let mut b: u64 = 0;
+        while b < 8 {
+            out.push_byte((v >> ((7 - b) * 8)) & 255);
+            b += 1;
+        }
+        j += 1;
+    }
+    out.as_str()
+}
+
+// ---- RFC 8032 Ed25519 Digital Signatures (Twisted Edwards Curve25519, 100% pure Axiom) ----
+// Extended homogeneous coordinates `(X:Y:Z:T)` packed into a 64-element `Vec<u64>`
+// (`X=[0..16], Y=[16..32], Z=[32..48], T=[48..64]`).
+
+fn __cr_ed_d() -> Vec<u64> {
+    [30883, 4953, 19914, 30187, 55467, 16705, 2637, 112, 59544, 30585, 16505, 36039, 65139, 11119, 27886, 20995]
+}
+
+fn __cr_ed_d2() -> Vec<u64> {
+    [61785, 9906, 39828, 60374, 45398, 33411, 5274, 224, 53552, 61171, 33010, 6542, 64743, 22239, 55772, 9222]
+}
+
+fn __cr_ed_sqrt_m1() -> Vec<u64> {
+    [41136, 18958, 6951, 50414, 58488, 44335, 6150, 12099, 55207, 15867, 153, 11085, 57099, 20417, 9344, 11139]
+}
+
+fn __cr_ed_identity() -> Vec<u64> {
+    let mut p: Vec<u64> = Vec.with_capacity(64);
+    let mut i: u64 = 0;
+    while i < 64 { p.push(0); i += 1; }
+    p[16] = 1; // Y = 1
+    p[32] = 1; // Z = 1
+    p
+}
+
+fn __cr_ed_basepoint() -> Vec<u64> {
+    let bx: Vec<u64> = [54554, 36645, 11616, 51542, 42930, 38181, 51040, 26924, 56412, 64982, 57905, 49316, 21502, 52590, 14035, 8553];
+    let by: Vec<u64> = [26200, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214];
+    let bt: Vec<u64> = [56739, 42423, 35507, 28126, 21237, 30545, 40832, 8432, 58237, 25771, 20110, 26346, 30309, 55179, 24335, 26503];
+    let mut p: Vec<u64> = Vec.with_capacity(64);
+    let mut i: u64 = 0;
+    while i < 16 { p.push(bx[i]); i += 1; }
+    i = 0;
+    while i < 16 { p.push(by[i]); i += 1; }
+    p.push(1);
+    i = 1;
+    while i < 16 { p.push(0); i += 1; }
+    i = 0;
+    while i < 16 { p.push(bt[i]); i += 1; }
+    p
+}
+
+fn __cr_ed_get_fe(p: Vec<u64>, base: u64, mut dst: Vec<u64>) {
+    let mut i: u64 = 0;
+    while i < 16 { dst[i] = p[base + i]; i += 1; }
+}
+
+fn __cr_ed_set_fe(mut p: Vec<u64>, base: u64, src: Vec<u64>) {
+    let mut i: u64 = 0;
+    while i < 16 { p[base + i] = src[i]; i += 1; }
+}
+
+// Unified complete twisted Edwards point addition (Hisil et al. 2008; handles doubling & identity!).
+fn __cr_ed_add(p1: Vec<u64>, p2: Vec<u64>, d2: Vec<u64>, mut tmp: Vec<u64>) -> Vec<u64> {
+    let mut x1 = __cr_fe_zero(); let mut y1 = __cr_fe_zero(); let mut z1 = __cr_fe_zero(); let mut t1 = __cr_fe_zero();
+    let mut x2 = __cr_fe_zero(); let mut y2 = __cr_fe_zero(); let mut z2 = __cr_fe_zero(); let mut t2 = __cr_fe_zero();
+    __cr_ed_get_fe(p1, 0, mut x1); __cr_ed_get_fe(p1, 16, mut y1); __cr_ed_get_fe(p1, 32, mut z1); __cr_ed_get_fe(p1, 48, mut t1);
+    __cr_ed_get_fe(p2, 0, mut x2); __cr_ed_get_fe(p2, 16, mut y2); __cr_ed_get_fe(p2, 32, mut z2); __cr_ed_get_fe(p2, 48, mut t2);
+
+    let mut u1 = __cr_fe_zero(); let mut u2 = __cr_fe_zero();
+    let mut a = __cr_fe_zero(); let mut b = __cr_fe_zero();
+    let mut c = __cr_fe_zero(); let mut d = __cr_fe_zero();
+    let mut e = __cr_fe_zero(); let mut f = __cr_fe_zero();
+    let mut g = __cr_fe_zero(); let mut h = __cr_fe_zero();
+
+    __cr_fe_sub(y1, x1, mut u1);
+    __cr_fe_sub(y2, x2, mut u2);
+    __cr_fe_mul(u1, u2, mut a, mut tmp);
+
+    __cr_fe_add(y1, x1, mut u1);
+    __cr_fe_add(y2, x2, mut u2);
+    __cr_fe_mul(u1, u2, mut b, mut tmp);
+
+    __cr_fe_mul(t1, d2, mut u1, mut tmp);
+    __cr_fe_mul(u1, t2, mut c, mut tmp);
+
+    __cr_fe_mul(z1, z2, mut u1, mut tmp);
+    __cr_fe_add(u1, u1, mut d);
+
+    __cr_fe_sub(b, a, mut e);
+    __cr_fe_sub(d, c, mut f);
+    __cr_fe_add(d, c, mut g);
+    __cr_fe_add(b, a, mut h);
+
+    let mut x3 = __cr_fe_zero(); let mut y3 = __cr_fe_zero(); let mut z3 = __cr_fe_zero(); let mut t3 = __cr_fe_zero();
+    __cr_fe_mul(e, f, mut x3, mut tmp);
+    __cr_fe_mul(g, h, mut y3, mut tmp);
+    __cr_fe_mul(f, g, mut z3, mut tmp);
+    __cr_fe_mul(e, h, mut t3, mut tmp);
+
+    let mut out = __cr_ed_identity();
+    __cr_ed_set_fe(mut out, 0, x3);
+    __cr_ed_set_fe(mut out, 16, y3);
+    __cr_ed_set_fe(mut out, 32, z3);
+    __cr_ed_set_fe(mut out, 48, t3);
+    out
+}
+
+fn __cr_ed_scalarmul(pt: Vec<u64>, scalar32: Vec<u64>) -> Vec<u64> {
+    let d2 = __cr_ed_d2();
+    let mut tmp: Vec<u64> = Vec.with_capacity(31);
+    let mut i: u64 = 0;
+    while i < 31 { tmp.push(0); i += 1; }
+    let mut acc = __cr_ed_identity();
+    let mut cur = pt.clone();
+    let mut bit: u64 = 0;
+    while bit < 256 {
+        let b = (scalar32[bit >> 3] >> (bit & 7)) & 1;
+        if b != 0 {
+            acc = __cr_ed_add(acc, cur, d2, mut tmp);
+        }
+        cur = __cr_ed_add(cur, cur, d2, mut tmp);
+        bit += 1;
+    }
+    acc
+}
+
+fn __cr_ed_encode(pt: Vec<u64>) -> str {
+    let mut x = __cr_fe_zero(); let mut y = __cr_fe_zero(); let mut z = __cr_fe_zero();
+    let mut zi = __cr_fe_zero(); let mut ax = __cr_fe_zero(); let mut ay = __cr_fe_zero();
+    let mut tmp: Vec<u64> = Vec.with_capacity(31);
+    let mut i: u64 = 0;
+    while i < 31 { tmp.push(0); i += 1; }
+    __cr_ed_get_fe(pt, 0, mut x);
+    __cr_ed_get_fe(pt, 16, mut y);
+    __cr_ed_get_fe(pt, 32, mut z);
+    __cr_fe_inv(z, mut zi, mut tmp);
+    __cr_fe_mul(x, zi, mut ax, mut tmp);
+    __cr_fe_mul(y, zi, mut ay, mut tmp);
+    let xb = __cr_fe_to_bytes(ax);
+    let yb = __cr_fe_to_bytes(ay);
+    let sign = (xb.byte_at_or(0, 0) & 1) << 7;
+    let mut sb = StrBuf.with_capacity(32);
+    i = 0;
+    while i < 31 { sb.push_byte(yb.byte_at_or(i, 0)); i += 1; }
+    sb.push_byte((yb.byte_at_or(31, 0) & 127) | sign);
+    sb.as_str()
+}
+
+fn __cr_ed_pow22523(z: Vec<u64>, mut out: Vec<u64>, mut tmp: Vec<u64>) {
+    // z^(2^252 - 3) mod (2^255 - 19): bits 0..251 are all 1 EXCEPT bit 1 is 0!
+    let mut cur = __cr_fe_zero();
+    let mut nxt = __cr_fe_zero();
+    let mut i: u64 = 0;
+    while i < 16 { cur[i] = z[i]; out[i] = 0; i += 1; }
+    out[0] = 1;
+    let mut bit: u64 = 0;
+    while bit < 252 {
+        if bit != 1 {
+            __cr_fe_mul(out, cur, mut nxt, mut tmp);
+            i = 0;
+            while i < 16 { out[i] = nxt[i]; i += 1; }
+        }
+        __cr_fe_mul(cur, cur, mut nxt, mut tmp);
+        i = 0;
+        while i < 16 { cur[i] = nxt[i]; i += 1; }
+        bit += 1;
+    }
+}
+
+fn __cr_ed_decode(enc32: str, mut ok_out: Vec<u64>) -> Vec<u64> {
+    ok_out[0] = 0;
+    if enc32.len() != 32 { return __cr_ed_identity(); }
+    let sign = (enc32.byte_at_or(31, 0) >> 7) & 1;
+    let mut y = __cr_fe_zero();
+    let mut i: u64 = 0;
+    while i < 16 {
+        let lo = enc32.byte_at_or(i * 2, 0);
+        let mut hi = enc32.byte_at_or(i * 2 + 1, 0);
+        if i == 15 { hi &= 127; }
+        y[i] = lo | (hi << 8);
+        i += 1;
+    }
+    let mut tmp: Vec<u64> = Vec.with_capacity(31);
+    i = 0;
+    while i < 31 { tmp.push(0); i += 1; }
+    let mut y2 = __cr_fe_zero();
+    let mut one = __cr_fe_zero(); one[0] = 1;
+    let mut u = __cr_fe_zero();
+    let mut v = __cr_fe_zero();
+    let mut v2 = __cr_fe_zero();
+    let mut v3 = __cr_fe_zero();
+    let mut v7 = __cr_fe_zero();
+    let mut uv3 = __cr_fe_zero();
+    let mut uv7 = __cr_fe_zero();
+    let mut pw = __cr_fe_zero();
+    let mut x = __cr_fe_zero();
+    let mut x2 = __cr_fe_zero();
+    let mut vx2 = __cr_fe_zero();
+    let d = __cr_ed_d();
+
+    __cr_fe_mul(y, y, mut y2, mut tmp);
+    __cr_fe_sub(y2, one, mut u);
+    __cr_fe_mul(d, y2, mut v2, mut tmp);
+    __cr_fe_add(v2, one, mut v);
+    __cr_fe_mul(v, v, mut v2, mut tmp);
+    __cr_fe_mul(v2, v, mut v3, mut tmp);
+    __cr_fe_mul(v3, v3, mut v7, mut tmp);
+    __cr_fe_mul(v7, v, mut uv7, mut tmp); // v^7
+    __cr_fe_mul(u, v3, mut uv3, mut tmp);
+    __cr_fe_mul(u, uv7, mut v7, mut tmp); // u * v^7
+    __cr_ed_pow22523(v7, mut pw, mut tmp);
+    __cr_fe_mul(uv3, pw, mut x, mut tmp);
+
+    __cr_fe_mul(x, x, mut x2, mut tmp);
+    __cr_fe_mul(v, x2, mut vx2, mut tmp);
+    let u_bytes = __cr_fe_to_bytes(u);
+    if !Crypto.ct_eq(__cr_fe_to_bytes(vx2), u_bytes) {
+        let mut x_alt = __cr_fe_zero();
+        __cr_fe_mul(x, __cr_ed_sqrt_m1(), mut x_alt, mut tmp);
+        i = 0;
+        while i < 16 { x[i] = x_alt[i]; i += 1; }
+        __cr_fe_mul(x, x, mut x2, mut tmp);
+        __cr_fe_mul(v, x2, mut vx2, mut tmp);
+        if !Crypto.ct_eq(__cr_fe_to_bytes(vx2), u_bytes) {
+            return __cr_ed_identity();
+        }
+    }
+    let xb = __cr_fe_to_bytes(x);
+    if (xb.byte_at_or(0, 0) & 1) != sign {
+        let mut zero = __cr_fe_zero();
+        let mut nx = __cr_fe_zero();
+        __cr_fe_sub(zero, x, mut nx);
+        i = 0;
+        while i < 16 { x[i] = nx[i]; i += 1; }
+    }
+    let mut t = __cr_fe_zero();
+    __cr_fe_mul(x, y, mut t, mut tmp);
+    let mut pt = __cr_ed_identity();
+    __cr_ed_set_fe(mut pt, 0, x);
+    __cr_ed_set_fe(mut pt, 16, y);
+    __cr_ed_set_fe(mut pt, 32, one);
+    __cr_ed_set_fe(mut pt, 48, t);
+    ok_out[0] = 1;
+    pt
+}
+
+// Exact bit-by-bit 512-bit reduction mod L = 2^252 + 27742317777372353535851937790883648493.
+fn __cr_sc_reduce_bytes(src: Vec<u64>) -> Vec<u64> {
+    let l0: u64 = 6346243789798364141;
+    let l1: u64 = 1503914060200516822;
+    let l2: u64 = 0;
+    let l3: u64 = 1152921504606846976;
+    let mut r0: u64 = 0; let mut r1: u64 = 0; let mut r2: u64 = 0; let mut r3: u64 = 0;
+    let nbits = src.len() * 8;
+    let mut bi = nbits;
+    while bi > 0 {
+        bi -= 1;
+        let bit = (src[bi >> 3] >> (bi & 7)) & 1;
+        let c0 = r0 >> 63; r0 = (r0 << 1) | bit;
+        let c1 = r1 >> 63; r1 = (r1 << 1) | c0;
+        let c2 = r2 >> 63; r2 = (r2 << 1) | c1;
+        r3 = (r3 << 1) | c2;
+        let ge = r3 > l3 || (r3 == l3 && (r2 > l2 || (r2 == l2 && (r1 > l1 || (r1 == l1 && r0 >= l0)))));
+        if ge {
+            let b0 = if r0 < l0 { 1 } else { 0 };
+            r0 -%= l0;
+            let b1 = if r1 < l1 || (r1 == l1 && b0 != 0) { 1 } else { 0 };
+            r1 = (r1 -% l1) -% b0;
+            let b2 = if r2 < l2 || (r2 == l2 && b1 != 0) { 1 } else { 0 };
+            r2 = (r2 -% l2) -% b1;
+            r3 = (r3 -% l3) -% b2;
+        }
+    }
+    let rw: Vec<u64> = [r0, r1, r2, r3];
+    let mut out: Vec<u64> = Vec.with_capacity(32);
+    let mut w: u64 = 0;
+    while w < 4 {
+        let v = rw[w];
+        let mut j: u64 = 0;
+        while j < 8 {
+            out.push((v >> (j * 8)) & 255);
+            j += 1;
+        }
+        w += 1;
+    }
+    out
+}
+
+fn __cr_sc_muladd(a: Vec<u64>, b: Vec<u64>, c: Vec<u64>) -> Vec<u64> {
+    let mut acc: Vec<u64> = Vec.with_capacity(65);
+    let mut i: u64 = 0;
+    while i < 65 { acc.push(0); i += 1; }
+    i = 0;
+    while i < 32 {
+        acc[i] = c[i];
+        i += 1;
+    }
+    i = 0;
+    while i < 32 {
+        let ai = a[i];
+        let mut j: u64 = 0;
+        while j < 32 {
+            acc[i + j] +%= ai *% b[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut carry: u64 = 0;
+    i = 0;
+    while i < 65 {
+        let v = acc[i] +% carry;
+        acc[i] = v & 255;
+        carry = v >> 8;
+        i += 1;
+    }
+    __cr_sc_reduce_bytes(acc)
+}
+
+fn __cr_str_to_vec(s: str, n: u64) -> Vec<u64> {
+    let mut v: Vec<u64> = Vec.with_capacity(n);
+    let mut i: u64 = 0;
+    while i < n { v.push(s.byte_at_or(i, 0)); i += 1; }
+    v
+}
+
 pub struct Crypto {
     _unused: u64,
 }
@@ -698,6 +1132,88 @@ impl Crypto {
         __cr_fe_inv(z2, mut t1, mut tmp);
         __cr_fe_mul(x2, t1, mut t2, mut tmp);
         __cr_fe_to_bytes(t2)
+    }
+
+    /// Computes the raw 64-byte FIPS 180-4 SHA-512 digest of `s`.
+    pub fn sha512_raw(s: str) -> str {
+        __cr_sha512_raw(s)
+    }
+
+    /// Computes the lowercase 128-hex-character FIPS 180-4 SHA-512 digest of `s`.
+    pub fn sha512_hex(s: str) -> str {
+        __cr_raw_to_hex(__cr_sha512_raw(s))
+    }
+
+    /// RFC 8032 Ed25519 public key derivation (32-byte seed -> 32-byte raw public key).
+    pub fn ed25519_public(seed32: str) -> str {
+        let h = __cr_sha512_raw(seed32);
+        let mut a = __cr_str_to_vec(h, 32);
+        a[0] &= 248;
+        a[31] = (a[31] & 63) | 64;
+        let pub_pt = __cr_ed_scalarmul(__cr_ed_basepoint(), a);
+        __cr_ed_encode(pub_pt)
+    }
+
+    /// RFC 8032 Ed25519 deterministic signature (32-byte seed + msg -> 64-byte raw signature).
+    pub fn ed25519_sign(seed32: str, msg: str) -> str {
+        let h = __cr_sha512_raw(seed32);
+        let mut a = __cr_str_to_vec(h, 32);
+        a[0] &= 248;
+        a[31] = (a[31] & 63) | 64;
+        let pub_bytes = __cr_ed_encode(__cr_ed_scalarmul(__cr_ed_basepoint(), a));
+
+        let mut r_in = StrBuf.with_capacity(32 + msg.len());
+        r_in.push_slice(h, 32, 64);
+        r_in.push_str(msg);
+        let r = __cr_sc_reduce_bytes(__cr_str_to_vec(__cr_sha512_raw(r_in.as_str()), 64));
+        let r_enc = __cr_ed_encode(__cr_ed_scalarmul(__cr_ed_basepoint(), r));
+
+        let mut k_in = StrBuf.with_capacity(64 + msg.len());
+        k_in.push_str(r_enc);
+        k_in.push_str(pub_bytes);
+        k_in.push_str(msg);
+        let k = __cr_sc_reduce_bytes(__cr_str_to_vec(__cr_sha512_raw(k_in.as_str()), 64));
+        let s_vec = __cr_sc_muladd(k, a, r);
+
+        let mut sig = StrBuf.with_capacity(64);
+        sig.push_str(r_enc);
+        let mut i: u64 = 0;
+        while i < 32 { sig.push_byte(s_vec[i]); i += 1; }
+        sig.as_str()
+    }
+
+    /// RFC 8032 Ed25519 signature verification (32-byte pubkey + msg + 64-byte sig -> bool).
+    pub fn ed25519_verify(pub32: str, msg: str, sig64: str) -> bool {
+        if pub32.len() != 32 || sig64.len() != 64 { return false; }
+        let r_enc = sig64.slice(0, 32);
+        let s_bytes = __cr_str_to_vec(sig64.slice(32, 64), 32);
+        // Reject non-canonical S >= L per RFC 8032 §5.1.7.
+        let s_red = __cr_sc_reduce_bytes(s_bytes);
+        let mut i: u64 = 0;
+        while i < 32 {
+            if s_bytes[i] != s_red[i] { return false; }
+            i += 1;
+        }
+        let mut ok_a: Vec<u64> = [0];
+        let a_pt = __cr_ed_decode(pub32, mut ok_a);
+        if ok_a[0] == 0 { return false; }
+        let mut ok_r: Vec<u64> = [0];
+        let r_pt = __cr_ed_decode(r_enc, mut ok_r);
+        if ok_r[0] == 0 { return false; }
+
+        let mut k_in = StrBuf.with_capacity(64 + msg.len());
+        k_in.push_str(r_enc);
+        k_in.push_str(pub32);
+        k_in.push_str(msg);
+        let k = __cr_sc_reduce_bytes(__cr_str_to_vec(__cr_sha512_raw(k_in.as_str()), 64));
+
+        let lhs = __cr_ed_scalarmul(__cr_ed_basepoint(), s_bytes);
+        let ka = __cr_ed_scalarmul(a_pt, k);
+        let mut tmp: Vec<u64> = Vec.with_capacity(31);
+        i = 0;
+        while i < 31 { tmp.push(0); i += 1; }
+        let rhs = __cr_ed_add(r_pt, ka, __cr_ed_d2(), mut tmp);
+        Crypto.ct_eq(__cr_ed_encode(lhs), __cr_ed_encode(rhs))
     }
 
     /// RFC 7748 X25519 public key derivation (`x25519(scalar32, basepoint=9)`).

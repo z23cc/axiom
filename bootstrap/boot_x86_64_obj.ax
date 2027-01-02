@@ -1205,6 +1205,10 @@ fn emit_x86_64_obj_inner(src_mode: u64, exe_mode: u64, strict_exe: bool) -> u64
 
     let mut num_digits: Vec<u64> = [];
     let mut num_offs: Vec<u64> = [];
+    let mut bt_start: Vec<u64> = [];
+    let mut bt_lbl_s: Vec<u64> = [];
+    let mut bt_lbl_l: Vec<u64> = [];
+    let mut bt_end_text: u64 = 0;
 
     let mut key_buf = StrBuf.with_capacity(64);
     let mut cur_sec: u64 = 1; // 1 = .text, 2 = .rodata, 3 = .bss
@@ -1220,6 +1224,13 @@ fn emit_x86_64_obj_inner(src_mode: u64, exe_mode: u64, strict_exe: bool) -> u64
             line_end -= 1;
         }
         let p = x64o_skip_ws(s, pos, line_end);
+        if exe_mode != 0 && p + 8 < line_end && s.byte_at_or(p, 0) == 35 && s.slice_eq(p, p + 8, "# @axfn ") {
+            bt_start.push(CodeBytes.len());
+            bt_lbl_s.push(p + 8);
+            bt_lbl_l.push(line_end - (p + 8));
+        } else if exe_mode != 0 && p + 11 == line_end && s.byte_at_or(p, 0) == 35 && s.slice_eq(p, line_end, "# @axfn_end") {
+            bt_end_text = CodeBytes.len();
+        }
         if p < line_end && s.byte_at_or(p, 0) != 35 {
             let te = x64o_tok_end(s, p, line_end);
             // Label check: ends with `:` (even if starts with `.` like `.L79:` or `.Lstr_0:`)
@@ -1426,6 +1437,56 @@ fn emit_x86_64_obj_inner(src_mode: u64, exe_mode: u64, strict_exe: bool) -> u64
         fi += 1;
     }
 
+    // Pack zero-relocation ASLR-safe `AXSYMTAB` into `.rodata` for symbolicated panic backtraces.
+    if exe_mode != 0 && bt_start.len() > 0 {
+        let symtab_id1 = sym_map.get_or("ax_symtab", 0);
+        let anchor_id1 = sym_map.get_or("ax_fault_1", 0);
+        if symtab_id1 != 0 && anchor_id1 != 0 {
+            while (rodata.len() & 7) != 0 { rodata.push(0); }
+            let st_off = rodata.len();
+            sym_off[symtab_id1 - 1] = st_off;
+            let nb = bt_start.len();
+            let anc = sym_off[anchor_id1 - 1];
+            let end_lim = if bt_end_text > 0 { bt_end_text } else { CodeBytes.len() };
+            let mut h_vals: Vec<u64> = [4708605823879790914, nb, anc];
+            let mut hi: u64 = 0;
+            while hi < 3 {
+                let mut v = h_vals[hi];
+                let mut b: u64 = 0;
+                while b < 8 { rodata.push(v & 255); v >>= 8; b += 1; }
+                hi += 1;
+            }
+            let mut cur_str_off = 24 + nb * 24;
+            let mut bi: u64 = 0;
+            while bi < nb {
+                let s_off = bt_start[bi];
+                let e_off = if bi + 1 < nb { bt_start[bi + 1] } else { end_lim };
+                let mut ev: Vec<u64> = [s_off, e_off, cur_str_off];
+                let mut ei: u64 = 0;
+                while ei < 3 {
+                    let mut v = ev[ei];
+                    let mut b: u64 = 0;
+                    while b < 8 { rodata.push(v & 255); v >>= 8; b += 1; }
+                    ei += 1;
+                }
+                cur_str_off += bt_lbl_l[bi] + 1;
+                bi += 1;
+            }
+            bi = 0;
+            while bi < nb {
+                let ls = bt_lbl_s[bi];
+                let ll = bt_lbl_l[bi];
+                let mut ci: u64 = 0;
+                while ci < ll {
+                    rodata.push(s.byte_at_or(ls + ci, 0));
+                    ci += 1;
+                }
+                rodata.push(0);
+                bi += 1;
+            }
+        }
+    }
+
     // Direct standalone Windows x86_64 PE32+ executable (`--exe-win-x86_64`, ZERO `cc`/`ld`/`msvc`!).
     if exe_mode == 2 {
         let text_rva: u64 = 4096; // 0x1000
@@ -1439,15 +1500,21 @@ fn emit_x86_64_obj_inner(src_mode: u64, exe_mode: u64, strict_exe: bool) -> u64
         let imp_off = x64o_align(rodata_size, 16);
         let imp_rva = rdata_rva + imp_off;
         let ilt_rva = imp_rva + 40;
-        let iat_rva = imp_rva + 88;
-        let dll_name_rva = imp_rva + 136;
-        let hn_exit_rva = imp_rva + 152;
-        let hn_std_rva = imp_rva + 168;
-        let hn_wr_rva = imp_rva + 184;
-        let hn_va_rva = imp_rva + 200;
-        let hn_vf_rva = imp_rva + 216;
+        let iat_rva = imp_rva + 136;
+        let dll_name_rva = imp_rva + 232;
+        let hn_exit_rva = imp_rva + 248;
+        let hn_std_rva = imp_rva + 272;
+        let hn_wr_rva = imp_rva + 296;
+        let hn_va_rva = imp_rva + 320;
+        let hn_vf_rva = imp_rva + 344;
+        let hn_ct_rva = imp_rva + 368;
+        let hn_wfso_rva = imp_rva + 392;
+        let hn_ch_rva = imp_rva + 416;
+        let hn_slp_rva = imp_rva + 440;
+        let hn_swt_rva = imp_rva + 464;
+        let hn_gtid_rva = imp_rva + 488;
 
-        let rdata_vsz = imp_off + 240;
+        let rdata_vsz = imp_off + 512;
         let rdata_raw_off = text_raw_off + text_raw_sz;
         let rdata_raw_sz = x64o_align(rdata_vsz, 512);
         let rdata_v_span = x64o_align(rdata_vsz, 4096);
@@ -1483,6 +1550,18 @@ fn emit_x86_64_obj_inner(src_mode: u64, exe_mode: u64, strict_exe: bool) -> u64
                     target_rva = iat_rva + 24;
                 } else if s.slice_eq(ns, ne, "__imp_VirtualFree") {
                     target_rva = iat_rva + 32;
+                } else if s.slice_eq(ns, ne, "__imp_CreateThread") {
+                    target_rva = iat_rva + 40;
+                } else if s.slice_eq(ns, ne, "__imp_WaitForSingleObject") {
+                    target_rva = iat_rva + 48;
+                } else if s.slice_eq(ns, ne, "__imp_CloseHandle") {
+                    target_rva = iat_rva + 56;
+                } else if s.slice_eq(ns, ne, "__imp_Sleep") {
+                    target_rva = iat_rva + 64;
+                } else if s.slice_eq(ns, ne, "__imp_SwitchToThread") {
+                    target_rva = iat_rva + 72;
+                } else if s.slice_eq(ns, ne, "__imp_GetCurrentThreadId") {
+                    target_rva = iat_rva + 80;
                 } else {
                     let mut ubuf = StrBuf.with_capacity(64);
                     ubuf.push_slice(s, ns, ne);
@@ -1556,7 +1635,7 @@ fn emit_x86_64_obj_inner(src_mode: u64, exe_mode: u64, strict_exe: bool) -> u64
             out_u32le(0); out_u32le(0);
             ddi += 1;
         }
-        out_u32le(iat_rva); out_u32le(48);  // [12] IAT
+        out_u32le(iat_rva); out_u32le(96);  // [12] IAT
         out_u32le(0); out_u32le(0);         // [13] Delay Import
         out_u32le(0); out_u32le(0);         // [14] CLR Runtime
         out_u32le(0); out_u32le(0);         // [15] Reserved
@@ -1585,28 +1664,46 @@ fn emit_x86_64_obj_inner(src_mode: u64, exe_mode: u64, strict_exe: bool) -> u64
         out_u32le(dll_name_rva); // Name ("KERNEL32.dll")
         out_u32le(iat_rva);      // FirstThunk (IAT)
         out_u32le(0); out_u32le(0); out_u32le(0); out_u32le(0); out_u32le(0);
-        // ILT (48 bytes: 5 RVAs + NULL)
+        // ILT (96 bytes: 11 RVAs + NULL)
         out_u64le(hn_exit_rva);
         out_u64le(hn_std_rva);
         out_u64le(hn_wr_rva);
         out_u64le(hn_va_rva);
         out_u64le(hn_vf_rva);
+        out_u64le(hn_ct_rva);
+        out_u64le(hn_wfso_rva);
+        out_u64le(hn_ch_rva);
+        out_u64le(hn_slp_rva);
+        out_u64le(hn_swt_rva);
+        out_u64le(hn_gtid_rva);
         out_u64le(0);
-        // IAT (48 bytes: identical to ILT; patched by Windows loader at load time)
+        // IAT (96 bytes: identical to ILT; patched by Windows loader at load time)
         out_u64le(hn_exit_rva);
         out_u64le(hn_std_rva);
         out_u64le(hn_wr_rva);
         out_u64le(hn_va_rva);
         out_u64le(hn_vf_rva);
+        out_u64le(hn_ct_rva);
+        out_u64le(hn_wfso_rva);
+        out_u64le(hn_ch_rva);
+        out_u64le(hn_slp_rva);
+        out_u64le(hn_swt_rva);
+        out_u64le(hn_gtid_rva);
         out_u64le(0);
-        // DLL name (16 bytes at +136)
+        // DLL name (16 bytes at +232)
         x64o_pe_str_pad("KERNEL32.dll", 16);
-        // Hint/Name entries (16 bytes each at +152, +168, +184, +200, +216 -> +232)
-        x64o_out_u16le(0); x64o_pe_str_pad("ExitProcess", 14);
-        x64o_out_u16le(0); x64o_pe_str_pad("GetStdHandle", 14);
-        x64o_out_u16le(0); x64o_pe_str_pad("WriteFile", 14);
-        x64o_out_u16le(0); x64o_pe_str_pad("VirtualAlloc", 14);
-        x64o_out_u16le(0); x64o_pe_str_pad("VirtualFree", 14);
+        // Hint/Name entries (24 bytes each at +248..+512)
+        x64o_out_u16le(0); x64o_pe_str_pad("ExitProcess", 22);
+        x64o_out_u16le(0); x64o_pe_str_pad("GetStdHandle", 22);
+        x64o_out_u16le(0); x64o_pe_str_pad("WriteFile", 22);
+        x64o_out_u16le(0); x64o_pe_str_pad("VirtualAlloc", 22);
+        x64o_out_u16le(0); x64o_pe_str_pad("VirtualFree", 22);
+        x64o_out_u16le(0); x64o_pe_str_pad("CreateThread", 22);
+        x64o_out_u16le(0); x64o_pe_str_pad("WaitForSingleObject", 22);
+        x64o_out_u16le(0); x64o_pe_str_pad("CloseHandle", 22);
+        x64o_out_u16le(0); x64o_pe_str_pad("Sleep", 22);
+        x64o_out_u16le(0); x64o_pe_str_pad("SwitchToThread", 22);
+        x64o_out_u16le(0); x64o_pe_str_pad("GetCurrentThreadId", 22);
 
         x64o_pad_to(rdata_raw_off + rdata_raw_sz);
         return Out.len();

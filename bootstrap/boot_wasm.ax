@@ -146,62 +146,227 @@ fn wasm_bit_wrap_op(op: u64, op_ty: u64)
     else if op == 78 { put(if op_ty == 7 { 135 } else { 136 }); } // >> -> i64.shr_s / i64.shr_u
 }
 
-fn wasm_expr(nid: u64, fn_base: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, Io, Out, Console }
+fn wasm_is_struct(ty: u64) -> bool {
+    ty < 2147483648 && ty >= 101 && ty % 2 == 1
+}
+
+fn wasm_struct_fields(ty: u64) -> u64
+    uses { AstNodes }
+{
+    AstNodes[(ty - 101) / 2].b
+}
+
+fn wasm_maybe_copy_struct(rhs: u64, rt_base: u64)
+    uses { AstNodes, CodeBytes }
+{
+    if rt_base == 0 { return; }
+    let rty = AstNodes[rhs].ty;
+    let rk = AstNodes[rhs].kind;
+    if wasm_is_struct(rty) && (rk == 2 || rk == 43) {
+        let nf = wasm_struct_fields(rty);
+        wasm_const(if nf == 0 { 1 } else { nf });
+        put(16);
+        put_uleb(rt_base + 1); // wasm_memcpy_words
+    }
+}
+
+fn wasm_expr(nid: u64, fn_base: u64, rt_base: u64, scratch_loc: u64, lit_lvl: u64)
+    uses { State, LoadedMods, Tokens, Constructs, Methods, AstNodes, ListItems, Fns, CodeBytes, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
     if k == 1 || k == 9 {
         wasm_const(AstNodes[nid].a);
-    } else if k == 2 {
+    } else if k == 2 || k == 124 || k == 251 {
         put(32);
         put_uleb(AstNodes[nid].e);
+    } else if k == 250 {
+        wasm_expr(AstNodes[nid].a, fn_base, rt_base, scratch_loc, lit_lvl);
     } else if k == 6 {
-        wasm_expr(AstNodes[nid].a, fn_base);
+        wasm_expr(AstNodes[nid].a, fn_base, rt_base, scratch_loc, lit_lvl);
         put2(80, 173);
     } else if k == 32 {
         // Unary `-x` on i64: `0 - x`
         wasm_const(0);
-        wasm_expr(AstNodes[nid].a, fn_base);
+        wasm_expr(AstNodes[nid].a, fn_base, rt_base, scratch_loc, lit_lvl);
         put(125);
     } else if k == 25 {
-        wasm_expr(AstNodes[nid].a, fn_base);
+        wasm_expr(AstNodes[nid].a, fn_base, rt_base, scratch_loc, lit_lvl);
         put3(167, 4, 126); // i32.wrap_i64; if (result i64)
-        wasm_expr(AstNodes[nid].b, fn_base);
+        wasm_expr(AstNodes[nid].b, fn_base, rt_base, scratch_loc, lit_lvl);
         put(5);
-        wasm_expr(AstNodes[nid].c, fn_base);
+        wasm_expr(AstNodes[nid].c, fn_base, rt_base, scratch_loc, lit_lvl);
         put(11);
     } else if k == 3 {
         let op = AstNodes[nid].a;
-        wasm_expr(AstNodes[nid].b, fn_base);
+        wasm_expr(AstNodes[nid].b, fn_base, rt_base, scratch_loc, lit_lvl);
         if op == 70 || op == 71 {
             // i32.wrap_i64; if (result i64)
             put3(167, 4, 126);
             if op == 70 {
-                wasm_expr(AstNodes[nid].c, fn_base);
+                wasm_expr(AstNodes[nid].c, fn_base, rt_base, scratch_loc, lit_lvl);
                 put(5);
                 wasm_const(0);
             } else {
                 wasm_const(1);
                 put(5);
-                wasm_expr(AstNodes[nid].c, fn_base);
+                wasm_expr(AstNodes[nid].c, fn_base, rt_base, scratch_loc, lit_lvl);
             }
             put(11);
         } else {
-            wasm_expr(AstNodes[nid].c, fn_base);
+            wasm_expr(AstNodes[nid].c, fn_base, rt_base, scratch_loc, lit_lvl);
             wasm_operator(op, AstNodes[AstNodes[nid].b].ty, fn_base);
         }
     } else if k == 33 {
-        wasm_expr(AstNodes[nid].b, fn_base);
-        wasm_expr(AstNodes[nid].c, fn_base);
+        wasm_expr(AstNodes[nid].b, fn_base, rt_base, scratch_loc, lit_lvl);
+        wasm_expr(AstNodes[nid].c, fn_base, rt_base, scratch_loc, lit_lvl);
         wasm_bit_wrap_op(AstNodes[nid].a, AstNodes[AstNodes[nid].b].ty);
     } else if k == 4 {
         let mut cur = AstNodes[nid].b;
         while cur != 0 {
-            wasm_expr(ListItems[cur].node_id, fn_base);
+            wasm_expr(ListItems[cur].node_id, fn_base, rt_base, scratch_loc, lit_lvl);
             cur = ListItems[cur].next;
         }
         put(16);
         put_uleb(fn_base + AstNodes[nid].e);
+    } else if k == 41 && rt_base != 0 {
+        // Linear-memory struct literal (`Point { x: e0, y: e1 }`)
+        if lit_lvl >= 8 { refuse_node(nid); }
+        let nf = wasm_struct_fields(AstNodes[nid].ty);
+        let ploc = scratch_loc + 4 + lit_lvl;
+        wasm_const(if nf == 0 { 8 } else { nf * 8 });
+        put(16); put_uleb(rt_base); // wasm_alloc
+        put(33); put_uleb(ploc);
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            let init = ListItems[cur].node_id;
+            let val = AstNodes[init].a;
+            put(32); put_uleb(ploc);
+            put(167); // i32.wrap_i64
+            wasm_expr(val, fn_base, rt_base, scratch_loc, lit_lvl + 1);
+            wasm_maybe_copy_struct(val, rt_base);
+            put2(55, 3); // i64.store align=3
+            put_uleb(AstNodes[init].f * 8);
+            cur = ListItems[cur].next;
+        }
+        put(32); put_uleb(ploc);
+    } else if k == 43 && rt_base != 0 {
+        // Linear-memory struct field read chain (`p.x` or `line.a.x`)
+        put(32); put_uleb(AstNodes[nid].e);
+        let mut cur = nid;
+        while cur != 0 {
+            put(167); // i32.wrap_i64
+            put2(41, 3); // i64.load align=3
+            put_uleb(AstNodes[cur].f * 8);
+            cur = AstNodes[cur].b;
+        }
+    } else if k == 21 && rt_base != 0 && AstNodes[nid].ty == 5 {
+        // Linear-memory `Vec<u64>` literal (`[e0, e1, ...]`)
+        if lit_lvl >= 8 { refuse_node(nid); }
+        let ploc = scratch_loc + 4 + lit_lvl;
+        wasm_const(AstNodes[nid].c);
+        put(16); put_uleb(rt_base + 2); // wasm_vec_new
+        put(33); put_uleb(ploc);
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            put(32); put_uleb(ploc);
+            wasm_expr(ListItems[cur].node_id, fn_base, rt_base, scratch_loc, lit_lvl + 1);
+            put(16); put_uleb(rt_base + 3); // wasm_vec_push
+            put(26); // drop
+            cur = ListItems[cur].next;
+        }
+        put(32); put_uleb(ploc);
+    } else if (k == 22 || k == 113) && rt_base != 0 {
+        // Linear-memory `Vec<u64>` index read (`v[i]` or `s.v[i]`)
+        if AstNodes[nid].d != 0 {
+            wasm_expr(AstNodes[nid].d, fn_base, rt_base, scratch_loc, lit_lvl);
+        } else {
+            put(32); put_uleb(AstNodes[nid].e);
+        }
+        wasm_expr(AstNodes[nid].b, fn_base, rt_base, scratch_loc, lit_lvl);
+        put(16); put_uleb(rt_base + 4); // wasm_vec_get
+    } else if k == 180 && rt_base != 0 {
+        // `Vec.new()` / `Vec.with_capacity(n)`
+        let sym = Methods[AstNodes[nid].e].symbol;
+        if sym == "axiom_vec_new" {
+            wasm_const(0);
+            put(16); put_uleb(rt_base + 2);
+        } else if sym == "axiom_vec_with_capacity" {
+            wasm_expr(ListItems[AstNodes[nid].b].node_id, fn_base, rt_base, scratch_loc, lit_lvl);
+            put(16); put_uleb(rt_base + 2);
+        } else {
+            refuse_node(nid);
+        }
+    } else if (k == 7 || k == 100 || k == 112 || k == 253 || k == 254 || k == 181) && rt_base != 0 {
+        if k == 7 && AstNodes[nid].d == 4 {
+            // Struct inherent method call (`p.method(args)` or `Point.origin()`)
+            let target = AstNodes[nid].e;
+            if Fns[target].receiver != 0 {
+                put(32); put_uleb(AstNodes[nid].f);
+            }
+            let mut cur = AstNodes[nid].b;
+            while cur != 0 {
+                wasm_expr(ListItems[cur].node_id, fn_base, rt_base, scratch_loc, lit_lvl);
+                cur = ListItems[cur].next;
+            }
+            put(16); put_uleb(fn_base + target);
+        } else if k == 7 && AstNodes[nid].d == 1 {
+            // Static builtin constructors (`[]` -> `axiom_vec_new`, `Vec.with_capacity(n)`)
+            let sym = Methods[AstNodes[nid].e].symbol;
+            if sym == "axiom_vec_new" {
+                wasm_const(0);
+                put(16); put_uleb(rt_base + 2);
+            } else if sym == "axiom_vec_with_capacity" {
+                wasm_expr(ListItems[AstNodes[nid].b].node_id, fn_base, rt_base, scratch_loc, lit_lvl);
+                put(16); put_uleb(rt_base + 2);
+            } else {
+                refuse_node(nid);
+            }
+        } else if k == 181 || AstNodes[nid].d == 2 {
+            // `Vec<u64>` method call (`push`, `get`, `set`, `len`, `contains`, `wrapping_sum`, `clear`, `clone`)
+            if k == 181 {
+                wasm_expr(AstNodes[nid].d, fn_base, rt_base, scratch_loc, lit_lvl);
+            } else {
+                put(32); put_uleb(AstNodes[nid].f);
+            }
+            let sym = Methods[AstNodes[nid].e].symbol;
+            if sym == "axiom_vec_push" {
+                wasm_expr(ListItems[AstNodes[nid].b].node_id, fn_base, rt_base, scratch_loc, lit_lvl);
+                put(16); put_uleb(rt_base + 3);
+            } else if sym == "axiom_vec_get" {
+                wasm_expr(ListItems[AstNodes[nid].b].node_id, fn_base, rt_base, scratch_loc, lit_lvl);
+                put(16); put_uleb(rt_base + 4);
+            } else if sym == "axiom_vec_set" {
+                let a0 = AstNodes[nid].b;
+                wasm_expr(ListItems[a0].node_id, fn_base, rt_base, scratch_loc, lit_lvl);
+                wasm_expr(ListItems[ListItems[a0].next].node_id, fn_base, rt_base, scratch_loc, lit_lvl);
+                put(16); put_uleb(rt_base + 5);
+            } else if sym == "axiom_vec_len" {
+                put(16); put_uleb(rt_base + 6);
+            } else if sym == "axiom_vec_contains" {
+                wasm_expr(ListItems[AstNodes[nid].b].node_id, fn_base, rt_base, scratch_loc, lit_lvl);
+                put(16); put_uleb(rt_base + 7);
+            } else if sym == "axiom_vec_sum" {
+                put(16); put_uleb(rt_base + 8);
+            } else if sym == "axiom_vec_clone" {
+                put(16); put_uleb(rt_base + 9);
+            } else if sym == "axiom_vec_clear" {
+                put(167); // i32.wrap_i64
+                wasm_const(0);
+                put3(55, 3, 8); // i64.store align=3 offset=8 (len = 0)
+                wasm_const(0);
+            } else {
+                refuse_node(nid);
+            }
+        } else {
+            refuse_node(nid);
+        }
+    } else if k == 20 {
+        wasm_block(nid, fn_base, rt_base, 0, 0, 0, scratch_loc, 0);
+        if AstNodes[nid].b == 0 || AstNodes[AstNodes[nid].b].ty == 1 {
+            wasm_const(0);
+        } else {
+            wasm_expr(AstNodes[nid].b, fn_base, rt_base, scratch_loc, lit_lvl);
+        }
     } else {
         refuse_node(nid);
     }
@@ -209,36 +374,62 @@ fn wasm_expr(nid: u64, fn_base: u64)
 
 // `depth` = current structured control nesting depth.
 // `brk_d` / `cnt_d` = 1-based structured depths of enclosing loop's break/continue target (0 = none).
-fn wasm_block(blk: u64, fn_base: u64, depth: u64, brk_d: u64, cnt_d: u64, scratch_loc: u64, for_lvl: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, Io, Out, Console }
+fn wasm_block(blk: u64, fn_base: u64, rt_base: u64, depth: u64, brk_d: u64, cnt_d: u64, scratch_loc: u64, for_lvl: u64)
+    uses { State, LoadedMods, Tokens, Constructs, Methods, AstNodes, ListItems, Fns, CodeBytes, Io, Out, Console }
 {
     let mut cur = AstNodes[blk].a;
     while cur != 0 {
         let nid = ListItems[cur].node_id;
         let k = AstNodes[nid].kind;
-        if k == 10 || k == 11 {
-            wasm_expr(AstNodes[nid].c, fn_base);
+        if k == 10 {
+            let rhs = AstNodes[nid].c;
+            wasm_expr(rhs, fn_base, rt_base, scratch_loc, 0);
+            wasm_maybe_copy_struct(rhs, rt_base);
             put(33);
             put_uleb(AstNodes[nid].e);
+        } else if k == 11 {
+            let lhs = AstNodes[nid].a;
+            let rhs = AstNodes[nid].c;
+            if lhs != 0 && AstNodes[lhs].kind == 43 && rt_base != 0 {
+                // Struct field assignment (`p.x = val` or `line.a.x = val`)
+                put(32); put_uleb(AstNodes[lhs].e);
+                let mut fcur = lhs;
+                while AstNodes[fcur].b != 0 {
+                    put(167); // i32.wrap_i64
+                    put2(41, 3); // i64.load align=3
+                    put_uleb(AstNodes[fcur].f * 8);
+                    fcur = AstNodes[fcur].b;
+                }
+                put(167); // i32.wrap_i64 (address of target struct)
+                wasm_expr(rhs, fn_base, rt_base, scratch_loc, 0);
+                wasm_maybe_copy_struct(rhs, rt_base);
+                put2(55, 3); // i64.store align=3
+                put_uleb(AstNodes[fcur].f * 8);
+            } else {
+                wasm_expr(rhs, fn_base, rt_base, scratch_loc, 0);
+                wasm_maybe_copy_struct(rhs, rt_base);
+                put(33);
+                put_uleb(AstNodes[nid].e);
+            }
         } else if k == 12 {
-            wasm_value(AstNodes[nid].a, fn_base);
+            wasm_value(AstNodes[nid].a, fn_base, rt_base, scratch_loc);
             put(15);
         } else if k == 13 {
-            wasm_expr(AstNodes[nid].a, fn_base);
+            wasm_expr(AstNodes[nid].a, fn_base, rt_base, scratch_loc, 0);
             put3(167, 4, 64);
-            wasm_block(AstNodes[nid].b, fn_base, depth + 1, brk_d, cnt_d, scratch_loc, for_lvl);
+            wasm_block(AstNodes[nid].b, fn_base, rt_base, depth + 1, brk_d, cnt_d, scratch_loc, for_lvl);
             if AstNodes[nid].c != 0 {
                 put(5);
-                wasm_block(AstNodes[nid].c, fn_base, depth + 1, brk_d, cnt_d, scratch_loc, for_lvl);
+                wasm_block(AstNodes[nid].c, fn_base, rt_base, depth + 1, brk_d, cnt_d, scratch_loc, for_lvl);
             }
             put(11);
         } else if k == 14 {
             // block (depth+1 = break target) { loop (depth+2 = continue target) { ... } }
             put2(2, 64);
             put2(3, 64);
-            wasm_expr(AstNodes[nid].a, fn_base);
+            wasm_expr(AstNodes[nid].a, fn_base, rt_base, scratch_loc, 0);
             put3(80, 13, 1);
-            wasm_block(AstNodes[nid].b, fn_base, depth + 2, depth + 1, depth + 2, scratch_loc, for_lvl);
+            wasm_block(AstNodes[nid].b, fn_base, rt_base, depth + 2, depth + 1, depth + 2, scratch_loc, for_lvl);
             put2(12, 0);
             put2(11, 11);
         } else if k == 270 {
@@ -248,9 +439,9 @@ fn wasm_block(blk: u64, fn_base: u64, depth: u64, brk_d: u64, cnt_d: u64, scratc
             }
             let vslot = AstNodes[nid].e;
             let end_loc = scratch_loc + for_lvl;
-            wasm_expr(AstNodes[nid].a, fn_base);
+            wasm_expr(AstNodes[nid].a, fn_base, rt_base, scratch_loc, 0);
             put(33); put_uleb(vslot);
-            wasm_expr(AstNodes[nid].c, fn_base);
+            wasm_expr(AstNodes[nid].c, fn_base, rt_base, scratch_loc, 0);
             put(33); put_uleb(end_loc);
             // block (depth+1 = break) { loop (depth+2) { if v >= end { br 1 }; block (depth+3 = continue) { body }; v += 1; br 0 } }
             put2(2, 64);
@@ -260,7 +451,7 @@ fn wasm_block(blk: u64, fn_base: u64, depth: u64, brk_d: u64, cnt_d: u64, scratc
             put(if AstNodes[nid].ty == 7 { 89 } else { 90 }); // i64.ge_s / i64.ge_u
             put2(13, 1); // br_if 1
             put2(2, 64); // continue block at depth+3
-            wasm_block(AstNodes[nid].b, fn_base, depth + 3, depth + 1, depth + 3, scratch_loc, for_lvl + 1);
+            wasm_block(AstNodes[nid].b, fn_base, rt_base, depth + 3, depth + 1, depth + 3, scratch_loc, for_lvl + 1);
             put(11); // end continue block
             put(32); put_uleb(vslot);
             wasm_const(1);
@@ -277,32 +468,38 @@ fn wasm_block(blk: u64, fn_base: u64, depth: u64, brk_d: u64, cnt_d: u64, scratc
             put(12);
             put_uleb(depth - cnt_d);
         } else if k == 15 {
-            wasm_expr(AstNodes[nid].a, fn_base);
+            wasm_expr(AstNodes[nid].a, fn_base, rt_base, scratch_loc, 0);
             put(26);
+        } else if k == 20 {
+            wasm_block(nid, fn_base, rt_base, depth, brk_d, cnt_d, scratch_loc, for_lvl);
+            if AstNodes[nid].b != 0 && AstNodes[AstNodes[nid].b].ty != 1 {
+                wasm_expr(AstNodes[nid].b, fn_base, rt_base, scratch_loc, 0);
+                put(26);
+            }
         } else {
             refuse_node(nid);
         }
         cur = ListItems[cur].next;
     }
     if AstNodes[blk].b != 0 && AstNodes[AstNodes[blk].b].ty == 1 {
-        wasm_expr(AstNodes[blk].b, fn_base);
+        wasm_expr(AstNodes[blk].b, fn_base, rt_base, scratch_loc, 0);
         put(26);
     }
 }
 
 // A function without a result returns 0.
-fn wasm_value(nid: u64, fn_base: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, Io, Out, Console }
+fn wasm_value(nid: u64, fn_base: u64, rt_base: u64, scratch_loc: u64)
+    uses { State, LoadedMods, Tokens, Constructs, Methods, AstNodes, ListItems, Fns, CodeBytes, Io, Out, Console }
 {
     if nid == 0 {
         wasm_const(0);
     } else {
-        wasm_expr(nid, fn_base);
+        wasm_expr(nid, fn_base, rt_base, scratch_loc, 0);
     }
 }
 
-fn wasm_fn(fi: u64, fn_base: u64, extra_locals: u64)
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, Io, Out, Console }
+fn wasm_fn(fi: u64, fn_base: u64, rt_base: u64, extra_locals: u64)
+    uses { State, LoadedMods, Tokens, Constructs, Methods, AstNodes, ListItems, Fns, CodeBytes, Io, Out, Console }
 {
     let locals = Fns[fi].slots - Fns[fi].param_count + extra_locals;
     put(1);
@@ -310,17 +507,17 @@ fn wasm_fn(fi: u64, fn_base: u64, extra_locals: u64)
     put(126);
     let mut cur = Fns[fi].req_head;
     while cur != 0 {
-        wasm_expr(ListItems[cur].node_id, fn_base);
+        wasm_expr(ListItems[cur].node_id, fn_base, rt_base, Fns[fi].slots, 0);
         put3(80, 4, 64);
         put2(0, 11);
         cur = ListItems[cur].next;
     }
     let body = Fns[fi].body;
-    wasm_block(body, fn_base, 0, 0, 0, Fns[fi].slots, 0);
+    wasm_block(body, fn_base, rt_base, 0, 0, 0, Fns[fi].slots, 0);
     if Fns[fi].ret == 1 {
         wasm_const(0);
     } else {
-        wasm_value(AstNodes[body].b, fn_base);
+        wasm_value(AstNodes[body].b, fn_base, rt_base, Fns[fi].slots);
     }
     put(11);
 }
@@ -423,10 +620,142 @@ fn wasm_emit_wasi_start(main_fn_idx: u64)
     put(11);
 }
 
+// Linear-memory runtime helpers for WASI structs & `Vec<u64>` (indices `rt_base + 0..9`).
+fn wasm_emit_rt_helper(kind: u64, rt_base: u64)
+    uses { CodeBytes }
+{
+    if kind == 0 {
+        // wasm_alloc(p0=bytes: i64) -> i64 (8-byte aligned bump alloc in global 0 with automatic memory.grow!)
+        put3(1, 4, 127); // locals: i32 (1=sz, 2=ptr, 3=end, 4=cap_bytes)
+        put2(32, 0); put(167); wasm_i32_const(7); put(106); wasm_i32_const(3); put(118); wasm_i32_const(3); put(116); put2(33, 1);
+        put2(35, 0); put2(33, 2);
+        put2(32, 2); put2(32, 1); put(106); put2(33, 3);
+        put2(63, 0); wasm_i32_const(16); put(116); put2(33, 4);
+        put2(32, 3); put2(32, 4); put3(75, 4, 64);
+        put2(32, 3); put2(32, 4); put(107); wasm_i32_const(65535); put(106); wasm_i32_const(16); put(118);
+        put2(64, 0); // memory.grow
+        put2(65, 127); put3(70, 4, 64); put2(0, 11); // if == -1 { unreachable }
+        put(11);
+        put2(32, 3); put2(36, 0);
+        put2(32, 2); put(173); put(11);
+        return;
+    }
+    if kind == 1 {
+        // wasm_memcpy_words(p0=src, p1=words) -> i64
+        put3(1, 2, 126); // locals: i64 (2=dst, 3=i)
+        put2(32, 1); wasm_const(3); put(134); put(16); put_uleb(rt_base); put2(33, 2);
+        put2(2, 64); put2(3, 64);
+        put2(32, 3); put2(32, 1); put(90); put2(13, 1);
+        put2(32, 2); put2(32, 3); wasm_const(3); put(134); put(124); put(167);
+        put2(32, 0); put2(32, 3); wasm_const(3); put(134); put(124); put(167); put3(41, 3, 0);
+        put3(55, 3, 0);
+        put2(32, 3); wasm_const(1); put(124); put2(33, 3); put2(12, 0); put2(11, 11);
+        put2(32, 2); put(11);
+        return;
+    }
+    if kind == 2 {
+        // wasm_vec_new(p0=cap) -> i64
+        put3(1, 2, 126); // locals: i64 (1=vp, 2=buf)
+        wasm_const(24); put(16); put_uleb(rt_base); put2(33, 1);
+        put2(32, 0); wasm_const(0); put3(82, 4, 64);
+        put2(32, 0); wasm_const(3); put(134); put(16); put_uleb(rt_base); put2(33, 2);
+        put2(32, 1); put(167); put2(32, 2); put3(55, 3, 0);
+        put2(32, 1); put(167); put2(32, 0); put3(55, 3, 16);
+        put(11);
+        put2(32, 1); put(11);
+        return;
+    }
+    if kind == 3 {
+        // wasm_vec_push(p0=vp, p1=val) -> i64
+        put3(1, 6, 126); // locals: i64 (2=data, 3=len, 4=cap, 5=ncap, 6=ndata, 7=i)
+        put2(32, 0); put(167); put3(41, 3, 0); put2(33, 2);
+        put2(32, 0); put(167); put3(41, 3, 8); put2(33, 3);
+        put2(32, 0); put(167); put3(41, 3, 16); put2(33, 4);
+        put2(32, 3); put2(32, 4); put3(81, 4, 64);
+        put2(32, 4); put3(80, 4, 126); wasm_const(8); put(5); put2(32, 4); wasm_const(1); put(134); put(11); put2(33, 5);
+        put2(32, 5); wasm_const(3); put(134); put(16); put_uleb(rt_base); put2(33, 6);
+        wasm_const(0); put2(33, 7);
+        put2(2, 64); put2(3, 64);
+        put2(32, 7); put2(32, 3); put(90); put2(13, 1);
+        put2(32, 6); put2(32, 7); wasm_const(3); put(134); put(124); put(167);
+        put2(32, 2); put2(32, 7); wasm_const(3); put(134); put(124); put(167); put3(41, 3, 0);
+        put3(55, 3, 0);
+        put2(32, 7); wasm_const(1); put(124); put2(33, 7); put2(12, 0); put2(11, 11);
+        put2(32, 0); put(167); put2(32, 6); put3(55, 3, 0);
+        put2(32, 0); put(167); put2(32, 5); put3(55, 3, 16);
+        put2(32, 6); put2(33, 2);
+        put(11);
+        put2(32, 2); put2(32, 3); wasm_const(3); put(134); put(124); put(167); put2(32, 1); put3(55, 3, 0);
+        put2(32, 0); put(167); put2(32, 3); wasm_const(1); put(124); put3(55, 3, 8);
+        wasm_const(0); put(11);
+        return;
+    }
+    if kind == 4 {
+        // wasm_vec_get(p0=vp, p1=idx) -> i64
+        put(0);
+        put2(32, 1); put2(32, 0); put(167); put3(41, 3, 8); put3(90, 4, 64); put2(0, 11);
+        put2(32, 0); put(167); put3(41, 3, 0); put2(32, 1); wasm_const(3); put(134); put(124); put(167); put3(41, 3, 0);
+        put(11);
+        return;
+    }
+    if kind == 5 {
+        // wasm_vec_set(p0=vp, p1=idx, p2=val) -> i64
+        put(0);
+        put2(32, 1); put2(32, 0); put(167); put3(41, 3, 8); put3(90, 4, 64); put2(0, 11);
+        put2(32, 0); put(167); put3(41, 3, 0); put2(32, 1); wasm_const(3); put(134); put(124); put(167); put2(32, 2); put3(55, 3, 0);
+        wasm_const(0); put(11);
+        return;
+    }
+    if kind == 6 {
+        // wasm_vec_len(p0=vp) -> i64
+        put(0);
+        put2(32, 0); put(167); put3(41, 3, 8); put(11);
+        return;
+    }
+    if kind == 7 {
+        // wasm_vec_contains(p0=vp, p1=val) -> i64
+        put3(1, 3, 126); // locals: i64 (2=data, 3=len, 4=i)
+        put2(32, 0); put(167); put3(41, 3, 0); put2(33, 2);
+        put2(32, 0); put(167); put3(41, 3, 8); put2(33, 3);
+        put2(2, 64); put2(3, 64);
+        put2(32, 4); put2(32, 3); put(90); put2(13, 1);
+        put2(32, 2); put2(32, 4); wasm_const(3); put(134); put(124); put(167); put3(41, 3, 0);
+        put2(32, 1); put3(81, 4, 64); wasm_const(1); put2(15, 11);
+        put2(32, 4); wasm_const(1); put(124); put2(33, 4); put2(12, 0); put2(11, 11);
+        wasm_const(0); put(11);
+        return;
+    }
+    if kind == 8 {
+        // wasm_vec_sum(p0=vp) -> i64
+        put3(1, 4, 126); // locals: i64 (1=data, 2=len, 3=i, 4=acc)
+        put2(32, 0); put(167); put3(41, 3, 0); put2(33, 1);
+        put2(32, 0); put(167); put3(41, 3, 8); put2(33, 2);
+        put2(2, 64); put2(3, 64);
+        put2(32, 3); put2(32, 2); put(90); put2(13, 1);
+        put2(32, 4);
+        put2(32, 1); put2(32, 3); wasm_const(3); put(134); put(124); put(167); put3(41, 3, 0);
+        put(124); put2(33, 4);
+        put2(32, 3); wasm_const(1); put(124); put2(33, 3); put2(12, 0); put2(11, 11);
+        put2(32, 4); put(11);
+        return;
+    }
+    // kind == 9: wasm_vec_clone(p0=vp) -> i64
+    put3(1, 3, 126); // locals: i64 (1=len, 2=nv, 3=nd)
+    put2(32, 0); put(167); put3(41, 3, 8); put2(33, 1);
+    wasm_const(24); put(16); put_uleb(rt_base); put2(33, 2);
+    put2(32, 1); wasm_const(0); put3(82, 4, 64);
+    put2(32, 0); put(167); put3(41, 3, 0); put2(32, 1); put(16); put_uleb(rt_base + 1); put2(33, 3);
+    put2(32, 2); put(167); put2(32, 3); put3(55, 3, 0);
+    put2(32, 2); put(167); put2(32, 1); put3(55, 3, 8);
+    put2(32, 2); put(167); put2(32, 1); put3(55, 3, 16);
+    put(11);
+    put2(32, 2); put(11);
+}
+
 fn is_exported(fi: u64) -> bool
     uses { Tokens, Fns }
 {
-    Fns[fi].generic_def == 0 && Tokens[Fns[fi].name_tok].twin == 0
+    Fns[fi].generic_def == 0 && Fns[fi].self_ty == 0 && Tokens[Fns[fi].name_tok].twin == 0
 }
 
 fn put_export(fi: u64, fn_base: u64)
@@ -445,11 +774,12 @@ fn put_export(fi: u64, fn_base: u64)
 }
 
 fn emit_wasm_inner(is_wasi: bool) -> u64
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, FnOffsets, CodeBytes, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, Methods, AstNodes, ListItems, Fns, FnOffsets, CodeBytes, Io, Out, Console }
 {
     let fn_count = concrete_count();
     let fn_base: u64 = if is_wasi { 1 } else { 0 };
-    let extra_locals: u64 = if is_wasi { 4 } else { 0 };
+    let rt_base: u64 = if is_wasi { fn_base + fn_count + 3 } else { 0 };
+    let extra_locals: u64 = if is_wasi { 12 } else { 0 };
     let mut main_fi: u64 = 0;
     if is_wasi {
         let mut mi: u64 = 0;
@@ -474,9 +804,9 @@ fn emit_wasm_inner(is_wasi: bool) -> u64
     Out.byte(0);
     Out.byte(0);
 
-    // Section 1 (Type): user fns + checked op type + (if WASI: fd_write type & _start type)
+    // Section 1 (Type): user fns + checked op type + (if WASI: fd_write, _start, unary i64, ternary i64)
     CodeBytes.clear();
-    let type_count = fn_count + 1 + if is_wasi { 2 } else { 0 };
+    let type_count = fn_count + 1 + if is_wasi { 4 } else { 0 };
     put_uleb(type_count);
     let mut fi: u64 = 0;
     while fi <= fn_count {
@@ -493,13 +823,20 @@ fn emit_wasm_inner(is_wasi: bool) -> u64
         put2(1, 126);
         fi += 1;
     }
+    let ty_bin = fn_count;
     let ty_fd_write = fn_count + 1;
     let ty_start = fn_count + 2;
+    let ty_un = fn_count + 3;
+    let ty_tri = fn_count + 4;
     if is_wasi {
         // fd_write: (i32, i32, i32, i32) -> i32
         put(96); put(4); put(127); put(127); put(127); put(127); put2(1, 127);
         // _start: () -> ()
         put3(96, 0, 0);
+        // unary: (i64) -> i64
+        put3(96, 1, 126); put2(1, 126);
+        // ternary: (i64, i64, i64) -> i64
+        put2(96, 3); put3(126, 126, 126); put2(1, 126);
     }
     flush_wasm_section(1);
 
@@ -514,25 +851,43 @@ fn emit_wasm_inner(is_wasi: bool) -> u64
     }
 
     // Section 3 (Function)
-    let def_count = fn_count + 3 + if is_wasi { 1 } else { 0 };
+    let def_count = fn_count + 3 + if is_wasi { 11 } else { 0 };
     put_uleb(def_count);
     fi = 0;
     while fi < fn_count {
         put_uleb(fi);
         fi += 1;
     }
-    put_uleb(fn_count);
-    put_uleb(fn_count);
-    put_uleb(fn_count);
+    put_uleb(ty_bin);
+    put_uleb(ty_bin);
+    put_uleb(ty_bin);
     if is_wasi {
+        put_uleb(ty_un);  // 0: alloc
+        put_uleb(ty_bin); // 1: memcpy_words
+        put_uleb(ty_un);  // 2: vec_new
+        put_uleb(ty_bin); // 3: vec_push
+        put_uleb(ty_bin); // 4: vec_get
+        put_uleb(ty_tri); // 5: vec_set
+        put_uleb(ty_un);  // 6: vec_len
+        put_uleb(ty_bin); // 7: vec_contains
+        put_uleb(ty_un);  // 8: vec_sum
+        put_uleb(ty_un);  // 9: vec_clone
         put_uleb(ty_start);
     }
     flush_wasm_section(3);
 
-    // Section 5 (Memory, WASI only): 1 page (64 KiB)
+    // Section 5 (Memory, WASI only): 16 pages initial (1 MiB), growable dynamically via `memory.grow`
     if is_wasi {
-        put3(1, 0, 1);
+        put3(1, 0, 16);
         flush_wasm_section(5);
+    }
+
+    // Section 6 (Global, WASI only): Global 0 = mut i32 heap bump pointer (init 4096)
+    if is_wasi {
+        put3(1, 127, 1);
+        wasm_i32_const(4096);
+        put(11);
+        flush_wasm_section(6);
     }
 
     // Section 7 (Export)
@@ -550,7 +905,7 @@ fn emit_wasm_inner(is_wasi: bool) -> u64
         put2(2, 0); // memory export 0
         put_wasm_str("_start");
         put(0);
-        put_uleb(fn_base + fn_count + 3);
+        put_uleb(rt_base + 10);
     }
     fi = 0;
     while fi < fn_count {
@@ -567,9 +922,11 @@ fn emit_wasm_inner(is_wasi: bool) -> u64
     while fi < def_count {
         let _o = FnOffsets.insert(CodeBytes.len());
         if fi < fn_count {
-            wasm_fn(fi, fn_base, extra_locals);
+            wasm_fn(fi, fn_base, rt_base, extra_locals);
         } else if fi < fn_count + 3 {
             wasm_checked(40 + fi - fn_count);
+        } else if fi < fn_count + 13 {
+            wasm_emit_rt_helper(fi - (fn_count + 3), rt_base);
         } else {
             wasm_emit_wasi_start(fn_base + main_fi);
         }
@@ -607,13 +964,13 @@ fn emit_wasm_inner(is_wasi: bool) -> u64
 }
 
 pub fn emit_wasm_binary() -> u64
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, FnOffsets, CodeBytes, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, Methods, AstNodes, ListItems, Fns, FnOffsets, CodeBytes, Io, Out, Console }
 {
     emit_wasm_inner(false)
 }
 
 pub fn emit_wasi_binary() -> u64
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, FnOffsets, CodeBytes, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, Methods, AstNodes, ListItems, Fns, FnOffsets, CodeBytes, Io, Out, Console }
 {
     emit_wasm_inner(true)
 }

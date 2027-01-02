@@ -624,7 +624,7 @@ fn mir_inline_walk(caller: u64, nid: u64, elig: Vec<u64>, mut budget: Vec<u64>, 
     }
 }
 
-fn mir_inline_all(mut fn_inlined: Vec<u64>)
+fn mir_inline_all(live_mask: Vec<u64>, mut fn_inlined: Vec<u64>)
     uses { State, Tokens, AstNodes, ListItems, Params, Methods, Fns, SymTab }
 {
     let nf = Fns.len();
@@ -639,7 +639,9 @@ fn mir_inline_all(mut fn_inlined: Vec<u64>)
     while pass < 2 {
         fi = 0;
         while fi < nf {
-            if Fns[fi].body != 0 && Fns[fi].generic_def != 1 {
+            if Fns[fi].body != 0 && Fns[fi].generic_def != 1
+                && (live_mask.len() == 0 || live_mask[fi] != 0)
+            {
                 let mut budget: Vec<u64> = [fn_inlined[fi]];
                 mir_inline_walk(fi, Fns[fi].body, elig, mut budget, 0);
                 fn_inlined[fi] = budget[0];
@@ -648,6 +650,517 @@ fn mir_inline_all(mut fn_inlined: Vec<u64>)
         }
         pass += 1;
     }
+}
+
+// ============================================================================
+// WHOLE-PROGRAM REACHABILITY / TREE-SHAKING DCE (`mir_compute_live_mask`)
+// ============================================================================
+
+pub fn mir_fn_is_live(fi: u64) -> bool
+    uses { Fns, OptNodes }
+{
+    if OptNodes.len() == 0 || OptNodes[0].flags == 0 { return true; }
+    if fi >= Fns.len() { return false; }
+    let body = Fns[fi].body;
+    if body == 0 || body >= OptNodes.len() { return true; }
+    (OptNodes[body].flags & 256) != 0
+}
+
+pub fn mir_rt_sym_live(sym: str) -> bool
+    uses { State, Tokens, Fns, OptNodes }
+{
+    if OptNodes.len() == 0 || OptNodes[0].flags == 0 { return true; }
+    let slen = sym.len();
+    let nf = Fns.len();
+    let mut fi: u64 = 0;
+    while fi < nf {
+        let nt = Fns[fi].name_tok;
+        if Tokens[nt].kind == 20 && Tokens[nt].len == 7 + slen {
+            let st = Tokens[nt].start;
+            if State[0].text.slice_eq(st, st + 7, "__axrt_")
+                && State[0].text.slice_eq(st + 7, st + 7 + slen, sym)
+            {
+                return mir_fn_is_live(fi);
+            }
+        }
+        fi += 1;
+    }
+    true
+}
+
+fn mir_dce_mark_fn(fi: u64, mut live: Vec<u64>, mut q: Vec<u64>) {
+    if fi < live.len() && live[fi] == 0 {
+        live[fi] = 1;
+        q.push(fi);
+    }
+}
+
+fn mir_dce_mark_rt(sym: str, rt_map: Vec<u64>, mut live: Vec<u64>, mut q: Vec<u64>)
+    uses { State, Tokens, Fns }
+{
+    let slen = sym.len();
+    let n = rt_map.len();
+    let mut i: u64 = 0;
+    while i < n {
+        let fi = rt_map[i];
+        let nt = Fns[fi].name_tok;
+        if Tokens[nt].len == 7 + slen {
+            let st = Tokens[nt].start;
+            if State[0].text.slice_eq(st + 7, st + 7 + slen, sym) {
+                mir_dce_mark_fn(fi, mut live, mut q);
+                return;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn mir_dce_mark_ty_drops(ty: u64, rt_map: Vec<u64>, mut live: Vec<u64>, mut q: Vec<u64>, depth: u64)
+    uses { State, Tokens, AstNodes, Params, Fns }
+{
+    if ty == 0 || depth > 12 { return; }
+    let t = mir_unwrap_state(ty);
+    if is_option_type(t) {
+        mir_dce_mark_ty_drops(option_payload(t), rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if is_result_type(t) {
+        mir_dce_mark_ty_drops(result_payload(t, 0), rt_map, mut live, mut q, depth + 1);
+        mir_dce_mark_ty_drops(result_payload(t, 1), rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if is_union_type(t) {
+        let mut vc = AstNodes[struct_def(t)].b;
+        while vc != 0 {
+            mir_dce_mark_ty_drops(Params[vc].ty, rt_map, mut live, mut q, depth + 1);
+            vc = Params[vc].next;
+        }
+        return;
+    }
+    if is_struct_type(t) {
+        let def = struct_def(t);
+        if AstNodes[def].ty != 0 {
+            mir_dce_mark_fn(AstNodes[def].ty - 1, mut live, mut q);
+        }
+        let mut fc = AstNodes[def].b;
+        while fc != 0 {
+            mir_dce_mark_ty_drops(Params[fc].ty, rt_map, mut live, mut q, depth + 1);
+            fc = Params[fc].next;
+        }
+        return;
+    }
+    if is_enum_type(t) {
+        let mut vc = AstNodes[enum_def(t)].b;
+        while vc != 0 {
+            if Params[vc].ty != 0 {
+                mir_dce_mark_ty_drops(Params[vc].ty, rt_map, mut live, mut q, depth + 1);
+            }
+            vc = Params[vc].next;
+        }
+        return;
+    }
+    if t == 10 { mir_dce_mark_rt("axiom_vec_u8_drop", rt_map, mut live, mut q); }
+    else if t == 14 || is_poly_map_str(t) { mir_dce_mark_rt("axiom_smap_drop", rt_map, mut live, mut q); }
+    else if t == 15 { mir_dce_mark_rt("axiom_strbuf_drop", rt_map, mut live, mut q); }
+    else if t == 16 || is_poly_map_u64(t) { mir_dce_mark_rt("axiom_map_drop", rt_map, mut live, mut q); }
+    else if is_chan_type(t) {
+        mir_dce_mark_rt("axiom_chan_drop", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_chan_retain", rt_map, mut live, mut q);
+    } else if t == 5 || is_poly_vec(t) {
+        mir_dce_mark_rt("axiom_vec_drop", rt_map, mut live, mut q);
+    }
+}
+
+fn mir_dce_scan_list(head: u64, rt_map: Vec<u64>, mut live: Vec<u64>, mut q: Vec<u64>, depth: u64)
+    uses { State, Tokens, AstNodes, ListItems, Params, Methods, Fns }
+{
+    let mut cur = head;
+    while cur != 0 {
+        mir_dce_scan_node(ListItems[cur].node_id, rt_map, mut live, mut q, depth);
+        cur = ListItems[cur].next;
+    }
+}
+
+fn mir_dce_scan_node(nid: u64, rt_map: Vec<u64>, mut live: Vec<u64>, mut q: Vec<u64>, depth: u64)
+    uses { State, Tokens, AstNodes, ListItems, Params, Methods, Fns }
+{
+    if nid == 0 || depth > 96 { return; }
+    let k = AstNodes[nid].kind;
+    let ty = AstNodes[nid].ty;
+    if ty != 0 {
+        mir_dce_mark_ty_drops(ty, rt_map, mut live, mut q, 0);
+    }
+    if k == 4 {
+        mir_dce_mark_fn(AstNodes[nid].e, mut live, mut q);
+        mir_dce_scan_list(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 71 {
+        mir_dce_mark_fn(AstNodes[nid].e, mut live, mut q);
+        return;
+    }
+    if k == 171 {
+        let def = AstNodes[nid].e;
+        let nt = AstNodes[def].tok;
+        if nt < Tokens.len() && Tokens[nt].kind == 20 {
+            let st = Tokens[nt].start;
+            let sym = State[0].text.slice(st, st + Tokens[nt].len);
+            mir_dce_mark_rt(sym, rt_map, mut live, mut q);
+        }
+        mir_dce_scan_list(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 279 {
+        mir_dce_mark_fn(AstNodes[nid].e, mut live, mut q);
+        mir_dce_mark_rt("axiom_spawn_task_inline", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_chan_retain", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_chan_drop", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_rt_alloc_zero", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_rt_free_raw", rt_map, mut live, mut q);
+        return;
+    }
+    if k == 281 {
+        mir_dce_scan_node(AstNodes[nid].a, rt_map, mut live, mut q, depth + 1);
+        let mut acur = AstNodes[nid].c;
+        while acur != 0 {
+            let arm = ListItems[acur].node_id;
+            mir_dce_mark_fn(AstNodes[arm].e, mut live, mut q);
+            acur = ListItems[acur].next;
+        }
+        return;
+    }
+    if k == 7 || k == 100 || k == 112 || k == 253 || k == 254 {
+        let cls = AstNodes[nid].d;
+        let tgt = AstNodes[nid].e;
+        if cls == 4 {
+            mir_dce_mark_fn(tgt, mut live, mut q);
+        } else if cls == 5 {
+            mir_dce_mark_rt("axiom_f64_bits_print", rt_map, mut live, mut q);
+        } else if cls == 3 {
+            mir_dce_mark_rt("axiom_table_realloc_col", rt_map, mut live, mut q);
+            mir_dce_mark_rt("axiom_realloc_aligned", rt_map, mut live, mut q);
+            if (tgt == 4 || tgt == 5) && AstNodes[nid].b != 0 {
+                mir_dce_mark_fn(AstNodes[ListItems[AstNodes[nid].b].node_id].e, mut live, mut q);
+            }
+        } else if cls == 1 || cls == 2 {
+            let sym = Methods[tgt].symbol;
+            mir_dce_mark_rt(sym, rt_map, mut live, mut q);
+            if same_text(sym, "ax.map_get") || same_text(sym, "ax.map_get_or") || same_text(sym, "ax.map_read") || same_text(sym, "axiom_map_get") {
+                mir_dce_mark_rt("axiom_map_has", rt_map, mut live, mut q);
+                mir_dce_mark_rt("axiom_map_get", rt_map, mut live, mut q);
+            } else if same_text(sym, "ax.smap_get") || same_text(sym, "ax.smap_get_or") || same_text(sym, "ax.smap_read") || same_text(sym, "axiom_smap_get") {
+                mir_dce_mark_rt("axiom_smap_has", rt_map, mut live, mut q);
+                mir_dce_mark_rt("axiom_smap_get", rt_map, mut live, mut q);
+            } else if same_text(sym, "ax.vec_get") || same_text(sym, "axiom_vec_get") {
+                mir_dce_mark_rt("axiom_vec_len", rt_map, mut live, mut q);
+                mir_dce_mark_rt("axiom_vec_get", rt_map, mut live, mut q);
+            } else if same_text(sym, "ax.vec_u8_get") || same_text(sym, "axiom_vec_u8_get") {
+                mir_dce_mark_rt("axiom_vec_u8_len", rt_map, mut live, mut q);
+                mir_dce_mark_rt("axiom_vec_u8_get", rt_map, mut live, mut q);
+            } else if same_text(sym, "ax.vec_pop") || same_text(sym, "axiom_vec_pop") {
+                mir_dce_mark_rt("axiom_vec_len", rt_map, mut live, mut q);
+                mir_dce_mark_rt("axiom_vec_pop", rt_map, mut live, mut q);
+            } else if same_text(sym, "ax.vec_u8_pop") || same_text(sym, "axiom_vec_u8_pop") {
+                mir_dce_mark_rt("axiom_vec_u8_len", rt_map, mut live, mut q);
+                mir_dce_mark_rt("axiom_vec_u8_pop", rt_map, mut live, mut q);
+            } else if same_text(sym, "axiom_vec_u8_push") {
+                mir_dce_mark_rt("axiom_vec_u8_reserve", rt_map, mut live, mut q);
+            } else if same_text(sym, "axiom_chan_new") {
+                mir_dce_mark_rt("axiom_chan_retain", rt_map, mut live, mut q);
+            } else if same_text(sym, "axiom_strbuf_as_str") {
+                mir_dce_mark_rt("axiom_strbuf_borrow_str", rt_map, mut live, mut q);
+            } else if same_text(sym, "axiom_vec_u8_copy_utf8") {
+                mir_dce_mark_rt("axiom_vec_u8_freeze_utf8", rt_map, mut live, mut q);
+            } else if same_text(sym, "ax.str_parse_u64") {
+                mir_dce_mark_rt("axiom_str_parse_u64", rt_map, mut live, mut q);
+            } else if same_text(sym, "ax.str_find_byte") || same_text(sym, "ax.str_find_index") {
+                mir_dce_mark_rt("axiom_str_find_byte", rt_map, mut live, mut q);
+            } else if same_text(sym, "ax.str_slice_eq") {
+                mir_dce_mark_rt("axiom_str_eq_slice", rt_map, mut live, mut q);
+            } else if same_text(sym, "ax.str_slices_eq") {
+                mir_dce_mark_rt("axiom_str_slice_eq", rt_map, mut live, mut q);
+            } else if same_text(sym, "ax.io_arg") {
+                mir_dce_mark_rt("axiom_io_try_arg", rt_map, mut live, mut q);
+            } else if same_text(sym, "ax.io_read_file") {
+                mir_dce_mark_rt("axiom_io_try_read_file", rt_map, mut live, mut q);
+            }
+        }
+        mir_dce_scan_list(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 181 {
+        let sym = Methods[AstNodes[nid].e].symbol;
+        mir_dce_mark_rt(sym, rt_map, mut live, mut q);
+        if same_text(sym, "ax.map_get") || same_text(sym, "ax.map_get_or") || same_text(sym, "ax.map_read") || same_text(sym, "axiom_map_get") {
+            mir_dce_mark_rt("axiom_map_has", rt_map, mut live, mut q);
+            mir_dce_mark_rt("axiom_map_get", rt_map, mut live, mut q);
+        } else if same_text(sym, "ax.smap_get") || same_text(sym, "ax.smap_get_or") || same_text(sym, "ax.smap_read") || same_text(sym, "axiom_smap_get") {
+            mir_dce_mark_rt("axiom_smap_has", rt_map, mut live, mut q);
+            mir_dce_mark_rt("axiom_smap_get", rt_map, mut live, mut q);
+        } else if same_text(sym, "ax.vec_get") || same_text(sym, "axiom_vec_get") {
+            mir_dce_mark_rt("axiom_vec_len", rt_map, mut live, mut q);
+            mir_dce_mark_rt("axiom_vec_get", rt_map, mut live, mut q);
+        } else if same_text(sym, "ax.vec_u8_get") || same_text(sym, "axiom_vec_u8_get") {
+            mir_dce_mark_rt("axiom_vec_u8_len", rt_map, mut live, mut q);
+            mir_dce_mark_rt("axiom_vec_u8_get", rt_map, mut live, mut q);
+        } else if same_text(sym, "ax.vec_pop") || same_text(sym, "axiom_vec_pop") {
+            mir_dce_mark_rt("axiom_vec_len", rt_map, mut live, mut q);
+            mir_dce_mark_rt("axiom_vec_pop", rt_map, mut live, mut q);
+        } else if same_text(sym, "ax.vec_u8_pop") || same_text(sym, "axiom_vec_u8_pop") {
+            mir_dce_mark_rt("axiom_vec_u8_len", rt_map, mut live, mut q);
+            mir_dce_mark_rt("axiom_vec_u8_pop", rt_map, mut live, mut q);
+        } else if same_text(sym, "axiom_vec_u8_push") {
+            mir_dce_mark_rt("axiom_vec_u8_reserve", rt_map, mut live, mut q);
+        } else if same_text(sym, "ax.str_parse_u64") {
+            mir_dce_mark_rt("axiom_str_parse_u64", rt_map, mut live, mut q);
+        } else if same_text(sym, "ax.str_find_byte") || same_text(sym, "ax.str_find_index") {
+            mir_dce_mark_rt("axiom_str_find_byte", rt_map, mut live, mut q);
+        } else if same_text(sym, "ax.str_slice_eq") {
+            mir_dce_mark_rt("axiom_str_eq_slice", rt_map, mut live, mut q);
+        } else if same_text(sym, "ax.str_slices_eq") {
+            mir_dce_mark_rt("axiom_str_slice_eq", rt_map, mut live, mut q);
+        }
+        mir_dce_scan_node(AstNodes[nid].d, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_list(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 3 || k == 33 {
+        if k == 3 {
+            if ty == 4 { mir_dce_mark_rt("axiom_str_concat", rt_map, mut live, mut q); }
+            if AstNodes[nid].b != 0 && AstNodes[AstNodes[nid].b].ty == 4 {
+                mir_dce_mark_rt("axiom_str_eq", rt_map, mut live, mut q);
+            }
+        }
+        mir_dce_scan_node(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_node(AstNodes[nid].c, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 24 {
+        mir_dce_mark_rt("axiom_vec_new", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_vec_push", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_vec_u8_new", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_vec_u8_push", rt_map, mut live, mut q);
+        mir_dce_scan_node(AstNodes[nid].a, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_list(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 17 {
+        mir_dce_mark_rt("axiom_arena_enter", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_arena_exit", rt_map, mut live, mut q);
+        mir_dce_scan_node(AstNodes[nid].a, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 221 {
+        mir_dce_mark_rt("axiom_map_has", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_map_get", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_smap_has", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_smap_get", rt_map, mut live, mut q);
+        mir_dce_scan_node(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 240 {
+        mir_dce_mark_rt("axiom_f64_bits_print", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_u64_to_str", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_i64_to_str", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_bool_to_str", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_f64_bits_to_str", rt_map, mut live, mut q);
+        mir_dce_scan_node(AstNodes[nid].a, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 242 {
+        mir_dce_mark_rt("axiom_str_concat", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_u64_to_str", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_i64_to_str", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_bool_to_str", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_f64_bits_to_str", rt_map, mut live, mut q);
+        mir_dce_scan_list(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 10 || k == 11 {
+        mir_dce_scan_node(AstNodes[nid].a, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_node(AstNodes[nid].c, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 277 {
+        mir_dce_scan_node(AstNodes[nid].c, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 20 {
+        mir_dce_scan_list(AstNodes[nid].a, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_node(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 13 || k == 25 || k == 152 {
+        mir_dce_scan_node(AstNodes[nid].a, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_node(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_node(AstNodes[nid].c, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 14 {
+        mir_dce_scan_node(AstNodes[nid].a, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_node(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 270 || k == 110 || k == 111 {
+        mir_dce_scan_node(AstNodes[nid].a, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_node(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_node(AstNodes[nid].c, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 16 {
+        mir_dce_scan_node(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_node(AstNodes[nid].c, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 213 {
+        mir_dce_scan_list(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_node(AstNodes[nid].c, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 252 {
+        mir_dce_scan_node(AstNodes[nid].c, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 193 || k == 243 {
+        mir_dce_scan_node(AstNodes[nid].a, rt_map, mut live, mut q, depth + 1);
+        if AstNodes[nid].b != 0 { mir_dce_scan_node(AstNodes[AstNodes[nid].b].a, rt_map, mut live, mut q, depth + 1); }
+        if AstNodes[nid].c != 0 { mir_dce_scan_node(AstNodes[AstNodes[nid].c].a, rt_map, mut live, mut q, depth + 1); }
+        return;
+    }
+    if k == 210 {
+        mir_dce_scan_node(AstNodes[nid].a, rt_map, mut live, mut q, depth + 1);
+        let mut arm = AstNodes[nid].b;
+        while arm != 0 {
+            mir_dce_scan_node(AstNodes[ListItems[arm].node_id].a, rt_map, mut live, mut q, depth + 1);
+            arm = ListItems[arm].next;
+        }
+        return;
+    }
+    if k == 180 {
+        let sym = Methods[AstNodes[nid].e].symbol;
+        mir_dce_mark_rt(sym, rt_map, mut live, mut q);
+        if same_text(sym, "axiom_chan_new") {
+            mir_dce_mark_rt("axiom_chan_retain", rt_map, mut live, mut q);
+        }
+        mir_dce_scan_list(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 21 {
+        mir_dce_mark_rt("axiom_vec_new", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_vec_push", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_vec_u8_new", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_vec_u8_push", rt_map, mut live, mut q);
+        mir_dce_scan_list(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 72 || k == 41 || k == 125 || k == 173 || k == 282 {
+        mir_dce_scan_list(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 122 {
+        mir_dce_scan_list(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_node(AstNodes[nid].c, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 22 || k == 113 {
+        mir_dce_mark_rt("axiom_vec_get", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_vec_len", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_vec_u8_get", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_vec_u8_len", rt_map, mut live, mut q);
+        mir_dce_scan_node(AstNodes[nid].d, rt_map, mut live, mut q, depth + 1);
+        mir_dce_scan_node(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 8 {
+        mir_dce_scan_node(AstNodes[nid].b, rt_map, mut live, mut q, depth + 1);
+        return;
+    }
+    if k == 6 || k == 32 || k == 12 || k == 15 || k == 42 || k == 126 || k == 151 || k == 172 || k == 175 || k == 190 || k == 191 || k == 192 || k == 195 || k == 200 || k == 214 || k == 215 || k == 244 || k == 250 || k == 273 {
+        mir_dce_scan_node(AstNodes[nid].a, rt_map, mut live, mut q, depth + 1);
+    }
+}
+
+fn mir_compute_live_mask(dce_mode: u64) -> Vec<u64>
+    uses { State, Tokens, AstNodes, ListItems, Params, Methods, Fns, Tables, SymTab }
+{
+    let nf = Fns.len();
+    let mut live: Vec<u64> = [];
+    let mut rt_map: Vec<u64> = [];
+    let mut i: u64 = 0;
+    while i < nf {
+        live.push(0);
+        let nt = Fns[i].name_tok;
+        if Tokens[nt].kind == 20 && Tokens[nt].len > 7 {
+            let st = Tokens[nt].start;
+            if State[0].text.slice_eq(st, st + 7, "__axrt_") {
+                rt_map.push(i);
+            }
+        }
+        i += 1;
+    }
+    let mut q: Vec<u64> = [];
+    if dce_mode == 1 {
+        let cc = concrete_count();
+        i = cc;
+        while i < nf {
+            if Fns[i].generic_def != 0 && AstNodes[Fns[i].generic_def].kind == 271 {
+                mir_dce_mark_fn(i, mut live, mut q);
+            }
+            i += 1;
+        }
+    } else {
+        let mut mfi = nf;
+        i = 0;
+        while i < nf {
+            let nt = Fns[i].name_tok;
+            if Fns[i].receiver == 0 && Tokens[nt].kind == 20 && Tokens[nt].len == 4
+                && State[0].text.slice_eq(Tokens[nt].start, Tokens[nt].start + 4, "main")
+            {
+                mfi = i;
+                break;
+            }
+            i += 1;
+        }
+        if mfi < nf {
+            mir_dce_mark_fn(mfi, mut live, mut q);
+            if Fns[mfi].ret == 6 {
+                mir_dce_mark_rt("axiom_f64_bits_print", rt_map, mut live, mut q);
+            }
+        }
+    }
+    // Always-required runtime entry/exit/print/fault roots.
+    mir_dce_mark_rt("axiom_io_set_args", rt_map, mut live, mut q);
+    mir_dce_mark_rt("axiom_program_end", rt_map, mut live, mut q);
+    mir_dce_mark_rt("axiom_str_len", rt_map, mut live, mut q);
+    mir_dce_mark_rt("putchar", rt_map, mut live, mut q);
+    mir_dce_mark_rt("axiom_fault", rt_map, mut live, mut q);
+    mir_dce_mark_rt("axiom_vec_index_fault", rt_map, mut live, mut q);
+    mir_dce_mark_rt("axiom_vec_u8_index_fault", rt_map, mut live, mut q);
+    mir_dce_mark_rt("axiom_str_index_fault", rt_map, mut live, mut q);
+    if Tables.len() > 0 {
+        mir_dce_mark_rt("axiom_table_realloc_col", rt_map, mut live, mut q);
+        mir_dce_mark_rt("axiom_realloc_aligned", rt_map, mut live, mut q);
+    }
+
+    let mut head: u64 = 0;
+    while head < q.len() {
+        let fi = q[head];
+        head += 1;
+        if fi < nf && Fns[fi].body != 0 && Fns[fi].generic_def != 1 {
+            mir_dce_mark_ty_drops(Fns[fi].ret, rt_map, mut live, mut q, 0);
+            let first = Fns[fi].first_sym;
+            let nslots = Fns[fi].slots;
+            let mut s: u64 = 0;
+            while s < nslots {
+                mir_dce_mark_ty_drops(SymTab[first + s].ty, rt_map, mut live, mut q, 0);
+                s += 1;
+            }
+            mir_dce_scan_list(Fns[fi].req_head, rt_map, mut live, mut q, 0);
+            mir_dce_scan_list(Fns[fi].ens_head, rt_map, mut live, mut q, 0);
+            mir_dce_scan_node(Fns[fi].body, rt_map, mut live, mut q, 0);
+        }
+    }
+    live
 }
 
 // ============================================================================
@@ -1362,6 +1875,18 @@ fn mir_eval_u64_bounds(
         if mir_const_u64(AstNodes[nid].b) {
             out[0] = 0;
             out[1] = AstNodes[AstNodes[nid].b].a;
+            out[2] = 1;
+            return;
+        }
+    }
+    if k == 33 && AstNodes[nid].a == 78 && mir_const_u64(AstNodes[nid].c) {
+        // Logical right shift `x >> sh`: exact interval `[lo >> sh, hi >> sh]`!
+        let sh = AstNodes[AstNodes[nid].c].a;
+        if sh < 64 {
+            let mut lb: Vec<u64> = [0, 0, 0];
+            mir_eval_u64_bounds(AstNodes[nid].b, lo, hi, has_hi, mut lb, depth + 1);
+            out[0] = lb[0] >> sh;
+            out[1] = if lb[2] != 0 { lb[1] >> sh } else { (0 -% 1) >> sh };
             out[2] = 1;
             return;
         }
@@ -2666,20 +3191,25 @@ fn mir_optimize_fn(fi: u64, inlined_cnt: u64)
     let _mf = MirFns.insert(fi, first_blk, blk_cnt, first_inst, inst_cnt, stats[0], stats[1], stats[2], 0, inlined_cnt);
 }
 
-pub fn mir_optimize_all()
-    uses { State, Tokens, AstNodes, ListItems, Params, Methods, Fns, SymTab, MirFns, MirBlocks, MirInsts, OptNodes }
+pub fn mir_optimize_all_dce(dce_mode: u64)
+    uses { State, Tokens, AstNodes, ListItems, Params, Methods, Fns, Tables, SymTab, MirFns, MirBlocks, MirInsts, OptNodes }
 {
     MirFns.clear();
     MirBlocks.clear();
     MirInsts.clear();
     OptNodes.clear();
 
-    // Pass 0: Cross-function MIR/AST inlining + constant parameter propagation + constant folding.
     let nf = Fns.len();
+    let mut live_mask: Vec<u64> = [];
+    if dce_mode == 0 || dce_mode == 1 {
+        live_mask = mir_compute_live_mask(dce_mode);
+    }
+
+    // Pass 0: Cross-function MIR/AST inlining + constant parameter propagation + constant folding (live callers only!).
     let mut fn_inlined: Vec<u64> = [];
     let mut fi: u64 = 0;
     while fi < nf { fn_inlined.push(0); fi += 1; }
-    mir_inline_all(mut fn_inlined);
+    mir_inline_all(live_mask, mut fn_inlined);
 
     let n_ast = AstNodes.len();
     let mut i: u64 = 0;
@@ -2687,13 +3217,38 @@ pub fn mir_optimize_all()
         let _o = OptNodes.insert(0, 0);
         i += 1;
     }
+    if live_mask.len() == nf && n_ast > 0 {
+        let mut pruned: u64 = 0;
+        fi = 0;
+        while fi < nf {
+            if Fns[fi].body != 0 && Fns[fi].generic_def != 1 {
+                if live_mask[fi] != 0 {
+                    OptNodes[Fns[fi].body].flags |= 256;
+                } else {
+                    pruned += 1;
+                }
+            }
+            fi += 1;
+        }
+        OptNodes[0].flags = 1;
+        OptNodes[0].cval = pruned;
+    }
+
     fi = 0;
     while fi < nf {
         if Fns[fi].body != 0 && Fns[fi].generic_def != 1 {
-            mir_optimize_fn(fi, fn_inlined[fi]);
+            if live_mask.len() == 0 || live_mask[fi] != 0 {
+                mir_optimize_fn(fi, fn_inlined[fi]);
+            }
         }
         fi += 1;
     }
+}
+
+pub fn mir_optimize_all()
+    uses { State, Tokens, AstNodes, ListItems, Params, Methods, Fns, Tables, SymTab, MirFns, MirBlocks, MirInsts, OptNodes }
+{
+    mir_optimize_all_dce(2);
 }
 
 // ============================================================================
@@ -3297,10 +3852,11 @@ fn mir_op_name(op: u64) -> str {
 }
 
 pub fn mir_dump_report(as_json: bool) -> str
-    uses { State, Tokens, Fns, MirFns, MirBlocks, MirInsts }
+    uses { State, Tokens, Fns, MirFns, MirBlocks, MirInsts, OptNodes }
 {
     let mut sb = StrBuf.with_capacity(4096);
     let nf = MirFns.len();
+    let pruned_fns = if OptNodes.len() > 0 && OptNodes[0].flags != 0 { OptNodes[0].cval } else { 0 };
     let mut tot_blks: u64 = 0;
     let mut tot_insts: u64 = 0;
     let mut tot_bce: u64 = 0;
@@ -3320,6 +3876,8 @@ pub fn mir_dump_report(as_json: bool) -> str
     if as_json {
         sb.push_str("{\"mir_fns\":");
         sb.push_u64(nf);
+        sb.push_str(",\"pruned_fns\":");
+        sb.push_u64(pruned_fns);
         sb.push_str(",\"mir_blocks\":");
         sb.push_u64(tot_blks);
         sb.push_str(",\"mir_insts\":");

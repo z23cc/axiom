@@ -42,7 +42,7 @@ jobs:
         run: |
           brew install z3
           cc --version
-      - name: Pure-assembly Stage-0 + zero-cc/zero-z3 Stage 1-3 executable fixed point & all 64 parallel test suites
+      - name: Pure-assembly Stage-0 + zero-cc/zero-z3 Stage 1-3 executable fixed point & all 70 parallel test suites
         run: sh bootstrap/rebuild-asm.sh
       - name: Verify single-binary CLI, Z3 checks, axiom heal, 19-tool MCP, LSP 3.17, 14/14 AI bench & packaging
         run: |
@@ -68,17 +68,46 @@ jobs:
           python3 benchmarks/run_ai_bench.py
           sh scripts/package-axiomc.sh /tmp/ax_ci_dist && rm -rf /tmp/ax_ci_dist
           ./axiom self-host
-      - name: Cross-compile WASI Preview 1 (run live on Node.js) & Windows PE32+ full-runtime TLS 1.3 .exe
+      - name: Cross-compile WASI Preview 1 (structs + Vec<u64> on Node.js) & Windows PE32+ threaded TLS 1.3 .exe
         if: matrix.os == 'ubuntu-latest'
         run: |
           mkdir -p /tmp/ax_cross
           PATH="/nonexistent" ./axiom build examples/pure_core.ax --target wasi -o /tmp/ax_cross/pure_core.wasm
           node -e 'const fs=require("fs"),{WASI}=require("node:wasi"); const wasi=new WASI({version:"preview1"}); (async()=>{const m=await WebAssembly.compile(fs.readFileSync("/tmp/ax_cross/pure_core.wasm")); const inst=await WebAssembly.instantiate(m,wasi.getImportObject()); wasi.start(inst);})();' | grep -q '42'
+          sh bootstrap/tests/wasm_vec.sh "$PWD/target/bootstrap/axiomc-native"
           cat > /tmp/ax_cross/win_tls13.ax <<'AX'
           module win_tls13
           import std_crypto;
           import std_tls13;
+          import std_sync;
           fn main() -> u64 uses { Console } {
+              // 1. Native Win64 OS multi-threading (CreateThread/WaitForSingleObject/CloseHandle) + Lock-Free Slab
+              let acc = AtomicU64.new(0);
+              let mut t: u64 = 0;
+              while t < 4 {
+                  let id = t + 1;
+                  spawn {
+                      let mut s: u64 = 0;
+                      let mut i: u64 = 1;
+                      while i <= 1000 {
+                          s += i * id;
+                          i += 1;
+                      }
+                      let _p = acc.fetch_add(s);
+                  }
+                  t += 1;
+              }
+              Task.join_all();
+              let mt_total = acc.load();
+              acc.destroy();
+              let mt_ok = mt_total == 5005000;
+              Console.print("WIN64_MT", mt_total, mt_ok);
+
+              // 2. Full pure-Axiom RFC 8032 Ed25519 + RFC 8446 TLS 1.3 AEAD handshake
+              let sk = Crypto.hex_decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+              let pk = Crypto.ed25519_public(sk);
+              let sig = Crypto.ed25519_sign(sk, "");
+              let ed_ok = Crypto.ed25519_verify(pk, "", sig);
               let cp = Crypto.hex_decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
               let sp = Crypto.hex_decode("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
               let cr = Crypto.hex_decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
@@ -89,7 +118,7 @@ jobs:
               let se = tls13_server_finish(take sh, ce.last_data);
               let ce1 = tls13_seal_client(take ce, "win64-tls13-ok");
               let se1 = tls13_open_server(take se, ce1.last_data);
-              let ok = se1.alert == 0 && se1.last_data == "win64-tls13-ok";
+              let ok = mt_ok && ed_ok && se1.alert == 0 && se1.last_data == "win64-tls13-ok";
               Console.print("WIN64_TLS13", se1.last_data, ok);
               let _c1 = tls13_close(take ce1, 0);
               let _c2 = tls13_close(take se1, 0);
@@ -105,7 +134,7 @@ jobs:
           path: /tmp/ax_cross/win_tls13.exe
 
   windows-pe-exec:
-    name: Native Windows x86_64 PE32+ Execution (Zero-cc Pure-Axiom TLS 1.3 .exe)
+    name: Native Windows x86_64 PE32+ Execution (Zero-cc Pure-Axiom Multi-Threaded TLS 1.3 + Ed25519 .exe)
     needs: bootstrap
     runs-on: windows-latest
     timeout-minutes: 10
@@ -114,11 +143,12 @@ jobs:
         with:
           name: axiom-win64-pe-tls13
           path: .
-      - name: Execute zero-cc pure-Axiom PE32+ TLS 1.3 binary natively on Windows
+      - name: Execute zero-cc pure-Axiom PE32+ multi-threaded TLS 1.3 + Ed25519 binary natively on Windows
         shell: pwsh
         run: |
           $out = (.\win_tls13.exe) -join "`n"
           Write-Output $out
           if ($LASTEXITCODE -ne 0) { throw "Exit code $LASTEXITCODE" }
+          if ($out -notmatch "WIN64_MT 5005000 true") { throw "Missing Win64 multi-threaded output" }
           if ($out -notmatch "WIN64_TLS13 win64-tls13-ok true") { throw "Missing TLS 1.3 output" }
           if ($out -notmatch "\[Axiom Stage-1 Native\] 42") { throw "Missing native return banner 42" }

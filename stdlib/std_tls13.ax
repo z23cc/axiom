@@ -476,3 +476,334 @@ pub fn tls13_abort_hello(take _conn: TlsConn<ClientHello>, reason: u64) -> TlsCo
 pub fn tls13_abort_hs(take _conn: TlsConn<Handshake>, reason: u64) -> TlsConn<Closed> {
     new TlsConn.Closed { reason }
 }
+
+// ============================================================================
+// RFC 5280 SELF-SIGNED X.509 v3 Ed25519 DER CERTIFICATE + LIVE RFC 8446
+// WIRE TLS 1.3 SERVER (interoperates directly with real `curl --tlsv1.3`!)
+// ============================================================================
+
+fn __tls_der_tlv(tag: u64, content: str) -> str {
+    let n = content.len();
+    let mut sb = StrBuf.with_capacity(n + 6);
+    sb.push_byte(tag & 255);
+    if n < 128 {
+        sb.push_byte(n);
+    } else if n < 256 {
+        sb.push_byte(129);
+        sb.push_byte(n);
+    } else {
+        sb.push_byte(130);
+        sb.push_byte((n >> 8) & 255);
+        sb.push_byte(n & 255);
+    }
+    sb.push_str(content);
+    sb.as_str()
+}
+
+/// Generates a valid RFC 5280 self-signed X.509 v3 DER certificate signed with pure-Axiom Ed25519.
+pub fn tls13_make_ed25519_cert(seed32: str, cn: str) -> str {
+    let pub32 = Crypto.ed25519_public(seed32);
+    // AlgorithmIdentifier for Ed25519 (OID 1.3.101.112 = 06 03 2B 65 70)
+    let mut oid_ed = StrBuf.with_capacity(5);
+    oid_ed.push_byte(6); oid_ed.push_byte(3); oid_ed.push_byte(43); oid_ed.push_byte(101); oid_ed.push_byte(112);
+    let alg_id = __tls_der_tlv(48, oid_ed.as_str());
+
+    // [0] EXPLICIT version = v3 (INTEGER 2)
+    let mut v_int = StrBuf.with_capacity(3);
+    v_int.push_byte(2); v_int.push_byte(1); v_int.push_byte(2);
+    let version = __tls_der_tlv(160, v_int.as_str());
+
+    // serialNumber = INTEGER 1
+    let mut ser_b = StrBuf.with_capacity(1); ser_b.push_byte(1);
+    let serial = __tls_der_tlv(2, ser_b.as_str());
+
+    // Name: SEQUENCE { SET { SEQUENCE { OID(2.5.4.3 CN), UTF8String(cn) } } }
+    let mut oid_cn = StrBuf.with_capacity(5);
+    oid_cn.push_byte(6); oid_cn.push_byte(3); oid_cn.push_byte(85); oid_cn.push_byte(4); oid_cn.push_byte(3);
+    let mut atv_in = StrBuf.with_capacity(5 + cn.len() + 4);
+    atv_in.push_str(oid_cn.as_str());
+    atv_in.push_str(__tls_der_tlv(12, cn));
+    let name = __tls_der_tlv(48, __tls_der_tlv(49, __tls_der_tlv(48, atv_in.as_str())));
+
+    // Validity: UTCTime 250101000000Z .. 350101000000Z
+    let mut val_in = StrBuf.with_capacity(32);
+    val_in.push_str(__tls_der_tlv(23, "250101000000Z"));
+    val_in.push_str(__tls_der_tlv(23, "350101000000Z"));
+    let validity = __tls_der_tlv(48, val_in.as_str());
+
+    // SubjectPublicKeyInfo: SEQUENCE { alg_id, BIT STRING(0x00 || pub32) }
+    let mut pk_bits = StrBuf.with_capacity(33);
+    pk_bits.push_byte(0);
+    pk_bits.push_str(pub32);
+    let mut spki_in = StrBuf.with_capacity(48);
+    spki_in.push_str(alg_id);
+    spki_in.push_str(__tls_der_tlv(3, pk_bits.as_str()));
+    let spki = __tls_der_tlv(48, spki_in.as_str());
+
+    // TBSCertificate
+    let mut tbs_in = StrBuf.with_capacity(256);
+    tbs_in.push_str(version);
+    tbs_in.push_str(serial);
+    tbs_in.push_str(alg_id);
+    tbs_in.push_str(name);
+    tbs_in.push_str(validity);
+    tbs_in.push_str(name);
+    tbs_in.push_str(spki);
+    let tbs = __tls_der_tlv(48, tbs_in.as_str());
+
+    let sig64 = Crypto.ed25519_sign(seed32, tbs);
+    let mut sig_bits = StrBuf.with_capacity(65);
+    sig_bits.push_byte(0);
+    sig_bits.push_str(sig64);
+
+    let mut cert_in = StrBuf.with_capacity(tbs.len() + 80);
+    cert_in.push_str(tbs);
+    cert_in.push_str(alg_id);
+    cert_in.push_str(__tls_der_tlv(3, sig_bits.as_str()));
+    __tls_der_tlv(48, cert_in.as_str())
+}
+
+fn __tls_tcp_read_exact(fd: u64, need: u64) -> str uses { Net } {
+    let mut buf = StrBuf.with_capacity(need);
+    while buf.len() < need {
+        let chunk = Net.tcp_recv(fd, need - buf.len());
+        if chunk.len() == 0 { return ""; }
+        buf.push_str(chunk);
+    }
+    buf.as_str()
+}
+
+fn __tls_read_record(fd: u64) -> str uses { Net } {
+    let hdr = __tls_tcp_read_exact(fd, 5);
+    if hdr.len() != 5 { return ""; }
+    let rlen = (hdr.byte_at_or(3, 0) << 8) | hdr.byte_at_or(4, 0);
+    if rlen > 32768 { return ""; }
+    let body = __tls_tcp_read_exact(fd, rlen);
+    if body.len() != rlen { return ""; }
+    let mut out = StrBuf.with_capacity(5 + rlen);
+    out.push_str(hdr);
+    out.push_str(body);
+    out.as_str()
+}
+
+fn __tls_wrap_hs_msg(msg_type: u64, body: str) -> str {
+    let n = body.len();
+    let mut sb = StrBuf.with_capacity(4 + n);
+    sb.push_byte(msg_type & 255);
+    sb.push_byte((n >> 16) & 255);
+    sb.push_byte((n >> 8) & 255);
+    sb.push_byte(n & 255);
+    sb.push_str(body);
+    sb.as_str()
+}
+
+/// Full live RFC 8446 TLS 1.3 HTTPS connection handler over a raw TCP socket fd.
+/// Negotiates TLS_CHACHA20_POLY1305_SHA256 (0x1303) + X25519 (0x001D) + Ed25519 (0x0807),
+/// decrypts the client's HTTP request, replies with HTTP/1.1 200 OK + `resp_body`, and closes.
+/// Returns the decrypted HTTP request string (empty on handshake/auth error).
+pub fn tls13_serve_http_conn(fd: u64, seed32: str, cert_der: str, resp_body: str) -> str uses { Net } {
+    // 1. Read ClientHello TLS record
+    let ch_rec = __tls_read_record(fd);
+    if ch_rec.len() < 48 || ch_rec.byte_at_or(0, 0) != 22 {
+        Net.tcp_close(fd);
+        return "";
+    }
+    let ch_hs = ch_rec.slice(5, ch_rec.len());
+    if ch_hs.len() < 42 || ch_hs.byte_at_or(0, 0) != 1 {
+        Net.tcp_close(fd);
+        return "";
+    }
+    // Parse ClientHello: [0..4] hdr, [4..6] ver, [6..38] random, [38] sid_len
+    let sid_len = ch_hs.byte_at_or(38, 0);
+    let mut off = 39 + sid_len;
+    if off + 2 > ch_hs.len() { Net.tcp_close(fd); return ""; }
+    let sid = ch_hs.slice(39, 39 + sid_len);
+    let cs_len = (ch_hs.byte_at_or(off, 0) << 8) | ch_hs.byte_at_or(off + 1, 0);
+    off += 2 + cs_len;
+    if off + 1 > ch_hs.len() { Net.tcp_close(fd); return ""; }
+    let cm_len = ch_hs.byte_at_or(off, 0);
+    off += 1 + cm_len;
+    if off + 2 > ch_hs.len() { Net.tcp_close(fd); return ""; }
+    let ext_total = (ch_hs.byte_at_or(off, 0) << 8) | ch_hs.byte_at_or(off + 1, 0);
+    off += 2;
+    let ext_end = off + ext_total;
+    if ext_end > ch_hs.len() { Net.tcp_close(fd); return ""; }
+
+    let mut client_pub = "";
+    while off + 4 <= ext_end {
+        let etype = (ch_hs.byte_at_or(off, 0) << 8) | ch_hs.byte_at_or(off + 1, 0);
+        let elen = (ch_hs.byte_at_or(off + 2, 0) << 8) | ch_hs.byte_at_or(off + 3, 0);
+        off += 4;
+        if off + elen > ext_end { break; }
+        if etype == 51 && elen >= 2 {
+            let ks_len = (ch_hs.byte_at_or(off, 0) << 8) | ch_hs.byte_at_or(off + 1, 0);
+            let mut kp = off + 2;
+            let k_end = off + 2 + ks_len;
+            while kp + 4 <= k_end && kp + 4 <= off + elen {
+                let grp = (ch_hs.byte_at_or(kp, 0) << 8) | ch_hs.byte_at_or(kp + 1, 0);
+                let klen = (ch_hs.byte_at_or(kp + 2, 0) << 8) | ch_hs.byte_at_or(kp + 3, 0);
+                kp += 4;
+                if grp == 29 && klen == 32 && kp + 32 <= off + elen {
+                    client_pub = ch_hs.slice(kp, kp + 32);
+                    break;
+                }
+                kp += klen;
+            }
+        }
+        off += elen;
+    }
+    if client_pub.len() != 32 {
+        Net.tcp_close(fd);
+        return "";
+    }
+
+    // 2. Derive ephemeral X25519 keypair (mixed with client random for per-connection freshness)
+    let mut eph_in = StrBuf.with_capacity(64);
+    eph_in.push_str(seed32);
+    eph_in.push_slice(ch_hs, 6, 38);
+    let srv_priv = Crypto.sha256_raw(eph_in.as_str());
+    let srv_pub = Crypto.x25519_public(srv_priv);
+    let srv_rand = Crypto.sha256_raw(srv_pub);
+    let shared = Crypto.x25519(srv_priv, client_pub);
+
+    // 3. Build ServerHello (echoing legacy_session_id, cipher=0x1303, supported_versions=0x0304, key_share=x25519)
+    let mut sh_b = StrBuf.with_capacity(128);
+    sh_b.push_byte(3); sh_b.push_byte(3); // legacy_version = 0x0303
+    sh_b.push_str(srv_rand);
+    sh_b.push_byte(sid_len & 255);
+    sh_b.push_str(sid);
+    sh_b.push_byte(19); sh_b.push_byte(3); // TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+    sh_b.push_byte(0); // legacy_compression_method = 0
+    // Extensions: supported_versions (6B) + key_share (40B) = 46 bytes
+    sh_b.push_byte(0); sh_b.push_byte(46);
+    // supported_versions: 00 2b 00 02 03 04
+    sh_b.push_byte(0); sh_b.push_byte(43); sh_b.push_byte(0); sh_b.push_byte(2); sh_b.push_byte(3); sh_b.push_byte(4);
+    // key_share: 00 33 00 24 00 1d 00 20 || srv_pub(32)
+    sh_b.push_byte(0); sh_b.push_byte(51); sh_b.push_byte(0); sh_b.push_byte(36);
+    sh_b.push_byte(0); sh_b.push_byte(29); sh_b.push_byte(0); sh_b.push_byte(32);
+    sh_b.push_str(srv_pub);
+    let sh_hs = __tls_wrap_hs_msg(2, sh_b.as_str());
+
+    // Plaintext ServerHello record + middlebox compatibility dummy ChangeCipherSpec
+    let mut flight1 = StrBuf.with_capacity(sh_hs.len() + 16);
+    flight1.push_byte(22); flight1.push_byte(3); flight1.push_byte(3);
+    flight1.push_byte((sh_hs.len() >> 8) & 255); flight1.push_byte(sh_hs.len() & 255);
+    flight1.push_str(sh_hs);
+    flight1.push_byte(20); flight1.push_byte(3); flight1.push_byte(3);
+    flight1.push_byte(0); flight1.push_byte(1); flight1.push_byte(1);
+
+    // 4. Handshake key schedule
+    let zero32 = __tls_zeros(32);
+    let early = Crypto.hkdf_sha256_extract(zero32, zero32);
+    let derived_early = Tls13.derive_secret(early, "derived", "");
+    let hs_secret = Crypto.hkdf_sha256_extract(derived_early, shared);
+
+    let mut tr = StrBuf.with_capacity(ch_hs.len() + sh_hs.len() + cert_der.len() + 256);
+    tr.push_str(ch_hs);
+    tr.push_str(sh_hs);
+    let tr_sh = tr.as_str();
+    let c_hs_traffic = Tls13.derive_secret(hs_secret, "c hs traffic", tr_sh);
+    let s_hs_traffic = Tls13.derive_secret(hs_secret, "s hs traffic", tr_sh);
+    let c_hs_key = Tls13.hkdf_expand_label(c_hs_traffic, "key", "", 32);
+    let c_hs_iv = Tls13.hkdf_expand_label(c_hs_traffic, "iv", "", 12);
+    let s_hs_key = Tls13.hkdf_expand_label(s_hs_traffic, "key", "", 32);
+    let s_hs_iv = Tls13.hkdf_expand_label(s_hs_traffic, "iv", "", 12);
+
+    // 5. EncryptedExtensions + Certificate + CertificateVerify (Ed25519) + Finished
+    let mut ee_b = StrBuf.with_capacity(2); ee_b.push_byte(0); ee_b.push_byte(0);
+    let ee_hs = __tls_wrap_hs_msg(8, ee_b.as_str());
+    tr.push_str(ee_hs);
+
+    let clen = cert_der.len();
+    let list_len = 3 + clen + 2;
+    let mut cert_b = StrBuf.with_capacity(4 + list_len);
+    cert_b.push_byte(0); // certificate_request_context len = 0
+    cert_b.push_byte((list_len >> 16) & 255); cert_b.push_byte((list_len >> 8) & 255); cert_b.push_byte(list_len & 255);
+    cert_b.push_byte((clen >> 16) & 255); cert_b.push_byte((clen >> 8) & 255); cert_b.push_byte(clen & 255);
+    cert_b.push_str(cert_der);
+    cert_b.push_byte(0); cert_b.push_byte(0); // cert entry extensions len = 0
+    let cert_hs = __tls_wrap_hs_msg(11, cert_b.as_str());
+    tr.push_str(cert_hs);
+
+    // CertificateVerify (RFC 8446 §4.4.3): Ed25519 = 0x0807
+    let mut cv_content = StrBuf.with_capacity(130);
+    let mut sp_i: u64 = 0;
+    while sp_i < 64 { cv_content.push_byte(32); sp_i += 1; }
+    cv_content.push_str("TLS 1.3, server CertificateVerify");
+    cv_content.push_byte(0);
+    cv_content.push_str(Crypto.sha256_raw(tr.as_str()));
+    let cv_sig = Crypto.ed25519_sign(seed32, cv_content.as_str());
+    let mut cv_b = StrBuf.with_capacity(68);
+    cv_b.push_byte(8); cv_b.push_byte(7); // Ed25519 (0x0807)
+    cv_b.push_byte(0); cv_b.push_byte(64);
+    cv_b.push_str(cv_sig);
+    let cv_hs = __tls_wrap_hs_msg(15, cv_b.as_str());
+    tr.push_str(cv_hs);
+
+    let s_verify = Tls13.compute_finished(s_hs_traffic, tr.as_str());
+    let s_fin_hs = __tls_wrap_hs_msg(20, s_verify);
+    tr.push_str(s_fin_hs);
+    let tr_sfin = tr.as_str();
+
+    // Encrypt server handshake flight as one TLSCiphertext record (seq 0)
+    let mut enc_hs = StrBuf.with_capacity(ee_hs.len() + cert_hs.len() + cv_hs.len() + s_fin_hs.len());
+    enc_hs.push_str(ee_hs);
+    enc_hs.push_str(cert_hs);
+    enc_hs.push_str(cv_hs);
+    enc_hs.push_str(s_fin_hs);
+    let enc_rec = __tls_seal_record_raw(s_hs_key, s_hs_iv, 0, 22, enc_hs.as_str());
+
+    let mut out_wire = StrBuf.with_capacity(flight1.len() + enc_rec.len());
+    out_wire.push_str(flight1.as_str());
+    out_wire.push_str(enc_rec);
+    let _sent = Net.tcp_send(fd, out_wire.as_str());
+
+    // 6. Derive application traffic keys from transcript through ServerFinished
+    let derived_hs = Tls13.derive_secret(hs_secret, "derived", "");
+    let master = Crypto.hkdf_sha256_extract(derived_hs, zero32);
+    let c_ap_traffic = Tls13.derive_secret(master, "c ap traffic", tr_sfin);
+    let s_ap_traffic = Tls13.derive_secret(master, "s ap traffic", tr_sfin);
+    let c_ap_key = Tls13.hkdf_expand_label(c_ap_traffic, "key", "", 32);
+    let c_ap_iv = Tls13.hkdf_expand_label(c_ap_traffic, "iv", "", 12);
+    let s_ap_key = Tls13.hkdf_expand_label(s_ap_traffic, "key", "", 32);
+    let s_ap_iv = Tls13.hkdf_expand_label(s_ap_traffic, "iv", "", 12);
+
+    // 7. Receive client Finished (skipping any optional client ChangeCipherSpec 0x14)
+    let mut c_fin_rec = "";
+    let mut tries: u64 = 0;
+    while tries < 4 {
+        let r = __tls_read_record(fd);
+        if r.len() < 5 { Net.tcp_close(fd); return ""; }
+        if r.byte_at_or(0, 0) == 20 { tries += 1; continue; }
+        c_fin_rec = r;
+        break;
+    }
+    let c_fin_opt = __tls_open_record_raw(c_hs_key, c_hs_iv, 0, c_fin_rec, 22);
+    if c_fin_opt.is_none() { Net.tcp_close(fd); return ""; }
+    let c_fin_hs = c_fin_opt.unwrap_or("");
+    if c_fin_hs.len() < 36 || c_fin_hs.byte_at_or(0, 0) != 20 { Net.tcp_close(fd); return ""; }
+    let expected_c_fin = Tls13.compute_finished(c_hs_traffic, tr_sfin);
+    if !Crypto.ct_eq(c_fin_hs.slice(4, 36), expected_c_fin) { Net.tcp_close(fd); return ""; }
+
+    // 8. Receive encrypted HTTP request (c_ap_key, seq 0)
+    let req_rec = __tls_read_record(fd);
+    let req_opt = __tls_open_record_raw(c_ap_key, c_ap_iv, 0, req_rec, 23);
+    if req_opt.is_none() { Net.tcp_close(fd); return ""; }
+    let req_text = req_opt.unwrap_or("");
+
+    // 9. Send encrypted HTTP/1.1 200 OK response (seq 0) + encrypted close_notify alert (seq 1)
+    let mut http = StrBuf.with_capacity(resp_body.len() + 128);
+    http.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ");
+    http.push_u64(resp_body.len());
+    http.push_str("\r\nConnection: close\r\n\r\n");
+    http.push_str(resp_body);
+    let resp_rec = __tls_seal_record_raw(s_ap_key, s_ap_iv, 0, 23, http.as_str());
+    let mut cn_b = StrBuf.with_capacity(2); cn_b.push_byte(1); cn_b.push_byte(0);
+    let alert_rec = __tls_seal_record_raw(s_ap_key, s_ap_iv, 1, 21, cn_b.as_str());
+    let mut reply = StrBuf.with_capacity(resp_rec.len() + alert_rec.len());
+    reply.push_str(resp_rec);
+    reply.push_str(alert_rec);
+    let _s2 = Net.tcp_send(fd, reply.as_str());
+    Net.tcp_close(fd);
+    req_text
+}

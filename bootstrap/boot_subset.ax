@@ -199,6 +199,9 @@ pub fn build_methods()
     let _get = Methods.insert("Net", "http_get", "sus", 2305843009213693956, "Net", 0, "axiom_net_http_get", 4);
     let _post = Methods.insert("Net", "http_post", "suss", 2305843009213693956, "Net", 0, "axiom_net_http_post", 4);
     method("Net", "tcp_connect", "su", 2, "Net", 0, "axiom_tcp_connect");
+    method("Net", "tcp_listen_fd", "u", 2, "Net", 0, "axiom_tcp_listen_fd");
+    method("Net", "tcp_bound_port", "u", 2, "Net", 0, "axiom_tcp_bound_port");
+    method("Net", "tcp_accept_fd", "u", 2, "Net", 0, "axiom_tcp_accept_fd");
     method("Net", "tcp_send", "us", 2, "Net", 0, "axiom_tcp_send_fd");
     method("Net", "tcp_recv", "uu", 4, "Net", 0, "axiom_tcp_recv_fd");
     method("Net", "tcp_close", "u", 1, "Net", 0, "axiom_tcp_close_fd");
@@ -267,6 +270,9 @@ pub fn build_methods()
     method("RawMem", "sha256_block", "uuu", 2, "", 0, "ax.hw_sha256_block");
     method("RawMem", "sha256_raw_str", "s", 4, "", 0, "axiom_sha256_raw_str");
     method("RawMem", "hw_sha256_avail", "", 3, "", 0, "ax.hw_sha256_avail");
+    method("RawMem", "frame_ptr", "", 2, "", 0, "ax.mem_frame_ptr");
+    method("RawMem", "symtab_addr", "", 2, "", 0, "ax.mem_symtab");
+    method("RawMem", "text_anchor", "", 2, "", 0, "ax.mem_text_anchor");
     method("Vec", "new", "", 5, "", 0, "axiom_vec_new");
     method("Vec", "push", "u", 1, "", 2, "axiom_vec_push");
     // No program can write the name `[i]`. It is the read of `v[i]` and `m[k]`, which ends the

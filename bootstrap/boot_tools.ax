@@ -1308,9 +1308,30 @@ pub fn tool_impact(path: str, symbol: str, json_mode: bool) -> str
 
     let mut sb = StrBuf.with_capacity(2048);
     if json_mode {
+        let mut t_req: u64 = 0;
+        let mut cur_r = Fns[target].req_head;
+        while cur_r != 0 { t_req += 1; cur_r = ListItems[cur_r].next; }
+        let mut t_ens: u64 = 0;
+        let mut cur_e = Fns[target].ens_head;
+        while cur_e != 0 { t_ens += 1; cur_e = ListItems[cur_e].next; }
         sb.push_str("{\"symbol\":\"");
         sb.push_str(json_escape(symbol));
-        sb.push_str("\",\"impacted\":[");
+        sb.push_str("\",\"requires\":");
+        sb.push_u64(t_req);
+        sb.push_str(",\"ensures\":");
+        sb.push_u64(t_ens);
+        sb.push_str(",\"effects\":[");
+        let mut ef = true;
+        let mut ucur = Fns[target].uses_head;
+        while ucur != 0 {
+            if !ef { sb.push_byte(44); }
+            ef = false;
+            sb.push_byte(34);
+            sb.push_str(json_escape(tok_text(ListItems[ucur].node_id)));
+            sb.push_byte(34);
+            ucur = ListItems[ucur].next;
+        }
+        sb.push_str("],\"impacted\":[");
         let mut first = true;
         i = 0;
         while i < cc {
@@ -1319,12 +1340,22 @@ pub fn tool_impact(path: str, symbol: str, json_mode: bool) -> str
                     sb.push_str(",");
                 }
                 first = false;
+                let mut cr: u64 = 0;
+                let mut rc = Fns[i].req_head;
+                while rc != 0 { cr += 1; rc = ListItems[rc].next; }
+                let mut ce: u64 = 0;
+                let mut ec = Fns[i].ens_head;
+                while ec != 0 { ce += 1; ec = ListItems[ec].next; }
                 sb.push_str("{\"hop\":");
                 sb.push_u64(depth[i]);
                 sb.push_str(",\"file\":\"");
                 sb.push_str(json_escape(LoadedMods[Fns[i].module_id].path));
                 sb.push_str("\",\"line\":");
                 sb.push_u64(fn_line_of(i));
+                sb.push_str(",\"requires\":");
+                sb.push_u64(cr);
+                sb.push_str(",\"ensures\":");
+                sb.push_u64(ce);
                 sb.push_str(",\"sig\":\"");
                 sb.push_str(json_escape(fn_sig_str(i)));
                 sb.push_str("\"}");
